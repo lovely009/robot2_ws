@@ -305,7 +305,7 @@ export class BffClient {
       case "/bench/stop_gravity_feedforward":
         return post("/api/bench/gravity/stop", {});
       case "/bench/set_gravity_feedforward_gain":
-        return post("/api/bench/gravity/gain", { gain: Number(request?.gain ?? 1) });
+        return post("/api/bench/gravity/gain", { gain: Number(request?.effort_gain ?? request?.gain ?? 1) });
       case "/bench_manager/set_parameters_atomically":
       case "/workbench_control/set_parameters_atomically":
       case "/firmware_topic_bridge/set_parameters_atomically": {

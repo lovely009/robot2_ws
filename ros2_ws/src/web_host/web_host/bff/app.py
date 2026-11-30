@@ -725,7 +725,7 @@ def create_app(
         return await _call_ros_service(
             '/bench/set_gravity_feedforward_gain',
             'bench_msgs/srv/SetGravityFeedforwardGain',
-            {'gain': body.gain},
+            {'effort_gain': body.gain},
         )
 
     @app.post('/api/control/parameters', response_model=ServiceCallResponse)

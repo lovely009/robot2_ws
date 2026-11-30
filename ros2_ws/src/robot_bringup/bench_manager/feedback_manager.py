@@ -228,7 +228,10 @@ class FirmwareFeedbackManager:
             ids = ','.join(map(str, selected)) if motor_ids is not None else ''
             session = str(session_id)
             profile = self.models_root / model / 'config' / 'fastdds_udp.xml'
-            dds_profile = str(profile) if hil and profile.is_file() else ''
+            override_dds_profile = str(profile) if hil and profile.is_file() else ''
+            inherited_dds_profile = getattr(self._systemd, '_environ', {}).get(
+                'FASTRTPS_DEFAULT_PROFILES_FILE', '')
+            dds_profile = override_dds_profile or inherited_dds_profile
             key = (model, ids, session, publish_states, dds_profile)
             now = time.monotonic()
             same_context = (
@@ -319,8 +322,8 @@ class FirmwareFeedbackManager:
             ], auto=True, session_env={MODEL_ENV: model, CONTROL_ENV: 'ros2_control',
                                       MOTORS_ENV: ids, SESSION_ENV: session,
                                       PUBLISH_ENV: str(publish_states).lower(),
-                                      **({'FASTRTPS_DEFAULT_PROFILES_FILE': dds_profile}
-                                         if dds_profile else {})})
+                                      **({'FASTRTPS_DEFAULT_PROFILES_FILE': override_dds_profile}
+                                         if override_dds_profile else {})})
         except (ValueError, OSError, RuntimeError, ET.ParseError) as exc:
             self.stop(reset_retry=False)
             self._error = str(exc)

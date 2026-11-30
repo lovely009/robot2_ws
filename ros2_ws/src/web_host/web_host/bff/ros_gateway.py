@@ -593,6 +593,7 @@ class RosGatewayThread:
         self._serialize_message = None
 
         self._store = _ChannelStore(enable_sim=self._enable_sim)
+        self._last_control_stamp_ns: int = 0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -671,6 +672,20 @@ class RosGatewayThread:
             self._stop_pub.publish(self._Empty())
             return True
 
+    def _fresh_control_stamp_ns(self, stamp_ns: int | None, *, monotonic: bool = False) -> int:
+        now_ns = (
+            self._node.get_clock().now().nanoseconds
+            if self._node is not None
+            else time.time_ns()
+        )
+        chosen = stamp_ns if (stamp_ns is not None and stamp_ns > 0) else 0
+        if chosen <= 0 or not (-30_000_000 <= now_ns - chosen <= 250_000_000):
+            chosen = now_ns
+        if monotonic:
+            chosen = max(chosen, self._last_control_stamp_ns + 1)
+            self._last_control_stamp_ns = chosen
+        return chosen
+
     def _fill_stamp(self, msg: Any, stamp_ns: int | None) -> None:
         if stamp_ns is not None and stamp_ns > 0:
             msg.header.stamp.sec = int(stamp_ns // 1_000_000_000)
@@ -692,6 +707,8 @@ class RosGatewayThread:
             pub = self._joint_target_pubs.get(topic)
             if self._closed or pub is None or self._JointState is None:
                 return False
+            if topic == '/control/joint_target':
+                stamp_ns = self._fresh_control_stamp_ns(stamp_ns, monotonic=True)
             msg = self._JointState()
             self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')
@@ -717,6 +734,8 @@ class RosGatewayThread:
                 or self._JointTrajectoryPoint is None
             ):
                 return False
+            if points:
+                stamp_ns = self._fresh_control_stamp_ns(stamp_ns, monotonic=False)
             msg = self._JointTrajectory()
             self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')

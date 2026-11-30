@@ -160,9 +160,11 @@ function dirty(batch: Set<string>, now = Date.now()) {
     generation++;
     wasConnected = s.conn.connected;
   }
+  const leaseStore = useLeaseStore(pinia);
+  const canWriteControl = !leaseStore.isBff || leaseStore.isOwner;
   const feedbackKey = `${generation}:${data.MODEL}`;
   const feedbackNeedsModel = s.bench.feedback && !s.bench.feedback.desired_model;
-  if (s.conn.connected && !feedbackSyncPending &&
+  if (s.conn.connected && canWriteControl && !feedbackSyncPending &&
       (feedbackKey !== feedbackSyncKey ||
         ((feedbackNeedsModel || feedbackSyncFailed) && now - feedbackSyncAt > 5000))) {
     const epoch = generation, model = data.MODEL;
@@ -228,9 +230,14 @@ async function start() {
         onConnected: (hello) => {
           leaseStore.manualReleased = false;
           if (hello?.lease) leaseStore.applyLeaseState(hello.lease);
-          void leaseStore.tryAutoAcquire(hello?.control_mode || 'bench');
+          void leaseStore.tryAutoAcquire(hello?.control_mode || 'bench').finally(() => {
+            data.markDirty(data.DIRTY.CONN);
+          });
         },
-        onLease: (leaseState) => leaseStore.applyLeaseState(leaseState),
+        onLease: (leaseState) => {
+          leaseStore.applyLeaseState(leaseState);
+          if (leaseStore.isOwner) data.markDirty(data.DIRTY.CONN);
+        },
         onRtt: (rttMs) => leaseStore.setRtt(rttMs),
       });
       const configuration = await fetch("/api/runtime", { cache: "no-store" });

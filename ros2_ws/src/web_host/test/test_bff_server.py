@@ -522,3 +522,31 @@ def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
         ext_ctx.try_shutdown()
         assert not srv_thread.is_alive()
         assert shutdown_s < 2.0
+
+
+def test_ros_gateway_refreshes_stale_and_future_control_stamps():
+    from web_host.bff.ros_gateway import RosGatewayThread
+
+    gw = RosGatewayThread(enable_sim=False)
+    fake_now = 1_796_000_000_000_000_000
+
+    class _Clock:
+        def now(self):
+            return type('Time', (), {'nanoseconds': fake_now})()
+
+    gw._node = type('Node', (), {'get_clock': lambda self: _Clock()})()
+
+    # 过期 1000ms、来自未来 200ms、或 None 均刷新到本机时钟
+    assert gw._fresh_control_stamp_ns(fake_now - 1_000_000_000) == fake_now
+    assert gw._fresh_control_stamp_ns(fake_now + 200_000_000) == fake_now
+    assert gw._fresh_control_stamp_ns(None) == fake_now
+
+    # 100ms 内的合法时间戳保持原样
+    recent = fake_now - 100_000_000
+    assert gw._fresh_control_stamp_ns(recent) == recent
+
+    # monotonic=True 时连续调用严格递增
+    first = gw._fresh_control_stamp_ns(None, monotonic=True)
+    second = gw._fresh_control_stamp_ns(None, monotonic=True)
+    assert first == fake_now
+    assert second == fake_now + 1

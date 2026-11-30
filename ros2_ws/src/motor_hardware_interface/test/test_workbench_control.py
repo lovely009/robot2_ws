@@ -1502,3 +1502,58 @@ def test_cubic_hermite_compliance_bulge_on_uncommanded_joint(files):
         model.joint_trajectory(msg, model.feedback(large_vel_state, NOW), NOW, linear=False)
 
 
+def test_joint_trajectory_samples_dense_transmission_checks_including_extrema(files):
+    model = wc.WorkbenchModel(*files)
+    assert not model.workspace.groups
+    assert model._coupled_joint_indices
+
+    seen_yaw = []
+    real_model = model.model
+
+    class _ModelProxy:
+        groups = real_model.groups
+        joint_names = real_model.joint_names
+        actuator_ids = real_model.actuator_ids
+
+        def actuator_to_joint(self, state):
+            return real_model.actuator_to_joint(state)
+
+        def joint_to_actuator(self, state):
+            seen_yaw.append(state['yaw'].position)
+            return real_model.joint_to_actuator(state)
+
+    model.model = _ModelProxy()
+
+    N = 128
+    dt = 0.05
+    peak_idx = 73
+    assert peak_idx % 16 != 0
+    peak_value = 0.6
+    # Smooth piecewise-linear triangle peaking at frame 73, with zero velocities so Hermite stays within bounds.
+    yaw_vals = [
+        peak_value * (i / peak_idx) if i <= peak_idx
+        else peak_value * ((N - 1 - i) / (N - 1 - peak_idx))
+        for i in range(N)
+    ]
+    points = [
+        JointTrajectoryPoint(
+            positions=[yaw_vals[i], 0.0],
+            velocities=[0.0, 0.0],
+            time_from_start=wc.Duration(
+                sec=int(1.0 + i * dt),
+                nanosec=int(round(((1.0 + i * dt) % 1.0) * 1e9)),
+            ),
+        )
+        for i in range(N)
+    ]
+    msg = JointTrajectory(joint_names=['yaw', 'pitch'], points=points)
+    measured = model.feedback(feedback(), NOW)
+    model.joint_trajectory(msg, measured, NOW)
+
+    assert len(seen_yaw) < 32
+    assert any(math.isclose(val, yaw_vals[0], abs_tol=1e-9) for val in seen_yaw)
+    assert any(math.isclose(val, yaw_vals[-1], abs_tol=1e-9) for val in seen_yaw)
+    assert any(math.isclose(val, peak_value, abs_tol=1e-9) for val in seen_yaw)
+
+
+

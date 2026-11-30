@@ -4,6 +4,9 @@
     <transport_descriptor>
       <transport_id>udp_localhost</transport_id>
       <type>UDPv4</type>
+      <sendBufferSize>4194304</sendBufferSize>
+      <receiveBufferSize>4194304</receiveBufferSize>
+      <maxMessageSize>65000</maxMessageSize>
       <interfaceWhiteList>
         <address>127.0.0.1</address>
       </interfaceWhiteList>

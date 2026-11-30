@@ -293,15 +293,28 @@ def create_app(
 
         async def _telemetry_loop() -> None:
             interval = 1.0 / max(1.0, float(broadcast_hz))
+            channel_min_period = {
+                'telemetry:motor_motion': 1.0 / 15.0,
+                'telemetry:motor_state': 1.0 / 5.0,
+                'telemetry:imu': 1.0 / 15.0,
+            }
             last_seq: dict[str, int] = {}
+            last_emit_mono: dict[str, float] = {}
             last_event_seq = 0
+            next_tick = time.monotonic() + interval
             while True:
-                await asyncio.sleep(interval)
+                now_sleep = next_tick - time.monotonic()
+                if now_sleep > 0.0:
+                    await asyncio.sleep(now_sleep)
                 now_mono = time.monotonic()
+                next_tick = max(now_mono, next_tick + interval)
                 sent_any = False
 
                 for ch in _STATE_CHANNELS:
                     if not hub.has_subscribers(ch):
+                        continue
+                    min_period = channel_min_period.get(ch, 0.0)
+                    if min_period > 0.0 and (now_mono - last_emit_mono.get(ch, 0.0)) < min_period:
                         continue
                     snap, _rx_count, rx_hz = gateway.latest_channel(ch)
                     if snap is None or snap.seq == last_seq.get(ch):
@@ -318,6 +331,7 @@ def create_app(
                     if await hub.broadcast_text(ch, frame) > 0:
                         sent_any = True
                     last_seq[ch] = snap.seq
+                    last_emit_mono[ch] = now_mono
 
                 if hub.has_subscribers('telemetry:events'):
                     events = gateway.events_since(last_event_seq)

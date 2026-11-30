@@ -362,6 +362,8 @@ class _ChannelStore:
 
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         now = time.monotonic()
+        raw_msg = None
+        converter = None
         with self._lock:
             dq = self._rx_times.get(channel)
             if dq is not None:
@@ -371,12 +373,19 @@ class _ChannelStore:
                 hz = float(len(dq))
             else:
                 hz = 0.0
+            rx_count = self._rx_counts.get(channel, 0)
             snap = self._snapshots.get(channel)
             if snap is not None and snap.payload is None and snap._raw_msg is not None and snap._converter is not None:
-                snap.payload = snap._converter(snap._raw_msg)
-                snap._raw_msg = None
-                snap._converter = None
-            return snap, self._rx_counts.get(channel, 0), hz
+                raw_msg = snap._raw_msg
+                converter = snap._converter
+        if raw_msg is not None and converter is not None and snap is not None:
+            payload = converter(raw_msg)
+            with self._lock:
+                if snap.payload is None:
+                    snap.payload = payload
+                    snap._raw_msg = None
+                    snap._converter = None
+        return snap, rx_count, hz
 
     def events_since(self, last_seq: int) -> list[EventItem]:
         with self._lock:
@@ -672,14 +681,20 @@ class RosGatewayThread:
             self._stop_pub.publish(self._Empty())
             return True
 
-    def _fresh_control_stamp_ns(self, stamp_ns: int | None, *, monotonic: bool = False) -> int:
+    def _fresh_control_stamp_ns(
+        self,
+        stamp_ns: int | None,
+        *,
+        monotonic: bool = False,
+        max_age_ns: int = 250_000_000,
+    ) -> int:
         now_ns = (
             self._node.get_clock().now().nanoseconds
             if self._node is not None
             else time.time_ns()
         )
         chosen = stamp_ns if (stamp_ns is not None and stamp_ns > 0) else 0
-        if chosen <= 0 or not (-30_000_000 <= now_ns - chosen <= 250_000_000):
+        if chosen <= 0 or not (-30_000_000 <= now_ns - chosen <= max_age_ns):
             chosen = now_ns
         if monotonic:
             chosen = max(chosen, self._last_control_stamp_ns + 1)
@@ -734,10 +749,7 @@ class RosGatewayThread:
                 or self._JointTrajectoryPoint is None
             ):
                 return False
-            if points:
-                stamp_ns = self._fresh_control_stamp_ns(stamp_ns, monotonic=False)
             msg = self._JointTrajectory()
-            self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')
             msg.joint_names = list(joint_names)
             built = []
@@ -752,6 +764,11 @@ class RosGatewayThread:
                 p.time_from_start.nanosec = (ms % 1000) * 1_000_000
                 built.append(p)
             msg.points = built
+            if built:
+                stamp_ns = self._fresh_control_stamp_ns(
+                    stamp_ns, monotonic=False, max_age_ns=50_000_000,
+                )
+            self._fill_stamp(msg, stamp_ns)
             self._trajectory_pub.publish(msg)
             return True
 

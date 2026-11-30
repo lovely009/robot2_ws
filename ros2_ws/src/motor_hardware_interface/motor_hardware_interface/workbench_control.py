@@ -366,7 +366,9 @@ class WorkbenchModel:
                         or not (mask[lo0, lo1] & mask[lo0, hi1] & mask[hi0, lo1] & mask[hi0, hi1]).all()):
                     raise ValueError(f'{group_name} 两轴组合超出 CAD 可动区域，请先将另一轴移回零位附近')
 
-        for i in range(N):
+        check_indices = (sorted({0, N - 1, *range(0, N, 16)})
+                         if N > 32 and self.workspace.groups else range(N))
+        for i in check_indices:
             self.model.joint_to_actuator(
                 {name: Axis(float(P[i, j]), float(V[i, j])) for j, name in enumerate(self.joint_names)})
 

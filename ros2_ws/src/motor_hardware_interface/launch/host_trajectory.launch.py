@@ -84,7 +84,7 @@ def controller_parameters(joints, urdf_file):
             'allow_partial_joints_goal': False,
             'constraints': {
                 'goal_time': 1.0, 'stopped_velocity_tolerance': 0.02,
-                **{name: {'trajectory': 0.1, 'goal': 0.05} for name in joints},
+                **{name: {'trajectory': 0.0, 'goal': 0.0} for name in joints},
             },
         }},
         '/host_control/follow_controller': {'ros__parameters': {

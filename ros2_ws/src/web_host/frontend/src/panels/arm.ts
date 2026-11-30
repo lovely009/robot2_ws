@@ -32,7 +32,7 @@ let loadGen = 0;
 let renderRequested = true;
 let lastRenderAt = -Infinity;
 function tick(now: number) {
-  if (!renderer || !controls || !scene || !camera || !renderer.domElement.clientWidth || !renderer.domElement.clientHeight || now - lastRenderAt < 33) return;
+  if (!renderer || !controls || !scene || !camera || !renderer.domElement.clientWidth || !renderer.domElement.clientHeight || now - lastRenderAt < 16) return;
   const moved = controls.update();
   if (!renderRequested && !moved) return;
   renderer.render(scene, camera);

@@ -107,7 +107,7 @@ it.each([undefined, {yaw: 0, pitch: 2}, {yaw: NaN, pitch: 2}])(
   'BVH 缺少有效主机速度回读时在使能前提示更新主机', async limits => {
     const {store, actions} = await bvhFixture();
     store.transmissionStatus.data.joint_velocity_limits = limits;
-    await actions.playAction('wrist.bvh', {enable: true, loop: false, kp: 30, kd: 1});
+    await actions.playAction('wrist.bvh', {loop: false});
     expect(actions.playbackSnapshot().error).toContain('速度限位');
     expect(submitPolicy).not.toHaveBeenCalled();
     expect(pub).not.toHaveBeenCalled();
@@ -115,7 +115,7 @@ it.each([undefined, {yaw: 0, pitch: 2}, {yaw: NaN, pitch: 2}])(
 
 it('BVH 播放向主机提交全帧关节轨迹并等待相同编号的 JTC 结果', async () => {
   const {store, actions, requests} = await bvhFixture();
-  const running = actions.playAction('wrist.bvh', {enable: false, loop: false, kp: 30, kd: 1});
+  const running = actions.playAction('wrist.bvh', {loop: false});
   await vi.advanceTimersByTimeAsync(900);
   const sent = pub.mock.calls.find(([key, msg]) => key === 'trajectory' && msg.points?.length > 0)?.[1];
   expect(sent).toBeDefined();
@@ -138,7 +138,7 @@ it('BVH 转换中取消后即使转换完成也不再使能或发送动作', asy
   vi.stubGlobal('fetch', (path: string) => path.endsWith('.urdf')
     ? Promise.resolve({ok: true, text: async () => '<robot/>'})
     : new Promise(resolve => {complete = resolve;}));
-  const running = actions.playAction('wrist.bvh', {enable: true, loop: false, kp: 30, kd: 1});
+  const running = actions.playAction('wrist.bvh', {loop: false});
   await vi.advanceTimersByTimeAsync(1);
   actions.stopPlayback();
   complete({ok: true, json: async () => ({id: 'converted', state: 'done'})});
@@ -149,7 +149,7 @@ it('BVH 转换中取消后即使转换完成也不再使能或发送动作', asy
 
 it('BVH 只在 JTC 成功后循环，失败终态取消并结束', async () => {
   const {store, actions} = await bvhFixture();
-  const running = actions.playAction('wrist.bvh', {enable: false, loop: true, kp: 30, kd: 1});
+  const running = actions.playAction('wrist.bvh', {loop: true});
   await vi.advanceTimersByTimeAsync(900);
   const sent = () => pub.mock.calls.filter(([key, msg]) => key === 'trajectory' && msg.points?.length > 0).map(([, msg]) => msg);
   const firstId = Number(sent()[0].header.frame_id.split('/')[1]);
@@ -165,30 +165,44 @@ it('BVH 只在 JTC 成功后循环，失败终态取消并结束', async () => {
   expect(pub.mock.calls.at(-1)).toEqual(['trajectory', expect.objectContaining({joint_names: [], points: []})]);
 });
 
-it('BVH 使能覆盖完整差动组，并等待 MCU 确认后才发送关节轨迹', async () => {
+it('BVH 播放与回初始位在电机未使能时拒绝并提示先在关节栏使能，绝不自动调用 submitPolicy', async () => {
   const {store, actions} = await bvhFixture();
   store.controlStates = {seen: true, valid: true, at: Date.now(), sourceTimeNs: 9000000000,
     session: 12, sequence: 1, byId: new Map([1, 2].map(motor_id => [motor_id, {
       motor_id, online: true, control_lifecycle: 2, policy_enabled: false,
       state_age_ms: 0, unified_fault_code: 0, policy_generation: 0,
     }]))};
-  const running = actions.playAction('wrist.bvh', {enable: true, loop: false, kp: 30, kd: 1});
-  await vi.advanceTimersByTimeAsync(900);
-  expect(submitPolicy).toHaveBeenCalledWith([1, 2].map(motor_id => ({
-    motor_id, enabled: true, kp: 30, kd: 1, confirm_unprotected: false,
-  })));
-  expect(pub.mock.calls.some(([key, msg]) => key === 'trajectory' && msg.points?.length > 0)).toBe(false);
-  store.controlStates.at = Date.now();
-  for (const state of store.controlStates.byId.values()) {
-    Object.assign(state, {control_lifecycle: 3, policy_enabled: true, policy_generation: 1});
+  await actions.playAction('wrist.bvh', {loop: false});
+  expect(submitPolicy).not.toHaveBeenCalled();
+  expect(pub).not.toHaveBeenCalled();
+  expect(actions.playbackSnapshot().phase).toBe('error');
+  expect(actions.playbackSnapshot().error).toContain('请先在「关节」栏使能电机');
+
+  await actions.returnToZero();
+  expect(submitPolicy).not.toHaveBeenCalled();
+  expect(pub).not.toHaveBeenCalled();
+  expect(actions.playbackSnapshot().phase).toBe('error');
+  expect(actions.playbackSnapshot().error).toContain('请先在「关节」栏使能电机');
+
+  // 电机已在关节栏使能后，直接下发轨迹且不调用 submitPolicy
+  const feedback = setInterval(() => { store.controlStates.at = Date.now(); }, 100);
+  try {
+    for (const state of store.controlStates.byId.values()) {
+      Object.assign(state, {control_lifecycle: 3, policy_enabled: true, policy_generation: 1});
+    }
+    const running = actions.playAction('wrist.bvh', {loop: false});
+    await vi.advanceTimersByTimeAsync(900);
+    expect(submitPolicy).not.toHaveBeenCalled();
+    const sent = pub.mock.calls.find(([key, msg]) => key === 'trajectory' && msg.points?.length > 0)![1];
+    expect(sent).toBeDefined();
+    store.traj.state = {trajectory_id: Number(sent.header.frame_id.split('/')[1]),
+      active: false, completed: true, elapsed_ms: 2700};
+    await vi.advanceTimersByTimeAsync(50);
+    await running;
+    expect(actions.playbackSnapshot().phase).toBe('done');
+  } finally {
+    clearInterval(feedback);
   }
-  await vi.advanceTimersByTimeAsync(50);
-  const sent = pub.mock.calls.find(([key, msg]) => key === 'trajectory' && msg.points?.length > 0)![1];
-  expect(sent).toBeDefined();
-  store.traj.state = {trajectory_id: Number(sent.header.frame_id.split('/')[1]),
-    active: false, completed: true, elapsed_ms: 2700};
-  await vi.advanceTimersByTimeAsync(50);
-  await running;
 });
 
 it.each(['missing', 'nonfinite', 'mapping', 'uncalibrated'])(
@@ -207,14 +221,14 @@ it.each(['missing', 'nonfinite', 'mapping', 'uncalibrated'])(
         })};
       });
     }
-    await actions.playAction('wrist.bvh', {enable: true, loop: false, kp: 30, kd: 1});
+    await actions.playAction('wrist.bvh', {loop: false});
     expect(submitPolicy).not.toHaveBeenCalled();
     expect(pub).not.toHaveBeenCalled();
   });
 
 async function policyFixture() {
   const context = await fixture();
-  const {store,actions}=context;
+  const {store}=context;
   const elements=new Map<string,any>();
   const element=()=>({textContent:'',className:'',checked:false,
     addEventListener() {},querySelectorAll:()=>[],replaceChildren() {},append() {}});
@@ -228,80 +242,15 @@ async function policyFixture() {
       vendor_fault_code:0,last_failure_reason:0,policy_generation:0}]])};
   const sent=()=>pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0);
   const text=()=>{panel.render();return elements.get('actResult').textContent;};
-  const receipt=(changes={})=>({session_id:12,request_id:7,intent_id:'host:1',kind:2,command:0,
-    status:2,error_code:10,failed_targets:1,completed_targets:0,...changes});
   const confirm=(changes={})=>{
     store.controlStates.at=Date.now();
     Object.assign(store.controlStates.byId.get(1),{control_lifecycle:3,policy_enabled:true,
       policy_generation:1,...changes});
   };
-  const finish=async(running:Promise<void>)=>{
-    const message=sent()[0]![1];
-    store.traj.state={trajectory_id:Number(message.header.frame_id.split('/')[1]),active:false,completed:true,elapsed_ms:9490};
-    await vi.advanceTimersByTimeAsync(50);await running;
-  };
-  return {...context,sent,text,receipt,confirm,finish};
+  return {...context,sent,text,confirm};
 }
 
-it('rejects a failed enable publication immediately without writing an enabled draft',async()=>{
-  const {store,actions,sent,text}=await policyFixture();
-  submitPolicy.mockRejectedValue(new Error('使能请求未发送'));
-  const running=actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
-  await vi.advanceTimersByTimeAsync(900);
-  expect(text()).toContain('使能请求未发送');
-  expect(store.policy.has(1)).toBe(false);
-  expect(sent()).toHaveLength(0);
-  await running;
-});
-
-it.each([[2,'设备拒绝'],[3,'设备忙'],[4,'请求冲突']])(
-  'shows terminal enable status %s instead of waiting for an impossible generation',async(status,label)=>{
-    const {store,actions,sent,text,receipt}=await policyFixture();
-    const running=actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
-    await vi.advanceTimersByTimeAsync(900);
-    store.configResults.set(7,receipt({status,error_code:21,failed_targets:1,completed_targets:0}));
-    await vi.advanceTimersByTimeAsync(250);
-    expect(text()).toContain(label);
-    expect(text()).toContain('error_code=21');
-    expect(text()).toContain('失败 1 项 / 完成 0 项');
-    expect(sent()).toHaveLength(0);
-    await running;
-  });
-
-it('successful enable ACK still requires fresh enabled state with the exact generation',async()=>{
-  const {actions,sent,confirm,finish}=await policyFixture();
-  const running=actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
-  await vi.advanceTimersByTimeAsync(900);
-  expect(sent()).toHaveLength(0);
-  confirm({policy_generation:0});
-  await vi.advanceTimersByTimeAsync(50);
-  expect(sent()).toHaveLength(0);
-  confirm({state_age_ms:501});
-  await vi.advanceTimersByTimeAsync(50);
-  expect(sent()).toHaveLength(0);
-  confirm({state_age_ms:0});
-  await vi.advanceTimersByTimeAsync(50);
-  expect(sent()).toHaveLength(1);
-  await finish(running);
-});
-
-it.each(['stop','connection','session'])('迟到的使能RPC响应不能越过%s边界发轨迹',async change=>{
-  const {store,actions,sent}=await policyFixture();
-  let respond!:(ticket:any)=>void;
-  submitPolicy.mockImplementation(()=>new Promise(resolve=>{respond=resolve}));
-  const running=actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
-  await vi.advanceTimersByTimeAsync(900);
-  expect(submitPolicy).toHaveBeenCalledTimes(1);
-  if(change==='stop')actions.stopPlayback();
-  if(change==='connection')connection.generation++;
-  if(change==='session')store.controlStates.session=13;
-  respond({accepted:true,session_id:12,intent_id:'host:1',request_id:7,policy_generation:1});
-  await vi.advanceTimersByTimeAsync(50);await running;
-  expect(sent()).toHaveLength(0);
-  if(change!=='session')expect(store.policy.get(1)?.enabled).not.toBe(true);
-});
-
-it.each(['pending','failed'])('取消使能的动作播放也不能绕过本页%s策略意图',async phase=>{
+it.each(['pending','failed'])('动作播放不能绕过本页%s策略意图',async phase=>{
   const {store,actions,sent,text,confirm}=await policyFixture();
   confirm(phase==='pending'?{policy_generation:0}:{});
   const {describeMotorState}=await import('../src/core/motor_state.ts');
@@ -309,7 +258,7 @@ it.each(['pending','failed'])('取消使能的动作播放也不能绕过本页%
     error:phase==='failed'?'之前策略已失败':'',ticket:{session_id:12,intent_id:'host:1',request_id:7,policy_generation:1}}});
   const feedback=setInterval(()=>{store.controlStates.at=Date.now()},20);
   try {
-    const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+    const running=actions.playAction('long.json',{loop:false});
     await vi.advanceTimersByTimeAsync(1000);await running;
     expect(describeMotorState(store,1).canCommand).toBe(true);
     expect(sent()).toHaveLength(0);
@@ -318,20 +267,9 @@ it.each(['pending','failed'])('取消使能的动作播放也不能绕过本页%
   } finally {clearInterval(feedback);}
 });
 
-it('reports a superseding MCU policy generation without sending a trajectory',async()=>{
-  const {actions,sent,text,confirm}=await policyFixture();
-  const running=actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
-  await vi.advanceTimersByTimeAsync(900);
-  confirm({policy_generation:2});
-  await vi.advanceTimersByTimeAsync(250);
-  expect(text()).toContain('使能策略已被更新');
-  expect(sent()).toHaveLength(0);
-  await running;
-});
-
 it('uploads one continuous timeline including the approach as a single JointTrajectory', async () => {
   const {store,actions} = await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const sent=pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0).map(([,msg])=>msg);
   expect(sent).toHaveLength(1);
@@ -351,7 +289,7 @@ it('uploads one continuous timeline including the approach as a single JointTraj
 
 it('loops only after success of the entire trajectory and never after final failure',async()=>{
   const {store,actions}=await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:true,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:true});
   await vi.advanceTimersByTimeAsync(1000);
   const sent=()=>pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0).map(([,msg])=>msg);
   expect(sent()).toHaveLength(1);
@@ -370,7 +308,7 @@ it('rejects oversized plans before enabling motors or sending any segment',async
   const {actions}=await fixture();
   vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({target_ids:[1],points:Array.from({length:8193},(_,i)=>
     ({motor_id:1,time_from_start_ms:i*10,position:.1}))})}));
-  await actions.playAction('oversized.json',{enable:true,loop:false,kp:30,kd:1});
+  await actions.playAction('oversized.json',{loop:false});
   expect(pub).not.toHaveBeenCalled();
 });
 
@@ -379,14 +317,14 @@ it.each(['spline',null,false])('rejects unknown interpolation %s before enabling
   const action={interpolation,target_ids:[1],points:[{motor_id:1,time_from_start_ms:0,position:.1}]};
   vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>action}));
   expect(()=>actions.loadSeries(action)).toThrow(/插值/);
-  await actions.playAction('unknown.json',{enable:true,loop:false,kp:30,kd:1});
+  await actions.playAction('unknown.json',{loop:false});
   expect(pub).not.toHaveBeenCalled();
 });
 
 it('cancels trajectory when publish returns false',async()=>{
   const {actions}=await fixture();
   pub.mockImplementation((key:any,msg:any)=>!(key==='trajectory' && msg.points?.length>0));
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);await running;
   expect(pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0)).toHaveLength(1);
   expect(pub.mock.calls.at(-1)).toEqual(['trajectory',expect.objectContaining({joint_names:[],points:[]})]);
@@ -394,7 +332,7 @@ it('cancels trajectory when publish returns false',async()=>{
 
 it('首段发布前校验失败不追加取消，避免撤销其他客户端轨迹',async()=>{
   const {store,actions}=await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(700);
   store.controlStates.sourceTimeNs=0;
   await vi.advanceTimersByTimeAsync(300);await running;
@@ -406,7 +344,7 @@ it.each(['monotone','linear'])('结果回执超时后撤销已提交的 %s 轨�
   const {store,actions}=await fixture();
   vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({interpolation,target_ids:[1],
     points:[{motor_id:1,time_from_start_ms:0,position:.1}]})}));
-  const running=actions.playAction('short.json',{enable:false,loop:true,kp:30,kd:1});
+  const running=actions.playAction('short.json',{loop:true});
   await vi.advanceTimersByTimeAsync(1000);
   const sent=pub.mock.calls.find(([key,msg])=>key==='trajectory' && msg.points?.length>0)![1];
   const expectedPrefix=interpolation==='linear'?'workbench-trajectory-linear/':'workbench-trajectory/';
@@ -435,7 +373,7 @@ it.each(['rejected','throws'])('异常撤销发送失败（%s）仍结束播放�
     }
     return true;
   });
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(700);confirm();
   await vi.advanceTimersByTimeAsync(300);
   await expect(running).resolves.toBeUndefined();
@@ -458,7 +396,7 @@ it('异常路径取消会等待异步 publishTrajectory 完成后再结束并报
     return true;
   });
   let settled=false;
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1}).then(()=>{settled=true;});
+  const running=actions.playAction('long.json',{loop:false}).then(()=>{settled=true;});
   await vi.advanceTimersByTimeAsync(700);confirm();
   await vi.advanceTimersByTimeAsync(300);
   expect(settled).toBe(false);
@@ -479,7 +417,7 @@ it('JTC cancel holds through the adapter without a manual target or global stop'
 
 it('explicit soft stop stops the controllers and prevents playback from restarting', async () => {
   const {actions,command} = await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   expect(pub.mock.calls.some(([key,msg])=>key==='trajectory' && msg.points?.length>0)).toBe(true);
   expect(command.stopAll()).toBe(true);
@@ -493,7 +431,7 @@ it('explicit soft stop stops the controllers and prevents playback from restarti
 
 it('a JTC failure or rejection never starts another trajectory', async () => {
   const {actions,store} = await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const windows=()=>pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0);
   const tid=Number(windows()[0][1].header.frame_id.split('/')[1]);
@@ -515,7 +453,7 @@ it.each(['reject','reason'])('shows the host %s when the complete trajectory fai
     createElement:element,
   });
   const panel=(await import('../src/panels/actionLibrary.ts')).mount(null,{});
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const alignment=pub.mock.calls.find(([key,msg])=>key==='trajectory' && msg.points?.length>0)![1];
   const tid=Number(alignment.header.frame_id.split('/')[1]);
@@ -529,15 +467,15 @@ it.each(['reject','reason'])('shows the host %s when the complete trajectory fai
 });
 
 it.each(['commandStatus','transmissionStatus'])('rejects model B with the same motor ID for manual input and playback: %s',async key=>{
-  const {store,actions,command}=await fixture();
+  const {store,actions}=await fixture();
   store[key].data.model='model_B';
-  await actions.playAction('long.json',{enable:true,loop:false,kp:30,kd:1});
+  await actions.playAction('long.json',{loop:false});
   expect(pub).not.toHaveBeenCalled();
 });
 
 it.each(['page','controlStatus','metadata'])('invalidating the active model cancels its complete trajectory: %s',async source=>{
   const {data,store,actions}=await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:true,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:true});
   await vi.advanceTimersByTimeAsync(1000);
   const first=pub.mock.calls.find(([key,msg])=>key==='trajectory' && msg.points?.length>0)![1];
   const tid=Number(first.header.frame_id.split('/')[1]);
@@ -556,7 +494,7 @@ it.each(['page','controlStatus','metadata'])('invalidating the active model canc
 
 it.each(['reconnected','disconnected'])('an old trajectory never sends cancel into a changed connection: %s',async mode=>{
   const {actions}=await fixture();
-  const running=actions.playAction('long.json',{enable:false,loop:true,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:true});
   await vi.advanceTimersByTimeAsync(1000);
   const published=pub.mock.calls.length;
   if(mode==='reconnected') connection.generation++;
@@ -569,7 +507,7 @@ it.each([1,62])('single-point and short actions include every sample on a single
   const {store,actions}=await fixture();
   vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({target_ids:[1],points:Array.from({length},(_,i)=>
     ({motor_id:1,time_from_start_ms:100+i*10,position:.1+i*.0001,velocity:i===0?.05:0}))})}));
-  const running=actions.playAction('short.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('short.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const sent=pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0).map(([,msg])=>msg);
   expect(sent).toHaveLength(1);
@@ -602,7 +540,7 @@ it('浏览器时钟偏移时，整条动作仍只使用缓存MCU同步源时间'
   vi.setSystemTime(777000);
   const {store,actions}=await fixture();
   const sourceTime=store.controlStates.sourceTimeNs;
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const sent=pub.mock.calls.filter(([key,message])=>key==='trajectory' && message.points?.length>0).map(([,message])=>message);
   expect(sent).toHaveLength(1);
@@ -614,7 +552,7 @@ it('浏览器时钟偏移时，整条动作仍只使用缓存MCU同步源时间'
 it('没有MCU同步源时间时拒发非空动作，取消与STOP仍可发送',async()=>{
   const {store,actions}=await fixture();
   store.controlStates.sourceTimeNs=0;
-  const running=actions.playAction('long.json',{enable:false,loop:false,kp:30,kd:1});
+  const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   try {expect(pub.mock.calls.filter(([key,message])=>key==='trajectory' && message.points?.length>0)).toHaveLength(0);}
   finally {actions.stopAll();await vi.advanceTimersByTimeAsync(50);await running;}
@@ -634,7 +572,7 @@ it('computeReturnZeroDurationMs scales safely with max joint angle', async () =>
 it('returnToZero sends smooth zero trajectory from current joint states and holds', async () => {
   const { store, actions } = await fixture();
   store.jointStates.byName = { elbow: { position: -1.2, velocity: 0, effort: 0 } };
-  const running = actions.returnToZero({ enable: false, kp: 30, kd: 1 });
+  const running = actions.returnToZero();
   await vi.advanceTimersByTimeAsync(900);
   const sent = pub.mock.calls
     .filter(([key, message]) => key === 'trajectory' && message.points?.length > 0)
@@ -650,11 +588,12 @@ it('returnToZero sends smooth zero trajectory from current joint states and hold
   await vi.advanceTimersByTimeAsync(50);
   await running;
   expect(actions.playbackSnapshot().detail).toBe('已回初始位并保持');
+  expect(submitPolicy).not.toHaveBeenCalled();
 });
 
 it('playAction with returnToZero appends zero hold only on normal non-zero finish, never on stop', async () => {
   const { store, actions } = await fixture();
-  const running = actions.playAction('long.json', { enable: false, loop: false, kp: 30, kd: 1, returnToZero: true });
+  const running = actions.playAction('long.json', { loop: false, returnToZero: true });
   await vi.advanceTimersByTimeAsync(900);
   const sent1 = pub.mock.calls.filter(([k, m]) => k === 'trajectory' && m.points?.length > 0).map(([, m]) => m);
   expect(sent1).toHaveLength(1);
@@ -672,85 +611,12 @@ it('playAction with returnToZero appends zero hold only on normal non-zero finis
 
   // Stop mid-action must never trigger return-to-zero
   pub.mockClear();
-  const stopped = actions.playAction('long.json', { enable: false, loop: false, kp: 30, kd: 1, returnToZero: true });
+  const stopped = actions.playAction('long.json', { loop: false, returnToZero: true });
   await vi.advanceTimersByTimeAsync(900);
   actions.stopPlayback();
   await vi.advanceTimersByTimeAsync(50);
   await stopped;
   const sentAfterStop = pub.mock.calls.filter(([k, m]) => k === 'trajectory' && m.points?.length > 0);
   expect(sentAfterStop).toHaveLength(1);
-});
-
-it('armMotors keeps VAXOR protocol-scale policy_defaults instead of applying CERB kp/kd', async () => {
-  const { store, actions, data } = await fixture();
-  store.modelTransmissions = {
-    model: data.MODEL,
-    groups: [
-      { name: 'arm', motors: [{ id: 1 }], joints: ['elbow'], direct_mapping: true },
-      { name: 'wrist', motors: [{ id: 2 }], joints: ['wrist_pitch'], direct_mapping: true },
-    ],
-    policy_defaults: { 1: { kp: 30, kd: 1 }, 2: { kp: 0.008, kd: 1.0 } },
-    error: '',
-  };
-  store.transmissionStatus = {
-    last: Date.now(),
-    data: {
-      model: data.MODEL,
-      joint_names: ['elbow', 'wrist_pitch'],
-      trajectory_enabled: true,
-      policy_defaults: { 1: { kp: 30, kd: 1 }, 2: { kp: 0.008, kd: 1.0 } },
-    },
-  };
-  data.applyCommandStatus({
-    model: data.MODEL,
-    joint_names: ['elbow', 'wrist_pitch'],
-    mode: 'trajectory',
-    output_topic: '/motor/command',
-    feedback_fresh: true,
-    controllers_ready: true,
-    active_controllers: [],
-    trajectory_output_topic: '/host_control/trajectory_controller/follow_joint_trajectory',
-    gravity_enabled: false,
-    effort_gain: 1,
-  });
-  store.motors.set(2, { status: { online: true, lifecycle: 4 }, motion: { position: 0 } });
-  const action = {
-    target_ids: [1, 2],
-    points: [
-      { motor_id: 1, time_from_start_ms: 0, position: 0 },
-      { motor_id: 2, time_from_start_ms: 0, position: 0 },
-      { motor_id: 1, time_from_start_ms: 1000, position: 0.1 },
-      { motor_id: 2, time_from_start_ms: 1000, position: 0.1 },
-    ],
-  };
-  vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => action }));
-
-  const running = actions.playAction('mixed.json', { enable: true, loop: false, kp: 80, kd: 2 });
-  await vi.advanceTimersByTimeAsync(900);
-  expect(submitPolicy).toHaveBeenCalledTimes(1);
-  expect(submitPolicy.mock.calls[0][0]).toEqual([
-    { motor_id: 1, enabled: true, kp: 80, kd: 2, confirm_unprotected: false },
-    { motor_id: 2, enabled: true, kp: 0.008, kd: 1.0, confirm_unprotected: false },
-  ]);
-  expect(actions.playbackSnapshot().detail).toContain('VAXOR 沿用型号默认增益');
-  actions.stopPlayback();
-  await vi.advanceTimersByTimeAsync(50);
-  await running;
-
-  // returnToZero also preserves VAXOR defaults, and zero gains remain zero
-  submitPolicy.mockClear();
-  const rtz = actions.returnToZero({ enable: true, kp: 80, kd: 2 });
-  await vi.advanceTimersByTimeAsync(900);
-  expect(submitPolicy).toHaveBeenCalledTimes(1);
-  expect(submitPolicy.mock.calls[0][0]).toEqual([
-    { motor_id: 1, enabled: true, kp: 80, kd: 2, confirm_unprotected: false },
-    { motor_id: 2, enabled: true, kp: 0.008, kd: 1.0, confirm_unprotected: false },
-  ]);
-  actions.stopPlayback();
-  await vi.advanceTimersByTimeAsync(50);
-  await rtz;
-
-  expect(actions.resolvePlaybackMotorGains(store, data.MODEL, 2, 0, 0)).toEqual({
-    kp: 0, kd: 0, usedDefault: true,
-  });
+  expect(submitPolicy).not.toHaveBeenCalled();
 });

@@ -93,9 +93,6 @@ export function mount(_root: HTMLElement | null, _ctx: any): MountedPanel {
     hint: $('actHint') as HTMLElement,
     summary: $('actionSummary') as HTMLElement,
     stop: $('btnActStop') as HTMLButtonElement,
-    enable: $('actEnable') as HTMLInputElement,
-    kp: $('actKp') as HTMLInputElement,
-    kd: $('actKd') as HTMLInputElement,
     loop: $('actLoop') as HTMLInputElement,
     returnZero: document.getElementById('actReturnZero') as HTMLInputElement | null,
     file: $('actFile') as HTMLInputElement,
@@ -285,10 +282,7 @@ export function mount(_root: HTMLElement | null, _ctx: any): MountedPanel {
     const play = target.closest<HTMLElement>('button[data-action="play"]');
     if (play) {
       void playAction(play.dataset.name!, {
-        kp: readNumber(local.kp, 30),
-        kd: readNumber(local.kd, 1),
         loop: local.loop.checked,
-        enable: local.enable.checked,
         returnToZero: Boolean(local.returnZero?.checked),
       });
       return;
@@ -298,14 +292,9 @@ export function mount(_root: HTMLElement | null, _ctx: any): MountedPanel {
   });
   local.stop.addEventListener('click', stopPlayback);
   local.zeroBtn?.addEventListener('click', () => {
-    void returnToZero({
-      kp: readNumber(local.kp, 30),
-      kd: readNumber(local.kd, 1),
-      enable: local.enable.checked,
-    });
+    void returnToZero();
   });
   local.importButton.addEventListener('click', () => { void onImport(); });
-  local.enable.addEventListener('change', () => render());
 
   let panelActive = !_root;
   function refreshOnRun() {
@@ -322,9 +311,8 @@ export function mount(_root: HTMLElement | null, _ctx: any): MountedPanel {
     local.summary.textContent = running || player.phase === 'done'
       ? `${player.name}${player.loop ? ' · 循环' : ''}`
       : player.phase === 'error' ? '错误' : `${bvhSources.length} BVH · ${actions.length} JSON`;
-    const hintText = '播放：就绪检查 → '
-      + (local.enable.checked ? '武装 kp/kd（已勾选「使能」）' : '跳过武装')
-      + ' → 已保存的 BVH 关节轨迹 / JSON 按文件插值 → JTC 播放（含起点引导，末点验收）；取消保持位置，全部软停请使用停止控件；点 JSON 文件名展开内容';
+    const hintText = '播放：请先在「关节」栏使能电机（动作库不下发策略与增益）'
+      + ' → 就绪检查 → 已保存的 BVH 关节轨迹 / JSON 按文件插值 → JTC 播放（含起点引导，末点验收）；取消保持位置，全部软停请使用停止控件；点 JSON 文件名展开内容';
     local.hint.title = hintText;
     local.hint.setAttribute?.('aria-label', hintText);
     if (player.phase === 'error') setResult(player.error, 'err');
@@ -347,9 +335,4 @@ export function mount(_root: HTMLElement | null, _ctx: any): MountedPanel {
       globalThis.removeEventListener?.('hashchange', refreshOnRun);
     },
   };
-}
-
-function readNumber(input: HTMLInputElement, fallback: number): number {
-  const value = parseFloat(input.value);
-  return Number.isFinite(value) && value >= 0 ? value : fallback;
 }

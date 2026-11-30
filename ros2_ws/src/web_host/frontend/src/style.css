@@ -1085,52 +1085,66 @@ tr:hover {
   }
 }
 
-.objects-area .readout-cards summary .sum {
+.readout-cards summary .sum {
   white-space: nowrap;
   flex: none;
 }
-.objects-area .readout-cards .motor-cards {
+.readout-cards .motor-cards {
   display: grid;
+  grid-template-columns: 1fr;
   gap: 8px;
-  margin: 10px 9px;
+  margin: 8px;
 }
-.objects-area .readout-cards .motor-card {
+.readout-cards .motor-card {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   width: 100%;
   min-width: 0;
-  gap: 5px;
-  padding: 8px;
+  gap: 6px;
+  padding: 10px 12px;
   text-align: left;
-  background: #152024;
-  border: 1px solid #2d4046;
-  border-radius: 7px;
+  background: #111d28;
+  border: 1px solid #293d4c;
+  border-radius: 8px;
   color: var(--text);
 }
-.objects-area .readout-cards .motor-card:hover {
+.readout-cards .motor-card:hover {
   border-color: #638d7e;
 }
-.objects-area .readout-cards .motor-card.on {
-  background: #192b29;
-  border-color: #6ab99a;
-  box-shadow: inset 3px 0 #85dfb8;
+.readout-cards .motor-card.on {
+  background: #1b3338;
+  border-color: #76dfc399;
+  box-shadow: inset 3px 0 var(--accent);
 }
 .motor-card-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
+}
+.motor-card-id-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
 }
 .motor-card-heading strong {
-  font: 600 16px var(--mono);
+  font: 600 15px var(--mono);
+  color: #f0f6fa;
+  white-space: nowrap;
 }
 .motor-card-state {
-  padding: 2px 6px;
-  border-radius: 4px;
+  flex: none;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
   color: #a0afb4;
   background: #a0afb414;
-  font-size: 9px;
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
 }
 .motor-card-state.online {
   color: #a4dfc6;
@@ -1141,40 +1155,65 @@ tr:hover {
   background: #e885761c;
 }
 .motor-card-model {
-  font: 10px var(--mono);
-  overflow-wrap: anywhere;
-  color: #aec5c7;
+  font: 11px var(--mono);
+  color: #9db6c6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.motor-card-bus {
+.motor-card-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.motor-card-bus {
+  display: inline-flex;
+  align-items: center;
   gap: 5px;
-  color: #789499;
-  font-size: 9px;
+  color: #8ea7b8;
+  font-size: 11px;
+  white-space: nowrap;
 }
 .motor-card-metrics {
   display: grid;
-  gap: 3px;
-  margin-top: 3px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 2px;
+  padding-top: 7px;
+  border-top: 1px solid #1f313f;
+}
+.objects-area .readout-cards .motor-card-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
 }
 .motor-card-metrics > span {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 5px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   min-width: 0;
+  padding: 5px 6px;
+  border-radius: 5px;
+  background: #0c151d;
 }
 .motor-card-metrics > span > span {
-  color: var(--dim);
+  color: #7f97a8;
   font-size: 10px;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 .motor-card-metrics small {
   font-size: 9px;
-  color: var(--dim-2);
+  color: #678091;
 }
 .motor-card-metrics b {
-  font: 400 11px var(--mono);
-  overflow-wrap: anywhere;
+  font: 500 12px var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #e4eef4;
+  line-height: 1.25;
 }
 .motor-card-empty {
   color: #789499;
@@ -1202,11 +1241,15 @@ tr:hover {
 #jointControlResult:empty { display: none; }
 
 .motor-card-control-detail {
-  font-size: 9px;
-  color: var(--dim);
-  line-height: 1.4;
+  font-size: 11px;
+  color: #7e97a8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.motor-card-state { max-width: 150px; white-space: normal; text-align: right; }
+.motor-card-control-detail.fault {
+  color: #f2a69e;
+}
 
 .workspace-grid.device-workspace {
   grid-template-columns: minmax(190px, 250px) minmax(0, 1fr);
@@ -1488,16 +1531,9 @@ input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px 
 .legacy-panel .joints .jid { font-size: 11px; }
 .legacy-panel .joints .jpos, .legacy-panel .joints .jstate { font-size: 10px; }
 .legacy-panel button.primary { background: var(--accent); color: #123a30; font-weight: 600; }
-.objects-area .readout-cards .motor-cards { margin: 8px; gap: 8px; }
-.objects-area .readout-cards .motor-card { padding: 10px; gap: 5px; background: #111d28; border-color: #2e4353; border-radius: 7px; }
-.objects-area .readout-cards .motor-card.on { background: #1b3338; border-color: #76dfc399; box-shadow: inset 3px 0 var(--accent); }
-.motor-card-heading strong { font-size: 17px; }
-.motor-card-state { font-size: 10px; padding: 3px 6px; }
-.motor-card-model { font-size: 11px; color: #c3d5e0; }
-.motor-card-bus, .motor-card-control-detail { font-size: 10px; color: #9bb3c4; }
-.motor-card-metrics { gap: 4px; }
-.motor-card-metrics > span > span, .motor-card-metrics b { font-size: 11px; }
-.motor-card-metrics small { font-size: 10px; color: #93afc0; }
+.readout-cards .motor-cards { margin: 8px; gap: 8px; }
+.readout-cards .motor-card { padding: 10px 12px; gap: 6px; background: #111d28; border-color: #293d4c; border-radius: 8px; }
+.readout-cards .motor-card.on { background: #1b3338; border-color: #76dfc399; box-shadow: inset 3px 0 var(--accent); }
 .tree-footer { padding: 10px; font-size: 10px; color: #9ab1c1; }
 .inspector-scroll { padding: 10px 9px; }
 .inspector .cmd th { font-size: 10px; }
@@ -1560,8 +1596,8 @@ input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px 
   .stage-toolbar { height: 29px; }
   .observer-hidden .observer-area { height: 100%; }
   .inspector-scroll { overflow: auto; }
-  .objects-area .readout-cards .motor-cards { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
-  .objects-area .readout-cards .motor-card { min-width: 0; }
+  .readout-cards .motor-cards { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .readout-cards .motor-card { min-width: 0; }
   .toast { top: auto; bottom: 40px; right: 10px; left: 62px; max-width: none; }
   .observer-head { flex-wrap: wrap; min-height: 42px; }
   .observer-tabs { gap: 9px; }

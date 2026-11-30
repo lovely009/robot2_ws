@@ -1476,7 +1476,6 @@ test('BVH 动作库播放下发关节指令并留在调试页', async ({page}) =
     return route.fulfill({status: 404, json: {error: '未知接口'}});
   });
   await page.goto('/workbench/#/run');
-  await page.locator('#actEnable').uncheck();
   await expect(page.locator('#actList')).toContainText('wrist.bvh');
   await expect(page.locator('#actList')).not.toContainText('unsaved.bvh');
   await page.locator('#actList').getByRole('button', {name: '播放', exact: true}).click();
@@ -1501,7 +1500,6 @@ test('旧状态夹具动作库下发使用同步MCU时间，取消不伪造完�
       {motor_id:1,time_from_start_ms:0,position:.15,velocity:0},
       {motor_id:1,time_from_start_ms:100,position:.16,velocity:0}]}}));
   await page.goto('/workbench/#/run');
-  await page.locator('#actEnable').uncheck();
   await page.locator('#actList').getByRole('button',{name:'播放',exact:true}).click();
   const requests=()=>fixture.publishes.filter(p=>p.topic==='/control/trajectory' && Number(p.msg.count)>0);
   await expect.poll(()=>requests().length).toBe(1);

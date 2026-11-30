@@ -43,12 +43,15 @@ function cardHtml(id: number): string {
   const bus = Number.isInteger(st.bus_index) ? st.bus_index : t.bus_index;
   return `<button type="button" class="motor-card${id === store.selectedId ? ' on' : ''}"
       data-id="${id}" aria-pressed="${id === store.selectedId}" title="${escapeHtml(fullDetail(id))}">
-    <span class="motor-card-heading"><strong>m${id}</strong>
+    <span class="motor-card-heading">
+      <span class="motor-card-id-group"><strong>m${id}</strong><span class="motor-card-model">${escapeHtml(t.model_name || '未绑定型号')}</span></span>
       <span class="motor-card-state${fault ? ' fault' : online ? ' online' : ''}"
-        title="${escapeHtml(text)}">${state}</span></span>
-    <span class="motor-card-model">${escapeHtml(t.model_name || '未绑定型号')}</span>
-    <span class="motor-card-bus"><i class="dot ${online ? 'green' : 'amber'}"></i>${busLabel(bus)} · ${view.connection}</span>
-    <span class="motor-card-control-detail">${view.execution} · ${view.protocol}${fault ? ' · ' + view.health : ''}</span>
+        title="${escapeHtml(text)}">${state}</span>
+    </span>
+    <span class="motor-card-meta">
+      <span class="motor-card-bus"><i class="dot ${online ? 'green' : 'amber'}"></i>${busLabel(bus)} · ${view.connection}</span>
+      <span class="motor-card-control-detail${fault ? ' fault' : ''}">${fault ? escapeHtml(view.health) : `${escapeHtml(view.execution)} · ${escapeHtml(view.protocol)}`}</span>
+    </span>
     <span class="motor-card-metrics">
       <span><span>位置 <small>rad</small></span><b>${fmt(mo.position, 3)}</b></span>
       <span><span>速度 <small>rad/s</small></span><b>${fmt(mo.velocity, 3)}</b></span>

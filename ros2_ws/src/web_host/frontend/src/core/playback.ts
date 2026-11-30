@@ -1,9 +1,9 @@
 // MotorTrajectory 动作文件经低频客户端转换成 JTC action，不再上传 MCU。
 import { store, MODEL, JOINT_OF_MOTOR, markDirty, DIRTY, beginTrajectory } from './store';
 import { LIFECYCLE, TRAJ_MAX_PLAN_POINTS, TRAJ_MAX_MOTORS, TRAJ_STATE_TIMEOUT_PAD_MS } from './format';
-import { pub, publishTrajectory, isConnected, submitPolicy, getConnectionGeneration } from './ros';
+import { pub, publishTrajectory, isConnected, getConnectionGeneration } from './ros';
 import { controlGroups, controlSessionError, rawCouplingError } from './joint_control';
-import { controlTargetsError, describeMotorState, policyRequestState, applyPolicySubmission, confirmPolicyIntent, stopPolicyIntents } from './motor_state';
+import { controlTargetsError, describeMotorState, stopPolicyIntents } from './motor_state';
 import { isUnprotected } from './control_policy';
 import { buildBvhPlan, loadBvhMotion } from './bvh_playback';
 
@@ -81,9 +81,6 @@ const player = {
   raw: false,
   round: 0,
   loop: false,
-  enable: true,
-  kp: 30,
-  kd: 1,
   durationMs: 0,
   sessionId: Date.now(),
   tidSeq: Math.floor(Math.random() * 0xfffffffe) + 1,
@@ -263,80 +260,9 @@ async function waitPlan(tid: number) {
   return 'timeout';
 }
 
-export function playbackPolicyDefaults(state: any, model: string): Record<number, { kp: number; kd: number }> {
-  const runtime = state.transmissionStatus;
-  if (runtime?.data?.model === model && Object.hasOwn(runtime.data, 'policy_defaults')) {
-    return runtime.data.policy_defaults || {};
-  }
-  if (state.modelTransmissions?.model === model) {
-    return state.modelTransmissions.policy_defaults || {};
-  }
-  return {};
-}
-
-export function resolvePlaybackMotorGains(
-  state: any,
-  model: string,
-  motorId: number,
-  requestedKp: number,
-  requestedKd: number,
-): { kp: number; kd: number; usedDefault: boolean } {
-  const entry = playbackPolicyDefaults(state, model)?.[motorId];
-  if (
-    entry
-    && Number.isFinite(entry.kp) && entry.kp > 0 && entry.kp < 1
-    && Number.isFinite(entry.kd) && entry.kd >= 0
-  ) {
-    return {
-      kp: requestedKp === 0 ? 0 : entry.kp,
-      kd: requestedKd === 0 ? 0 : entry.kd,
-      usedDefault: true,
-    };
-  }
-  return { kp: requestedKp, kd: requestedKd, usedDefault: false };
-}
-
-async function armMotors(): Promise<boolean> {
-  assertPlaybackSession();
-  let usedDefault = false;
-  const targets = player.ids.map((motor_id) => {
-    const gains = resolvePlaybackMotorGains(store, player.model, motor_id, player.kp, player.kd);
-    if (gains.usedDefault) usedDefault = true;
-    return {
-      motor_id,
-      enabled: true,
-      kp: gains.kp,
-      kd: gains.kd,
-      confirm_unprotected: isUnprotected(motor_id),
-    };
-  });
-  const ticket = await submitPolicy(targets);
-  assertPlaybackSession();
-  if (player.cancelRequested) throw new Error('已停止');
-  applyPolicySubmission(
-    store,
-    targets.map(({ motor_id, enabled, kp, kd }) => ({ motor_id, enabled, kp, kd })),
-    ticket,
-  );
-  markDirty(DIRTY.POLICY);
-  const deadline = Date.now() + 3000;
-  while (true) {
-    assertPlaybackSession();
-    if (player.cancelRequested) throw new Error('已停止');
-    const outcome = policyRequestState(store, ticket, player.ids, true);
-    if (outcome.error) throw new Error(outcome.error);
-    if (outcome.confirmed) {
-      confirmPolicyIntent(store, player.ids, ticket);
-      return usedDefault;
-    }
-    if (Date.now() >= deadline) throw new Error('MCU 未确认本次使能策略，拒绝播放');
-    await sleep(50);
-  }
-}
-
 export async function playAction(
   name: string,
-  options: { kp: number; kd: number; loop: boolean; enable: boolean; returnToZero?: boolean },
+  options: { loop: boolean; returnToZero?: boolean } = { loop: false },
 ): Promise<void> {
   if (player.phase === 'running') return;
   if (!isConnected()) {
@@ -353,10 +279,7 @@ export async function playAction(
   player.modelMetadata = store.modelTransmissions;
   player.ids = [];
   player.name = name;
-  player.kp = options.kp;
-  player.kd = options.kd;
   player.loop = options.loop;
-  player.enable = options.enable;
   player.planStarted = false;
   player.jointPlan = null;
   player.loading = new AbortController();
@@ -391,6 +314,8 @@ export async function playAction(
     }
     const blocked = playbackReadinessError(ids);
     if (blocked) throw new Error(blocked);
+    const authority = controlTargetsError(store, ids);
+    if (authority) throw new Error(`${authority}；请先在「关节」栏使能电机`);
     const unprotected = ids.filter(isUnprotected);
     if (unprotected.length && !window.confirm(
         `m${unprotected.join('、m')} 的设备侧限位保护当前是关闭的：\n\n` +
@@ -405,19 +330,6 @@ export async function playAction(
     await sleep(CANCEL_SETTLE_MS);
     assertPlaybackSession();
     if (player.cancelRequested) throw new Error('已停止');
-
-    if (player.enable) {
-      const hasDefaultScaled = player.ids.some(
-        (id) => resolvePlaybackMotorGains(store, player.model, id, player.kp, player.kd).usedDefault,
-      );
-      player.detail = `武装 kp=${player.kp} kd=${player.kd}${hasDefaultScaled ? '（VAXOR 沿用型号默认增益）' : ''}…`;
-      announce();
-      await armMotors();
-      if (player.cancelRequested) throw new Error('已停止');
-    } else {
-      player.detail = '跳过武装（未勾选「使能」）';
-      announce();
-    }
 
     for (player.round = 0; ; player.round++) {
       const tid = await sendPlan();
@@ -469,9 +381,7 @@ export async function playAction(
   }
 }
 
-export async function returnToZero(
-  options: { kp: number; kd: number; enable: boolean },
-): Promise<void> {
+export async function returnToZero(): Promise<void> {
   if (player.phase === 'running') return;
   if (!isConnected()) {
     player.phase = 'error';
@@ -487,11 +397,7 @@ export async function returnToZero(
   player.modelMetadata = store.modelTransmissions;
   player.ids = [];
   player.name = '回初始位';
-  player.kp = options.kp;
-  player.kd = options.kd;
   player.loop = false;
-  player.raw = false;
-  player.enable = options.enable;
   player.planStarted = false;
   player.jointPlan = null;
   player.loading = new AbortController();
@@ -512,6 +418,8 @@ export async function returnToZero(
     if (!ids.length) throw new Error('缺少可控关节到电机的映射');
     const blocked = playbackReadinessError(ids);
     if (blocked) throw new Error(blocked);
+    const authority = controlTargetsError(store, ids);
+    if (authority) throw new Error(`${authority}；请先在「关节」栏使能电机`);
     const unprotected = ids.filter(isUnprotected);
     if (unprotected.length && !window.confirm(
         `m${unprotected.join('、m')} 的设备侧限位保护当前是关闭的：\n\n` +
@@ -530,19 +438,6 @@ export async function returnToZero(
     await sleep(CANCEL_SETTLE_MS);
     assertPlaybackSession();
     if (player.cancelRequested) throw new Error('已停止');
-
-    if (player.enable) {
-      const hasDefaultScaled = player.ids.some(
-        (id) => resolvePlaybackMotorGains(store, player.model, id, player.kp, player.kd).usedDefault,
-      );
-      player.detail = `武装 kp=${player.kp} kd=${player.kd}${hasDefaultScaled ? '（VAXOR 沿用型号默认增益）' : ''}…`;
-      announce();
-      await armMotors();
-      if (player.cancelRequested) throw new Error('已停止');
-    } else {
-      player.detail = '跳过武装（未勾选「使能」）';
-      announce();
-    }
 
     const tid = await sendPlan();
     player.detail = `平滑回初始位并保持 · ${zeroPlan.durationMs}ms`;

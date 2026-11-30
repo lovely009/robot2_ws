@@ -32,6 +32,11 @@ MAIN_SRC="$MAIN_REPO/ros2_ws/src"
 
 echo "=== Syncing shared packages: $DEV_SRC -> $MAIN_SRC ==="
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/can_bridge_msgs/" "$MAIN_SRC/can_bridge_msgs/"
+rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/micro_ros_msgs/" "$MAIN_SRC/micro_ros_msgs/"
+rsync "${RSYNC_OPTS[@]}" \
+  --exclude='tools/' \
+  --exclude='test/' \
+  "$DEV_SRC/micro_ros_agent/" "$MAIN_SRC/micro_ros_agent/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_dynamics/" "$MAIN_SRC/robot_dynamics/"
 rsync "${RSYNC_OPTS[@]}" \
   --exclude='robot_transmission/mujoco_positions.py' \

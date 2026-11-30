@@ -2,7 +2,6 @@
 
 ```bash
 source /opt/ros/humble/setup.bash
-source micro_ros_agent/install/setup.bash
 source ros2_ws/install/setup.bash
 ros2 launch robot_bringup robot.launch.py
 ```

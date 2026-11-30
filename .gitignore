@@ -8,9 +8,6 @@
 /ros2_ws/build/
 /ros2_ws/install/
 /ros2_ws/log/
-/micro_ros_agent/build/
-/micro_ros_agent/install/
-/micro_ros_agent/log/
 
 # 测试 fixture 中误生成的独立 colcon 工作区
 /ros2_ws/src/motor_hardware_interface/test/fixtures/build/

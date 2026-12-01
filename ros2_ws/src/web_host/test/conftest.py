@@ -16,8 +16,13 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def forbid_real_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
-    def guarded(*args: Any, **kwargs: Any) -> None:
+    real_popen = subprocess.Popen
+
+    def guarded(*args: Any, **kwargs: Any) -> Any:
         target = args[0] if args else kwargs.get('args')
+        # motion_worker 是无 ROS/无端口的纯离线 IK 子进程，允许在动作转换测试中运行。
+        if isinstance(target, (list, tuple)) and 'web_host.motion_worker' in target:
+            return real_popen(*args, **kwargs)
         raise AssertionError(
             f'test is not allowed to spawn a real process: {target!r}'
             '（请注入 popen_factory 假体）'

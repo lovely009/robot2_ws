@@ -69,12 +69,14 @@ def _catalog_fingerprint(jobs, request, names):
     if isinstance(model_name, str) and model_name and jobs.models_root is not None:
         model_dir = Path(jobs.models_root) / model_name
         if model_dir.is_dir():
-            sim_cfg = model_dir / 'config' / 'simulation_limits.yaml'
-            if sim_cfg.is_file():
-                try:
-                    hasher.update(b'\0simcfg\0' + sim_cfg.read_bytes())
-                except OSError:
-                    pass
+            for cfg_name in ('simulation_limits.yaml', 'motion_preview_limits.yaml'):
+                sim_cfg = model_dir / 'config' / cfg_name
+                if sim_cfg.is_file():
+                    try:
+                        hasher.update(b'\0simcfg\0' + sim_cfg.read_bytes())
+                    except OSError:
+                        pass
+                    break
             mujoco_dir = model_dir / 'mujoco'
             if mujoco_dir.is_dir():
                 for xml in sorted(mujoco_dir.glob('*.xml')):

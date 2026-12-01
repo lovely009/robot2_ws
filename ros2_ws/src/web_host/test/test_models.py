@@ -17,15 +17,14 @@ PKG = Path(__file__).resolve().parent.parent
 LEGACY_MODELS = PKG / 'test/fixtures/robot_description/models'
 
 
-def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware():
+def test_full_body_driver_covers_all_confirmed_ids_and_urdf_joints():
     import xml.etree.ElementTree as ET
     root = PKG.parent / 'robot_description/models'
     metadata = model_transmissions('full_body_robot', root)
     groups = metadata['groups']
-    assert metadata['mapping_kind'] == 'topology'
-    assert metadata['hardware_ready'] is False
-    assert metadata['driver_file'] == '' and metadata['policy_defaults'] == {}
-    assert metadata['direct_joints'] == {}
+    assert 'mapping_kind' not in metadata
+    assert metadata.get('hardware_ready') is not False
+    assert metadata['driver_file'].endswith('motor_driver.yaml')
     ids = [m['id'] for g in groups for m in g['motors']]
     assert len(ids) == 37 and set(ids) == set(range(1, 38))
     joints = [j for g in groups for j in g['joints']]
@@ -37,7 +36,6 @@ def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware()
     waist = next(g for g in coupled if g['name'] == 'waist')
     assert [m['id'] for m in waist['motors']] == [2, 3]
     assert waist['joints'] == ['waist_pitch', 'waist_roll']
-    assert all(not g['direct_mapping'] for g in groups)
 
 
 @pytest.mark.parametrize('fault', ['unconfirmed_id', 'duplicate_id', 'boolean_id',

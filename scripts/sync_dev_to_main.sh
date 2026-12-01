@@ -47,10 +47,13 @@ rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_description/config/" "$MAIN_SRC/robot_d
 rsync "${RSYNC_OPTS[@]}" \
   --exclude='mujoco/' \
   --exclude='cad/' \
+  --exclude='tools/' \
   --exclude='*.hil.*' \
   --exclude='*.simulation.*' \
-  --exclude='tools/build_weighed_mujoco.py' \
-  --exclude='tools/build_hil_config.py' \
+  --exclude='*.180deg.*' \
+  --exclude='*.standalone.urdf' \
+  --exclude='config/simulation_limits.yaml' \
+  --exclude='config/simulation_topology.yaml' \
   "$DEV_SRC/robot_description/models/full_body_robot/" "$MAIN_SRC/robot_description/models/full_body_robot/"
 
 echo "=== Syncing shared web_host backend & frontend modules ==="
@@ -75,6 +78,7 @@ DIVERGENT=(
   "web_host/frontend/src/panels/motion_preview.ts"
   "web_host/frontend/src/components/MotionWorkbench.vue"
   "robot_bringup/bench_manager/node.py"
+  "robot_bringup/bench_manager/feedback_manager.py"
   "robot_bringup/launch/bench.launch.py"
 )
 for rel in "${DIVERGENT[@]}"; do

@@ -102,26 +102,12 @@ class FirmwareFeedbackManager:
         if not isinstance(model, str) or (model and not _MODEL.fullmatch(model)):
             raise ValueError('模型必须是单层目录名')
 
-    def _model_files(self, model: str, simulation: bool = False):
+    def _model_files(self, model: str):
         self.validate_name(model)
         if not self.models_root:
             raise ValueError('找不到模型根目录')
         base = self.models_root / model
-        driver = base / 'config' / 'motor_driver.yaml'
-        urdf = base / 'urdf' / f'{model}.urdf'
-        simulation_driver = base / 'config' / 'motor_driver.simulation.yaml'
-        host_hil_driver = base / 'config' / 'motor_driver.hil.yaml'
-        if host_hil_driver.is_file():
-            simulation_driver = host_hil_driver
-        if simulation and simulation_driver.is_file():
-            driver = simulation_driver
-            control_urdf = base / 'urdf' / f'{model}.hil.urdf'
-            if model == 'full_body_robot' and not control_urdf.is_file():
-                raise ValueError(f'模型 {model} 缺少 HIL 控制 URDF，请运行 build_hil_config.py')
-            urdf = control_urdf if control_urdf.is_file() else base / 'urdf' / f'{model}.standalone.urdf'
-            if not urdf.is_file():
-                raise ValueError(f'模型 {model} 的仿真 mapping 缺少 standalone URDF：{urdf}')
-        return driver, urdf
+        return base / 'config' / 'motor_driver.yaml', base / 'urdf' / f'{model}.urdf'
 
     def _validate(self, model: str) -> None:
         driver, urdf = self._model_files(model)
@@ -185,26 +171,20 @@ class FirmwareFeedbackManager:
             self._unhealthy_since = None
 
     def reconcile(self, model: str, agent_running: bool = False,
-                  simulation_running: bool = False,
-                  firmware_simulation: bool = False,
                   external_publishers: list[str] | None = None,
                   motor_ids: list[int] | None = None, session_id: int = 0,
                   faulted_motor_ids: list[int] | None = None) -> None:
         self._desired = model
         self._error = ''
-        hil = simulation_running and firmware_simulation
-        publish_states = not hil
         source, reason = 'firmware', 'MCU 反馈与 ros2_control 控制会话'
-        if simulation_running and not hil:
-            source, reason = 'simulation', '由仿真会话提供关节反馈'
-        elif external_publishers:
+        if external_publishers:
             source, reason = 'external', '由外部关节源提供反馈'
         elif not model:
             source, reason = 'waiting', '等待选择模型'
         elif not agent_running:
             source, reason = 'waiting', '等待 Agent'
-        self._source = 'simulation' if hil else source
-        self._reason = f'仿真关节反馈；{reason}' if hil else reason
+        self._source = source
+        self._reason = reason
         if source != 'firmware':
             if self.status()['state'] != 'stopped':
                 self.stop()
@@ -214,30 +194,23 @@ class FirmwareFeedbackManager:
             return
         status = self.status()
         try:
-            driver, urdf = self._model_files(model, simulation=hil)
-            # 保留既有 _validate(model) 扩展点；仅实际仿真 mapping 需要新路径。
-            transmission = (self._validate_files(model, driver, urdf)
-                            if driver.name in ('motor_driver.simulation.yaml', 'motor_driver.hil.yaml')
-                            else self._validate(model))
+            driver, urdf = self._model_files(model)
+            transmission = self._validate(model)
             available = set(transmission.actuator_ids.values() if motor_ids is None else motor_ids)
             selected = sorted({transmission.actuator_ids[name]
                 for group in transmission.groups
-                if driver.name == 'motor_driver.hil.yaml' or all(
-                    transmission.actuator_ids[name] in available for name in group.actuators)
+                if all(transmission.actuator_ids[name] in available for name in group.actuators)
                 for name in group.actuators if transmission.actuator_ids[name] in available})
             ids = ','.join(map(str, selected)) if motor_ids is not None else ''
             session = str(session_id)
-            profile = self.models_root / model / 'config' / 'fastdds_udp.xml'
-            override_dds_profile = str(profile) if hil and profile.is_file() else ''
-            inherited_dds_profile = getattr(self._systemd, '_environ', {}).get(
+            dds_profile = getattr(self._systemd, '_environ', {}).get(
                 'FASTRTPS_DEFAULT_PROFILES_FILE', '')
-            dds_profile = override_dds_profile or inherited_dds_profile
-            key = (model, ids, session, publish_states, dds_profile)
+            key = (model, ids, session, True, dds_profile)
             now = time.monotonic()
             same_context = (
                 status['model'] == model and status['execution'] == 'ros2_control'
                 and (status['session_id'] == session or (session_id == 0 and motor_ids == []))
-                and status['publishes_joint_states'] == publish_states
+                and status['publishes_joint_states'] is True
                 and status['dds_profile'] == dds_profile)
             matching = (status['state'] == 'running' and same_context
                         and status['motor_ids'] == ids and bool(selected))
@@ -258,7 +231,7 @@ class FirmwareFeedbackManager:
                     self._inventory_since = now
                 if now - self._inventory_since < INVENTORY_SETTLE_S:
                     if status['state'] != 'running':
-                        self._source = 'simulation' if hil else 'waiting'
+                        self._source = 'waiting'
                     self._reason = '等待电机在线列表稳定'
                     return
             if not selected:
@@ -268,7 +241,7 @@ class FirmwareFeedbackManager:
                     self._stop_control()
                 self._attempt = None
                 self._attempt_count = 0
-                self._source = 'simulation' if hil else 'waiting'
+                self._source = 'waiting'
                 self._reason = ('等待新鲜电机反馈' if not motor_ids
                                 else '等待完整传动组的电机反馈')
                 return
@@ -289,7 +262,7 @@ class FirmwareFeedbackManager:
                     return
             if status['state'] != 'running' and faulted_motor_ids and any(
                     mid in faulted_motor_ids for mid in selected):
-                self._source = 'simulation' if hil else 'waiting'
+                self._source = 'waiting'
                 self._reason = '等待电机故障清除'
                 return
             if self._attempt == key:
@@ -317,13 +290,11 @@ class FirmwareFeedbackManager:
                 f'model:={model}', f'motor_ids:={ids}',
                 f'motor_config_file:={driver}', f'urdf_file:={urdf}',
                 'start_controllers:=false',
-                f'publish_joint_states:={str(publish_states).lower()}',
-                f'publish_robot_state:={str(publish_states).lower()}',
+                'publish_joint_states:=true',
+                'publish_robot_state:=true',
             ], auto=True, session_env={MODEL_ENV: model, CONTROL_ENV: 'ros2_control',
                                       MOTORS_ENV: ids, SESSION_ENV: session,
-                                      PUBLISH_ENV: str(publish_states).lower(),
-                                      **({'FASTRTPS_DEFAULT_PROFILES_FILE': override_dds_profile}
-                                         if override_dds_profile else {})})
+                                      PUBLISH_ENV: 'true'})
         except (ValueError, OSError, RuntimeError, ET.ParseError) as exc:
             self.stop(reset_retry=False)
             self._error = str(exc)

@@ -162,7 +162,8 @@ def has_joint_mapping_source(model, root=None):
             or model in (".", "..")):
         return False
     return any((models_root / model / rel).is_file()
-               for rel in (_DRIVER_CONFIG, _TOPOLOGY_CONFIG))
+               for rel in (_DRIVER_CONFIG, 'config/model_motor_topology.yaml',
+                           'config/motor_topology.yaml', _TOPOLOGY_CONFIG))
 
 
 def simulation_model_joints(model, root=None):

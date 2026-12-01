@@ -68,7 +68,14 @@ class LivePose:
         self.root = source_names.index(solver.clip.joints[solver.source_root].name)
         self.source_ids = {i: source_names.index(j.name) for i, j in enumerate(solver.clip.joints) if not j.is_end}
         self.project = position_filter(simulation, solver.robot.independent) if simulation else None
-        self.cad = _CadJoints(simulation['directory'], solver.names) if simulation else None
+        self.cad = None
+        if simulation:
+            cad_xml = simulation['directory'] / 'mujoco' / f"{simulation['directory'].name}.xml"
+            if cad_xml.is_file():
+                try:
+                    self.cad = _CadJoints(simulation['directory'], solver.names)
+                except ModuleNotFoundError:
+                    pass
         links = status['robot_links']
         parents = {j.find('child').get('link'): j.find('parent').get('link') for j in ET.fromstring(urdf).findall('joint')}
         self.links = [solver.model.getFrameId(n, pin.FrameType.BODY) for n in links]

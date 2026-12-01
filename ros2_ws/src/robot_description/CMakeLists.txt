@@ -12,8 +12,6 @@ install(FILES README.md DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_installed_models test/test_installed_models.py)
-  ament_add_pytest_test(test_full_body_robot test/test_full_body_robot.py)
-  ament_add_pytest_test(test_full_body_native test/test_full_body_native.py)
 endif()
 
 ament_package()

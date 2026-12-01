@@ -14,13 +14,6 @@
 /ros2_ws/src/motor_hardware_interface/test/fixtures/install/
 /ros2_ws/src/motor_hardware_interface/test/fixtures/log/
 
-# STM32 / PlatformIO / host 测试构建产物
-/micro_ros_firmware/.pio/
-/micro_ros_firmware/.host-build/
-/micro_ros_firmware/build/
-/micro_ros_firmware/test/host/build/
-/micro_ros_firmware/libmicroros/
-
 # CMake 本地生成文件
 CMakeCache.txt
 CMakeFiles/
@@ -70,9 +63,6 @@ venv/
 Thumbs.db
 desktop.ini
 *:Zone.Identifier
-
-# MuJoCo 运行时日志（工作目录下自动生成）
-/MUJOCO_LOG.TXT
 
 # ROS 2 运行时日志目录（在包源码目录内就地运行 launch 会生成）
 /ros2_ws/src/**/log/

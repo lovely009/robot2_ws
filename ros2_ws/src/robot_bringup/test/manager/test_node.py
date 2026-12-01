@@ -385,8 +385,8 @@ def test_configure_subscribes_to_real_control_status_without_creating_a_ros_grap
     node.create_service = lambda kind, name, callback: services.append(name)
     node.create_timer = lambda *args: object()
     assert node.on_configure(None) is TransitionCallbackReturn.SUCCESS
-    from can_bridge_msgs.msg import MotorControlStateArray
-    assert subscriptions == [(MotorControlStateArray, '/motor/control_states', node._feedback_inventory.observe, 10),
+    from can_bridge_msgs.msg import MotorSystemState
+    assert subscriptions == [(MotorSystemState, '/motor/state', node._feedback_inventory.observe, 10),
                              (String, '/control/status', node._on_control_status, 10)]
     assert '/bench/start_gravity_feedforward' in services
     assert '/bench/stop_gravity_feedforward' in services

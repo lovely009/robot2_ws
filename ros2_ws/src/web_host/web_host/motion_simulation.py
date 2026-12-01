@@ -36,6 +36,14 @@ def _constraints_sha256(limits: dict, velocity_limit: float) -> str:
     ).hexdigest()
 
 
+def _limits_config_path(directory):
+    for filename in ('simulation_limits.yaml', 'motion_preview_limits.yaml'):
+        path = directory / 'config' / filename
+        if path.is_file():
+            return path
+    return None
+
+
 def registered_simulation(request, models_root):
     name = request.get('model')
     if name is None:
@@ -48,8 +56,8 @@ def registered_simulation(request, models_root):
     if models_root is None:
         return None
     directory = Path(models_root) / name
-    config_path = directory / 'config/simulation_limits.yaml'
-    if not config_path.is_file():
+    config_path = _limits_config_path(directory)
+    if config_path is None:
         return None
     source = (directory / 'urdf' / f'{name}.urdf').read_text()
     if request['urdf_text'].replace('\r\n', '\n') != source:
@@ -108,7 +116,10 @@ def load_mujoco():
 
 def cad_preview(simulation, names, positions):
     directory = simulation['directory']
-    current = yaml.safe_load((directory / 'config/simulation_limits.yaml').read_bytes())
+    config_path = _limits_config_path(directory)
+    if config_path is None:
+        raise ValueError('仿真限位已更新，请重新导入动作')
+    current = yaml.safe_load(config_path.read_bytes())
     if _constraints_sha256(current, simulation['velocity_limit_rad_s']) != simulation['config_sha256']:
         raise ValueError('仿真限位已更新，请重新导入动作')
     model_path = directory / 'mujoco' / f'{directory.name}.xml'

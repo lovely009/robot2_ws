@@ -13,7 +13,7 @@ from web_host.motion import MotionJobs, handle_motion
 
 
 @pytest.fixture
-def payload(legacy_model_reference):
+def payload():
     hierarchy = 'HIERARCHY\nROOT Spine3 { OFFSET 0 0 0 CHANNELS 6 Xposition Yposition Zposition Yrotation Xrotation Zrotation\n'
     for side, sign in [('Right', -1), ('Left', 1)]:
         for part, offset in [('UpperArm', 10), ('LowerArm', 30), ('Hand', 30)]:
@@ -21,7 +21,7 @@ def payload(legacy_model_reference):
         hierarchy += '} } }\n'
     hierarchy += '}\nMOTION\nFrames: 3\nFrame Time: 0.02\n'
     rows = (' '.join(['0', '100'] + ['0'] * 22) + '\n') * 3
-    urdf = legacy_model_reference / 'models/half_body_robot/urdf/half_body_robot.urdf'
+    urdf = Path(__file__).resolve().parent / 'fixtures/robot_description/models/half_body_robot/urdf/half_body_robot.urdf'
     return {'bvh_text': hierarchy + rows, 'urdf_text': urdf.read_text(),
             'bvh_name': '测试.bvh', 'urdf_name': 'half_body_robot.urdf'}
 
@@ -297,21 +297,3 @@ def test_combined_import_size_is_bounded(tmp_path, payload, library_source):
         assert not manager.jobs
     finally:
         manager.close()
-
-
-def test_shoulders_clip_automatically_maps_existing_joints(jobs, payload):
-    path = Path(__file__).resolve().parent / 'fixtures/1-4.bvh'
-    hierarchy, motion = path.read_text().split('MOTION\n', 1)
-    rows = motion.splitlines()
-    payload['bvh_text'] = hierarchy + 'MOTION\nFrames: 3\n' + '\n'.join(rows[1:5]) + '\n'
-    job = jobs.create(payload)
-    assert job['automatic_mapping']
-    assert job['mapping'] == {
-        'mode': 'shoulders12', 'source_to_robot': [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
-        'source': 'shoulder_r', 'joints': ['joint_link1', 'joint_link2']}
-    done = finish(jobs, job)
-    assert done['state'] == 'done', done
-    preview = json.loads(jobs.result(job['id'], 'preview.json'))
-    assert len(preview['times']) == 3
-    assert preview['duration'] == pytest.approx(2 * .041667)
-    assert len(preview['robot']['joint_positions'][0]) == 18

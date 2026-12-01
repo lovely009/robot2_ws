@@ -2,16 +2,17 @@
 
 ROS 2 Humble 机器人控制工程，包含真机主机控制、micro-ROS Agent、传动模型和网页工作台。此发布不包含 MCU 固件、仿真和模拟电机实现。
 
-电机控制链为 `JTC / follow_controller → MicroRosSystem → micro_ros_bridge → MCU → 电机`。主机生成周期目标，MCU 执行目标并处理本地故障和超时。
+电机控制链为 `JTC / follow_controller → MicroRosSystem → micro_ros_agent → MCU → 电机`。主机生成周期目标，MCU 执行目标并处理本地故障和超时。
 
 ## 目录
 
 | 目录或包 | 用途 |
 | --- | --- |
-| `can_bridge_msgs` / `micro_ros_agent` | 共享消息定义、Agent 和真机 CAN 工具 |
+| `can_bridge_msgs` / `micro_ros_msgs` / `micro_ros_agent` | 共享消息定义、Agent 和真机 CAN 工具 |
+| `bench_msgs` | 工作台服务接口定义 |
 | `robot_description` | URDF、传动配置、型号库和 CAD 来源 |
 | `robot_transmission` | 关节与执行器的位置、速度和力矩换算 |
-| `micro_ros_bridge` | MCU 协议编解码、会话和控制授权 |
+| `robot_dynamics` | 动力学与重力前馈计算 |
 | `motor_hardware_interface` | ros2_control 插件、控制入口和反馈桥 |
 | `robot_bringup` / `web_host` | 进程管理和网页工作台 |
 | `bvh_broadcaster` | BVH 回放与离线动作映射 |
@@ -36,7 +37,7 @@ source install/setup.bash
 ros2 launch robot_bringup robot.launch.py
 ```
 
-打开 `http://localhost:8080/workbench/`。仅保留并默认使用 `full_body_robot` 整机模型，旧的本地模型选型自动回退到整机。整机尚无已标定的 `motor_driver.yaml`，当前提供模型和动作预览，硬件控制保持不可用。
+打开 `http://localhost:8080/workbench/`。仅保留并默认使用 `full_body_robot` 整机模型，旧的本地模型选型自动回退到整机。整机驱动配置位于 `ros2_ws/src/robot_description/models/full_body_robot/config/motor_driver.yaml`，同时提供模型和动作预览。
 
 Agent 和控制会话在页面中选择，启动时电机保持失能。HTTP 和 rosbridge 监听本机，WebSocket 校验工作台来源。启动参数见 [robot_bringup](ros2_ws/src/robot_bringup/README.md)。
 
@@ -57,7 +58,7 @@ Agent 和控制会话在页面中选择，启动时电机保持失能。HTTP 和
 ```bash
 ROS_DOMAIN_ID=224 ROS_LOCALHOST_ONLY=1 colcon test --packages-select \
   robot_description robot_transmission motor_hardware_interface \
-  micro_ros_bridge robot_bringup web_host
+  robot_bringup web_host
 colcon test-result --verbose
 ```
 
@@ -67,4 +68,4 @@ colcon test-result --verbose
 
 [文档索引](docs/README.md)汇总架构、测量报告与硬件资料。[模型说明](ros2_ws/src/robot_description/README.md)介绍模型目录和标定来源。
 
-`build/`、`install/`、`log/`、`.pio/`、`node_modules/` 和网页构建输出均为本地产物。
+`build/`、`install/`、`log/`、`node_modules/` 和网页构建输出均为本地产物。

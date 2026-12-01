@@ -37,6 +37,151 @@ def finish(jobs, job):
     return jobs.status(job['id'])
 
 
+def test_registered_full_body_uses_simulation_limits_and_moving_cad_preview():
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    source = (model / 'urdf/full_body_robot.urdf').read_text()
+    data = payload() | {'model': 'full_body_robot', 'urdf_text': source,
+                        'urdf_name': 'full_body_robot.urdf'}
+    jobs = MotionJobs()
+    try:
+        first = jobs.create(data)
+        assert first['constraint_source'] == 'simulation'
+        assert first['joint_count'] == 37 and not first['warnings']
+        jobs.start(first['id'], first['mapping'])
+        done = finish(jobs, first)
+        assert done['state'] == 'done', done.get('error', done)
+        assert done['summary']['simulation_limits_enforced']
+        assert not done['summary']['mechanical_limits_enforced']
+        preview = json.loads(jobs.result(first['id'], 'preview.json'))
+        assert len(preview['robot']['joint_names']) == 37
+        assert len(preview['robot']['joint_positions'][0]) == 37
+        with np.load(BytesIO(jobs.result(first['id'], 'motion.npz'))) as motion:
+            assert motion['positions'].shape == (3, 37)
+            assert bool(motion['simulation_limits_enforced'])
+            columns = [preview['robot']['joint_names'].index(name) for name in motion['joint_names']]
+            np.testing.assert_allclose(np.asarray(preview['robot']['joint_positions'])[:, columns],
+                                       motion['positions'], atol=1e-8)
+        assert (model / 'urdf/full_body_robot.urdf').read_text() == source
+        assert 'velocity="3.141592653589793"' in jobs.result(first['id'], 'robot.urdf').decode()
+    finally:
+        jobs.close()
+
+
+@pytest.mark.parametrize('up_axis,expected', [
+    ('y_up', [[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+    ('z_up', [[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
+])
+def test_full_body_preset_accounts_for_source_anatomical_heading(up_axis, expected):
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    vector = lambda x, h: f'{x} {h} 0' if up_axis == 'y_up' else f'{x} 0 {h}'
+    names = [('Spine', 0, 10), ('Head', 0, 50), ('LeftUpperLeg', 10, 0), ('RightUpperLeg', -10, 0)]
+    children = ''.join(f'JOINT {name} {{ OFFSET {vector(x, h)} CHANNELS 3 Zrotation Xrotation Yrotation }}\n'
+                       for name, x, h in names)
+    source = ('HIERARCHY\nROOT Hips { OFFSET 0 0 0 CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n'
+              + children + '}\nMOTION\nFrames: 1\nFrame Time: .02\n' + ' '.join(['0'] * 18) + '\n')
+    jobs = MotionJobs()
+    try:
+        job = jobs.create(payload() | {'model': 'full_body_robot', 'up_axis': up_axis,
+            'urdf_text': (model / 'urdf/full_body_robot.urdf').read_text(), 'bvh_text': source})
+        np.testing.assert_allclose(job['mapping']['source_to_robot'], expected)
+    finally:
+        jobs.close()
+
+
+def test_registered_model_rejects_changed_urdf_and_invalidates_changed_constraints(tmp_path):
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    directory = tmp_path / 'full_body_robot'
+    (directory / 'urdf').mkdir(parents=True)
+    (directory / 'config').mkdir()
+    source = (model / 'urdf/full_body_robot.urdf').read_text()
+    (directory / 'urdf/full_body_robot.urdf').write_text(source)
+    config = yaml.safe_load((model / 'config/motion_preview_limits.yaml').read_text())
+    path = directory / 'config/motion_preview_limits.yaml'
+    path.write_text(yaml.safe_dump(config))
+    jobs = MotionJobs(models_root=tmp_path)
+    try:
+        data = payload() | {'model':'full_body_robot', 'urdf_text':source}
+        first = jobs.create(data)
+        key = jobs.jobs[first['id']]['profile_key']
+        with pytest.raises(ValueError, match='不一致'):
+            jobs.create(data | {'urdf_text':source.replace('name="full_body_robot"', 'name="changed"')})
+        config['joint_limits']['left_shoulder_pitch']['upper'] = 3.
+        path.write_text(yaml.safe_dump(config))
+        second = jobs.create(data)
+        assert jobs.jobs[second['id']]['profile_key'] != key
+    finally:
+        jobs.close()
+
+
+def test_restored_full_body_preset_does_not_reuse_saved_incomplete_mapping(tmp_path, monkeypatch):
+    package = Path(__file__).resolve().parents[2]
+    model = package / 'robot_description/models/full_body_robot'
+    source = (model / 'urdf/full_body_robot.urdf').read_text()
+    data = payload() | {'model': 'full_body_robot', 'up_axis': 'auto', 'urdf_text': source,
+        'bvh_text': (package / 'web_host/action_library/仰头转身.bvh').read_text()}
+    import hashlib
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    load = yaml.safe_load
+
+    def without_current_preset(text):
+        result = load(text)
+        if isinstance(result, dict) and 'profiles' in result:
+            result['profiles'] = [p for p in result['profiles'] if p['urdf_sha256'] != digest]
+        return result
+
+    jobs = MotionJobs(profiles_dir=tmp_path)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(yaml, 'safe_load', without_current_preset)
+            old = jobs.create(data)
+        jobs._remember_mapping(jobs.jobs[old['id']], old['mapping'])
+        restored = jobs.create(data)
+        assert restored['state'] == 'mapping'
+        assert restored['mapping_origin'] == 'suggested'
+        assert restored['mapping']['source_root'] == 'Spine'
+        pairs = {t['target']: t['source'] for t in restored['mapping']['targets']}
+        assert pairs['BN_Spine_roll_link'] == 'Spine3'
+        assert pairs['BN_hips_pitch_link'] == 'Hips'
+        assert jobs.jobs[old['id']]['profile_key'] != jobs.jobs[restored['id']]['profile_key']
+    finally:
+        jobs.close()
+
+
+@pytest.mark.parametrize('filename,up_axis', [
+    ('仰头转身搭手.bvh', 'auto'),
+])
+def test_full_body_displayed_trunk_matches_source_geometry(filename, up_axis):
+    from scipy.spatial.transform import Rotation
+    package = Path(__file__).resolve().parents[1]
+    model = package.parent / 'robot_description/models/full_body_robot'
+    jobs = MotionJobs()
+    try:
+        first = jobs.create(payload() | {'model': 'full_body_robot', 'up_axis': up_axis,
+            'urdf_text': (model / 'urdf/full_body_robot.urdf').read_text(),
+            'bvh_text': (package / 'action_library' / filename).read_text()})
+        jobs.jobs[first['id']]['clip'].frames = jobs.jobs[first['id']]['clip'].frames[:3]
+        jobs.start(first['id'], first['mapping'])
+        done = finish(jobs, first)
+        assert done['state'] == 'done', done.get('error', done)
+        preview = json.loads(jobs.result(first['id'], 'preview.json'))
+        source, robot = preview['source'], preview['robot']
+        basis = np.asarray(preview['source_to_robot'])
+        roots = Rotation.from_quat(robot['root_quaternions']).as_matrix()
+        for index, (ps, pr) in enumerate(zip(source['frames'], robot['frames'])):
+            ps, pr = np.asarray(ps), np.asarray(pr)
+            expected = basis @ ((ps[source['names'].index('LeftShoulder')] +
+                ps[source['names'].index('RightShoulder')]) / 2 - ps[source['names'].index('Spine')])
+            actual = roots[index] @ ((pr[robot['names'].index('BN_LeftShoulder_1_link')] +
+                pr[robot['names'].index('BN_RightShoulder_1_link')]) / 2 -
+                pr[robot['names'].index('BN_Spine_roll_link')])
+            cosine = np.dot(actual, expected) / np.linalg.norm(actual) / np.linalg.norm(expected)
+            assert cosine > np.cos(np.deg2rad(8)), (index, actual, expected)
+        assert 'BN_Spine_roll_link' in done['summary']['direction_targets']
+        assert done['summary']['simulation_limits_enforced']
+    finally:
+        jobs.close()
+
+
 def test_confirm_then_reuse_across_service_restart(tmp_path):
     with_manager = MotionJobs(profiles_dir=tmp_path)
     try:
@@ -154,6 +299,66 @@ def test_library_saved_status_survives_restart_and_preserves_live_jobs(tmp_path,
         jobs.close()
 
 
+def test_result_cache_has_validates_without_copying_and_catalog_caches_unchanged(tmp_path, monkeypatch):
+    import shutil
+    from bvh_broadcaster import generic_retarget
+    from web_host.motion_cache import ResultCache
+    from web_host.motion_catalog import source_statuses
+
+    library = tmp_path / 'library'
+    library.mkdir()
+    data = payload()
+    (library / 'saved.bvh').write_text(data['bvh_text'])
+    options = dict(actions_dir=library, profiles_dir=tmp_path / 'profiles',
+                   cache_dir=tmp_path / 'results')
+    jobs = MotionJobs(**options)
+    try:
+        first = jobs.create({**data, 'bvh_source': 'saved.bvh'})
+        jobs.start(first['id'], first['mapping'], remember=True)
+        done = finish(jobs, first)
+        assert done['result_saved']
+        cache_key = jobs.jobs[first['id']]['cache_key']
+
+        # ResultCache.has() must not call shutil.copyfile
+        copy_calls = []
+        orig_copy = shutil.copyfile
+        monkeypatch.setattr(shutil, 'copyfile', lambda *a, **kw: (copy_calls.append(a), orig_copy(*a, **kw))[1])
+        cache = ResultCache(tmp_path / 'results')
+        assert cache.has(cache_key) is True
+        assert copy_calls == []
+
+        request = {key: value for key, value in data.items() if key != 'bvh_text'}
+        analyze_calls = 0
+        orig_analyze = generic_retarget.analyze
+
+        def counting_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        monkeypatch.setattr(generic_retarget, 'analyze', counting_analyze)
+        first_res = source_statuses(jobs, request)
+        assert first_res == [{'name': 'saved.bvh', 'saved': True}]
+        assert analyze_calls == 1
+        # Second call with identical inputs must hit the in-memory catalog cache
+        second_res = source_statuses(jobs, request)
+        assert second_res == [{'name': 'saved.bvh', 'saved': True}]
+        assert analyze_calls == 1
+
+        # Changing the BVH invalidates the catalog cache
+        (library / 'saved.bvh').write_text(data['bvh_text'].replace('30 0 0', '20 0 0'))
+        third_res = source_statuses(jobs, request)
+        assert third_res == [{'name': 'saved.bvh', 'saved': False}]
+        assert analyze_calls == 2
+        assert copy_calls == []
+
+        # Corrupting manifest makes ResultCache.has() return False
+        (tmp_path / 'results' / cache_key / 'manifest.json').write_text('null')
+        assert cache.has(cache_key) is False
+    finally:
+        jobs.close()
+
+
 @pytest.mark.parametrize('change', ['motion', 'model', 'units', 'axes', 'mapping'])
 def test_result_cache_invalidates_changed_inputs(tmp_path, change):
     jobs = MotionJobs(cache_dir=tmp_path)
@@ -206,13 +411,21 @@ def test_damaged_result_cache_recomputes(tmp_path, damage):
 
 
 @pytest.mark.parametrize('implementation_module', ['bvh_broadcaster.generic_retarget', 'web_host.motion_source'])
-def test_result_identity_tracks_algorithm(tmp_path, monkeypatch, implementation_module):
+def test_result_identity_tracks_algorithm_and_simulation_assets(tmp_path, monkeypatch, implementation_module):
     from types import SimpleNamespace
     from web_host import motion_cache
     jobs = MotionJobs()
     try:
         first = jobs.create(payload())
         job = jobs.jobs[first['id']]
+        model = tmp_path / 'model'
+        (model / 'mujoco').mkdir(parents=True)
+        (model / 'urdf').mkdir()
+        xml = model / 'mujoco/model.xml'
+        xml.write_text('<mujoco/>')
+        urdf = model / 'urdf/model.standalone.urdf'
+        urdf.write_text('<robot/>')
+        job['simulation'] = {'directory':model, 'config_sha256':'original'}
         implementation = tmp_path / 'implementation.py'
         implementation.write_text('original')
         find_spec = motion_cache.importlib.util.find_spec
@@ -222,7 +435,10 @@ def test_result_identity_tracks_algorithm(tmp_path, monkeypatch, implementation_
         def key():
             return motion_cache.result_key(job, first['mapping'])
         previous = key()
-        for change in (lambda: implementation.write_text('changed'),):
+        for change in (lambda: xml.write_text('<mujoco changed="1"/>'),
+                       lambda: urdf.write_text('<robot changed="1"/>'),
+                       lambda: job['simulation'].update(config_sha256='changed'),
+                       lambda: implementation.write_text('changed')):
             change()
             current = key()
             assert current != previous
@@ -426,73 +642,5 @@ def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urd
         assert np.isfinite(preview['robot']['joint_positions']).all()
         assert not done['summary']['mechanical_limits_enforced']
         assert not done['summary']['unmapped_joints']
-    finally:
-        jobs.close()
-
-
-def test_model_without_preview_limits_uses_its_urdf(tmp_path):
-    jobs = MotionJobs(models_root=tmp_path)
-    try:
-        request = payload()
-        first = jobs.create({**request, 'model': 'full_body_robot'})
-        assert first['state'] == 'mapping'
-        assert 'constraint_source' not in first
-        assert (jobs.jobs[first['id']]['directory'] / 'robot.urdf').read_text() == request['urdf_text']
-        mapping = first['mapping']
-        mapping['targets'][0]['source'] = 'LeftArm'
-        jobs.start(first['id'], mapping)
-        done = finish(jobs, first)
-        assert done['state'] == 'done', done
-        assert 'simulation_limits_enforced' not in done['summary']
-    finally:
-        jobs.close()
-
-
-def test_registered_motion_clamps_scalar_velocity_and_coupled_limits(tmp_path):
-    from web_host.motion_playback import _load_trajectory
-    from web_host.motion_cache import result_key
-    model = tmp_path / 'test_arm'
-    (model / 'config').mkdir(parents=True)
-    (model / 'urdf').mkdir()
-    data = payload()
-    source = data['urdf_text'].replace('lower="-2" upper="2" velocity="100"',
-                                       'lower="-.5" upper=".5" velocity="0"').replace(
-        '</robot>', '''<link name="tip"/><joint name="other" type="revolute">
-        <parent link="LeftArm"/><child link="tip"/><axis xyz="0 1 0"/>
-        <limit lower="-.5" upper=".5" velocity=".5" effort="1"/></joint></robot>''')
-    (model / 'urdf/test_arm.urdf').write_text(source)
-    config = {'velocity_limit_rad_s': 5., 'coupled_limits': {'pair': {
-        'joints': ['axis', 'other'], 'lower': [-.5, -.5], 'step': .25,
-        'valid_rows': ['11111', '11111', '11111', '11111', '00000']}}}
-    path = model / 'config/motion_preview_limits.yaml'
-    path.write_text(yaml.safe_dump(config))
-    request = {**data, 'model': model.name, 'urdf_text': source,
-               'bvh_text': data['bvh_text'].replace('Frames: 3', 'Frames: 7')
-                           + '0 0 0 0 0 0 60 0 0\n' * 4}
-    jobs = MotionJobs(models_root=tmp_path, cache_dir=tmp_path / 'results',
-                      profiles_dir=tmp_path / 'profiles')
-    try:
-        first = jobs.create(request)
-        jobs.start(first['id'], first['mapping'], remember=True)
-        done = finish(jobs, first)
-        assert done['state'] == 'done', done
-        summary = done['summary']
-        assert summary['cad_limits_enforced'] and not summary['mechanical_limits_enforced']
-        assert summary['coupled_clamped_frames'] > 0
-        trajectory = _load_trajectory(jobs.result(first['id'], 'motion.npz'))
-        angles = np.asarray(trajectory['positions'])[:, trajectory['joint_names'].index('axis')]
-        np.testing.assert_allclose(angles, [0, .1, .2, .25, .25, .25, .25], atol=1e-6)
-        assert jobs.result(first['id'], 'robot.urdf').decode() == source
-        assert jobs.create(request)['result_cached']
-        old_key = result_key(jobs.jobs[first['id']], first['mapping'])
-        config['coupled_limits']['pair']['valid_rows'][-1] = '11111'
-        path.write_text(yaml.safe_dump(config))
-        changed = jobs.create(request)
-        assert result_key(jobs.jobs[changed['id']], first['mapping']) != old_key
-        if changed['state'] == 'mapping':
-            jobs.start(changed['id'], changed['mapping'])
-        assert finish(jobs, changed)['state'] == 'done'
-        new = _load_trajectory(jobs.result(changed['id'], 'motion.npz'))
-        assert np.max(new['positions']) == pytest.approx(.5, abs=1e-5)
     finally:
         jobs.close()

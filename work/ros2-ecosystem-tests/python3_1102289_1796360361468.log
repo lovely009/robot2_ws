@@ -1,2 +1,0 @@
-[WARN] [1796360361.504507449] [workbench_control]: trajectory input 时间戳拒绝: stamp=1796360362502719790 now=1796360361503721698 diff_ms=-999.0
-[WARN] [1796360361.504813074] [workbench_control]: 控制输入被拒绝：输入或反馈时间戳无效、过期或来自未来

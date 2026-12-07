@@ -79,6 +79,8 @@ desktop.ini
 
 # ROS 2 运行时日志目录（在包源码目录内就地运行 launch 会生成）
 /ros2_ws/src/**/log/
+# 本地临时测试与运行日志目录
+/work/
 
 # Web 工作台前端开发产物
 node_modules/

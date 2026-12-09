@@ -1186,7 +1186,7 @@ def launch_simulation(context):
         # Reply to every 20 ms CERB SYNC on the USB-CAN FD position HIL path.
         # Allow 5 ms of SYNC jitter before the wall-clock fallback, and fit
         # even all 37 full-body IDs in one window.
-        position_usb_hil = (model == "full_body_robot" and control_mode == "position"
+        position_usb_hil = (model in ("full_body_robot", "full_body_with_neck") and control_mode == "position"
                             and (bridge_plant or not simulator_only) and transport == "multi"
                             and all(isinstance(route, dict) and route.get("transport") == "usbcanfd"
                                     for route in routes))
@@ -1267,14 +1267,26 @@ def launch_simulation(context):
             )
         # MCU 仍为设备后端，工作台轨迹与手动调试统一由主机控制器执行。
         if not simulator_only and _bool(LaunchConfiguration("start_host_control").perform(context)):
-            control_urdf = share / "models" / model / "urdf" / f"{model}.urdf"
+            model_dir = share / "models" / model
+            hil_driver = model_dir / "config" / "motor_driver.hil.yaml"
+            hil_urdf = model_dir / "urdf" / f"{model}.hil.urdf"
+            standalone_urdf = model_dir / "urdf" / f"{model}.standalone.urdf"
+            if hil_driver.is_file() and hil_urdf.is_file():
+                host_driver_config = hil_driver
+                control_urdf = hil_urdf
+            elif motor_driver_path.name == "motor_driver.simulation.yaml" and standalone_urdf.is_file():
+                host_driver_config = driver_config
+                control_urdf = standalone_urdf
+            else:
+                host_driver_config = driver_config
+                control_urdf = model_dir / "urdf" / f"{model}.urdf"
             if not control_urdf.is_file():
                 raise RuntimeError(f"host control URDF does not exist: {control_urdf}")
             actions.append(IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(
                     hardware_share / "launch" / "host_trajectory.launch.py")),
                 launch_arguments={
-                    "motor_config_file": str(driver_config), "urdf_file": str(control_urdf),
+                    "motor_config_file": str(host_driver_config), "urdf_file": str(control_urdf),
                     "model": model, "start_controllers": "false",
                     "publish_joint_states": "false", "publish_robot_state": "false",
                 }.items()))
@@ -1381,11 +1393,11 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "backend",
-                default_value="gazebo",
+                default_value="mujoco",
                 description=(
-                    "被控对象后端：gazebo（gz sim + gz_ros2_control）或 "
-                    "mujoco（自写力矩直通桥）。只替换被控对象这一层，"
-                    "传输/控制端/被控电机模型/门控完全共用"
+                    "被控对象后端：mujoco（自写力矩直通桥，默认）或 "
+                    "gazebo（gz sim + gz_ros2_control，需模型提供 .urdf.xacro）。"
+                    "只替换被控对象这一层，传输/控制端/被控电机模型/门控完全共用"
                 ),
             ),
             DeclareLaunchArgument(

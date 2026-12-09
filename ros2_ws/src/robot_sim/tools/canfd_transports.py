@@ -49,7 +49,10 @@ class TxCAN(Packed):
     _fields_ = [('frame', ClassicFrame), ('transmit_type', C.c_uint32)]
 
 
-from motor_sim_routes import enumerate_usbcanfd_devices as usb_devices
+try:
+    from bench_manager.motor_sim_routes import enumerate_usbcanfd_devices as usb_devices
+except ImportError:
+    from motor_sim_routes import enumerate_usbcanfd_devices as usb_devices
 
 
 class CtypesSDK:

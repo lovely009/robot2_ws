@@ -2794,7 +2794,10 @@ class CanMotorSimGroup:
 
 
 def build_multibus_sim(rows, cerb_ids, vaxor_ids, **options):
-    from motor_sim_routes import assign_nodes
+    try:
+        from bench_manager.motor_sim_routes import assign_nodes
+    except ImportError:
+        from motor_sim_routes import assign_nodes
     from canfd_transports import CxPool
     routes = assign_nodes(rows, [*cerb_ids, *vaxor_ids])
     pool = CxPool(options.pop('usbcanfd_library', None))

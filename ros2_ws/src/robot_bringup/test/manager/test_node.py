@@ -716,6 +716,17 @@ def test_hil_uses_session_model_and_only_excludes_its_single_publisher(
         assert 'start_controllers:=false' in starts[0]
 
 
+def test_stop_simulation_is_idempotent_when_no_simulation_is_running():
+    node = _shell(_all_absent())
+    stopped = []
+    node.simulation.status = lambda: {'state': 'stopped', 'config': None, 'returncode': None}
+    node.simulation.stop = lambda: stopped.append('sim')
+    node.motor_backend.status = lambda: {'state': 'stopped', 'auto_started': False}
+    response = node._on_stop_simulation(None, _Response())
+    assert response.ok is True
+    assert stopped == ['sim']
+
+
 def test_stop_hil_closes_host_control_before_physics_and_motor_backend():
     node = _shell(_all_absent())
     order = []

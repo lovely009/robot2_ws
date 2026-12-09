@@ -16,14 +16,24 @@ router = APIRouter()
 
 
 @router.websocket('/ws')
-async def ws_endpoint(ws: WebSocket, client_id: str | None = None) -> None:
+async def ws_endpoint(
+    ws: WebSocket,
+    client_id: str | None = None,
+    token: str | None = None,
+) -> None:
     ctx: BffContext = ws.app.state.ctx
     origin = ws.headers.get('origin')
     if origin is not None and not same_origin(origin, ws.headers.get('host', '')):
         await ws.close(code=1008)
         return
 
-    cid = (client_id or '').strip() or uuid.uuid4().hex[:12]
+    requested_cid = (client_id or '').strip()
+    if not requested_cid:
+        cid = uuid.uuid4().hex[:12]
+    elif ctx.hub.has_client(requested_cid) and not ctx.lease.is_owner(requested_cid, token):
+        cid = uuid.uuid4().hex[:12]
+    else:
+        cid = requested_cid
     await ws.accept()
     ctx.hub.add(cid, ws)
     state = ctx.lease.set_connected_clients(ctx.hub.client_count)

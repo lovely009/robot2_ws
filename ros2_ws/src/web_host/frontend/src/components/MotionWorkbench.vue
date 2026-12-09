@@ -110,10 +110,10 @@ async function refreshSavedSources() {
   try {
     const text = await modelText(modelName, file);
     if (disposed || version !== statusRequest) return;
-    const result = await request('/api/motion/sources/status', {
+    const result = await bffClient.getMotionSourcesStatus({
       retargeting: 'generic', ...(modelName ? { model: modelName } : {}),
       urdf_text: text, ...options,
-    });
+    }, abort.signal);
     if (disposed || version !== statusRequest) return;
     savedSources.value = Object.fromEntries((result.sources || [])
       .filter((entry: { name?: unknown; saved?: unknown }) => typeof entry.name === 'string')
@@ -127,7 +127,10 @@ async function refreshSavedSources() {
 
 async function loadCatalogs() {
   try {
-    const results = await Promise.allSettled([request('/api/motion/sources'), request('/api/models')]);
+    const results = await Promise.allSettled([
+      bffClient.getMotionSources(abort.signal),
+      bffClient.getModels(abort.signal),
+    ]);
     if (disposed) return;
     const [actions, robots] = results;
     if (actions.status === 'fulfilled' && Array.isArray(actions.value.sources)) {
@@ -228,7 +231,7 @@ async function accept(current: Job) {
   } else if (current.state === 'running') {
     poll = setTimeout(() => void refresh(), 1000);
   } else if (current.state === 'done') {
-    const data = await request(`${base(current.id)}/preview.json`);
+    const data = await bffClient.getMotionArtifact(current.id, 'preview.json', abort.signal);
     if (disposed) return;
     preview.value = data;
     await nextTick();
@@ -245,7 +248,7 @@ async function accept(current: Job) {
 
 async function refresh() {
   if (!job.value || disposed) return;
-  try { await accept(await request(base(job.value.id))); }
+  try { await accept(await bffClient.getMotionJob(job.value.id, abort.signal) as unknown as Job); }
   catch (e) {
     if (disposed) return;
     if ((e as { status?: number }).status === 404 && job.value) {
@@ -283,12 +286,12 @@ async function submit() {
     sessionStorage.setItem('robot2.motionSelection', JSON.stringify({
       model: modelName, up_axis: upAxis.value, scale: scale.value,
     }));
-    await accept(await request('/api/motion/jobs', {
+    await accept(await bffClient.createMotionJob({
       retargeting: 'generic', review_mapping: reviewMapping.value,
       ...(modelName ? {model: modelName} : {}),
       ...(sourceName ? { bvh_source: sourceName } : { bvh_name: bvhFile!.name, bvh_text: await bvhFile!.text() }),
       urdf_name: modelName ? `${modelName}.urdf` : urdfFile!.name,
-      urdf_text: urdfText, up_axis: upAxis.value, scale: scale.value }));
+      urdf_text: urdfText, up_axis: upAxis.value, scale: scale.value }, abort.signal) as unknown as Job);
   } catch (e) { if (!disposed) error.value = String(e); }
   finally { uploading.value = false; }
 }
@@ -303,10 +306,10 @@ async function convert() {
       [sy*cp, sy*sp*sr+cy*cr, sy*sp*cr-cy*sr], [-sp, cp*sr, cp*cr]];
   } else if (mapping.value) mapping.value.source_to_robot = robotAxes.value === 'cad'
     ? [[0, -1, 0], [1, 0, 0], [0, 0, 1]] : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-  try { await accept(await request(`${base(job.value.id)}/convert`, {
+  try { await accept(await bffClient.convertMotionJob(job.value.id, {
     mapping: genericMapping.value || mapping.value,
     remember_mapping: !!genericMapping.value && rememberMapping.value,
-  })); }
+  }, abort.signal) as unknown as Job); }
   catch (e) { if (!disposed) error.value = String(e); }
   finally { uploading.value = false; }
 }

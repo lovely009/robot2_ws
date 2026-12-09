@@ -91,6 +91,9 @@ class ConnectionHub:
     def has_subscribers(self, channel: str) -> bool:
         return any(channel in ch for ch in self._channels.values())
 
+    def has_client(self, client_id: str) -> bool:
+        return client_id in self._clients
+
     def add(self, client_id: str, ws: WebSocket) -> None:
         self._clients[client_id] = ws
         self._channels[client_id] = {'lease:state'}
@@ -129,7 +132,12 @@ class ConnectionHub:
                 await asyncio.wait_for(ws.send_text(payload), timeout=0.5)
                 return True
             except Exception:
-                self.remove(cid, ws)
+                # 主动关断卡死连接，交由 ws_endpoint 的 finally 统一清理并触发断线急停，
+                # 不提前从 _clients 摘除，防止跳过 on_client_disconnected。
+                try:
+                    await ws.close(code=1011)
+                except Exception:
+                    pass
                 return False
 
         results = await asyncio.gather(*(_send(cid, ws) for cid, ws in targets))

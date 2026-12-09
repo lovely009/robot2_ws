@@ -208,7 +208,7 @@ async def live_vdmocap(
         target_ip, target_port = parse_live_endpoint(payload, ctx.live_stream.ip, ctx.live_stream.port)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
-    stop_ev = ctx.live_stream.acquire(viewer)
+    stop_ev = await asyncio.to_thread(ctx.live_stream.acquire, viewer)
     if stop_ev is None:
         raise HTTPException(status_code=409, detail={'error': '实时接收端正在使用，请先停止原预览再重试'})
 

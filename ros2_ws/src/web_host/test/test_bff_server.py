@@ -183,7 +183,7 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
             assert any(p.topic == '/control/joint_target' and p.payload['positions'] == [0.3] and p.payload['frame_id'] == 'ws-frame-1' for p in gw.publishes)
             assert any(p.topic == '/robot_sim/joint_position_target' and p.payload['positions'] == [0.4] and p.payload['frame_id'] == 'sim-session-9' for p in gw.publishes)
 
-    # Readonly mode blocks writes even with valid lease token
+    # Readonly mode blocks lease acquisition and writes
     ro_app = create_app(
         ros_gateway=MockRosGateway(),
         web_root=tmp_path / 'web',
@@ -191,14 +191,49 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
         control_mode='readonly',
     )
     with TestClient(ro_app) as ro_client:
-        acq = ro_client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
+        acq_ro = ro_client.post('/api/control/lease/acquire', json={'client_id': 'c1'})
+        assert acq_ro.status_code == 403
+        assert acq_ro.json()['detail']['code'] == 'readonly_mode'
         r = ro_client.post(
             '/api/control/joint-target',
             json={'names': ['j1'], 'positions': [0.1]},
-            headers={'X-Client-Id': 'c1', 'X-Lease-Token': acq['token']},
+            headers={'X-Client-Id': 'c1', 'X-Lease-Token': 'fake'},
         )
         assert r.status_code == 403
         assert r.json()['detail']['code'] == 'readonly_mode'
+
+    # Unauthenticated lease release and WS client_id hijacking are rejected/isolated
+    sec_gw = MockRosGateway()
+    sec_app = create_app(
+        ros_gateway=sec_gw,
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        control_mode='bench',
+        pin='4321',
+    )
+    with TestClient(sec_app) as client:
+        owner = client.post(
+            '/api/control/lease/acquire',
+            json={'client_id': 'op1', 'pin': '4321'},
+        ).json()
+        # Omitting token -> 422 validation error; wrong token -> 403
+        assert client.post('/api/control/lease/release', json={'client_id': 'op1'}).status_code == 422
+        assert client.post('/api/control/lease/release', json={'client_id': 'op1', 'token': 'wrong'}).status_code == 403
+        assert client.get('/api/control/lease').json()['owner_id'] == 'op1'
+        # Duplicate WS client_id must receive a fresh id and not disconnect/hijack op1
+        with client.websocket_connect('/ws?client_id=op1') as ws1:
+            hello1 = ws1.receive_json()
+            assert hello1['client_id'] == 'op1'
+            with client.websocket_connect('/ws?client_id=op1') as ws2:
+                hello2 = ws2.receive_json()
+                assert hello2['client_id'] != 'op1'
+            # Closing ws2 must NOT revoke op1 lease or send stop
+            assert client.get('/api/control/lease').json()['owner_id'] == 'op1'
+            assert sec_gw.stop_count == 0
+        # Valid release with token succeeds
+        rel = client.post('/api/control/lease/release', json={'client_id': 'op1', 'token': owner['token']})
+        assert rel.status_code == 200
+        assert rel.json()['owner_id'] is None
 
 
 def test_diagnostics_omits_sim_position_when_sim_disabled(tmp_path):

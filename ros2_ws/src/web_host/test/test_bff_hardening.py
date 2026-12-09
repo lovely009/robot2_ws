@@ -203,11 +203,11 @@ def test_ws_reconnect_same_client_id_does_not_revoke_lease(tmp_path):
         motion_data_dir=tmp_path / 'data',
     )
     with TestClient(app) as client:
-        client.post('/api/control/lease/acquire', json={'client_id': 'same-id'})
+        acq = client.post('/api/control/lease/acquire', json={'client_id': 'same-id'}).json()
         ws1_ctx = client.websocket_connect('/ws?client_id=same-id')
         ws1 = ws1_ctx.__enter__()
         _ = _recv_op(ws1)
-        ws2_ctx = client.websocket_connect('/ws?client_id=same-id')
+        ws2_ctx = client.websocket_connect(f"/ws?client_id=same-id&token={acq['token']}")
         ws2 = ws2_ctx.__enter__()
         try:
             _ = _recv_op(ws2)

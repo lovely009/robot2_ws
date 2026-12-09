@@ -159,6 +159,7 @@ class ControlLeaseManager:
         return state, token, preempted_previous
 
     def heartbeat(self, client_id: str, token: str | None) -> bool:
+        expired_state: LeaseState | None = None
         with self._lock:
             if (
                 self._owner_id != client_id
@@ -168,18 +169,29 @@ class ControlLeaseManager:
             ):
                 return False
             now_mono = self._clock()
-            now_wall = self._wall_ms()
-            self._expires_mono = now_mono + self._ttl_s
-            self._expires_at_ms = now_wall + int(self._ttl_s * 1000)
-            return True
+            if self._expires_mono is not None and now_mono >= self._expires_mono:
+                self._clear_locked()
+                expired_state = self._snapshot_locked()
+            else:
+                now_wall = self._wall_ms()
+                self._expires_mono = now_mono + self._ttl_s
+                self._expires_at_ms = now_wall + int(self._ttl_s * 1000)
+                return True
+        if expired_state is not None:
+            self._emit(stop_reason='lease_timeout', active_count=0, state=expired_state)
+        return False
 
     def release(self, client_id: str, token: str | None = None) -> LeaseState:
         active_count: int | None = None
         changed = False
         with self._lock:
-            if self._owner_id == client_id and (
-                token is None or (self._token is not None and hmac.compare_digest(token, self._token))
-            ):
+            if self._owner_id == client_id:
+                if (
+                    not token
+                    or not self._token
+                    or not hmac.compare_digest(token, self._token)
+                ):
+                    raise LeaseAuthError('释放控制权需要有效的租约令牌')
                 self._clear_locked()
                 active_count = 0
                 changed = True
@@ -207,10 +219,6 @@ class ControlLeaseManager:
             state = self._snapshot_locked()
         self._emit(stop_reason='lease_timeout', active_count=0, state=state)
         return True
-
-    def request_stop(self, reason: str) -> None:
-        if self._on_stop_requested is not None:
-            self._on_stop_requested(reason)
 
     def _clear_locked(self) -> None:
         self._owner_id = None

@@ -266,3 +266,34 @@ it("collectModelJoints 填充 modelJoints 并同时触发 TF、MODEL 与 STATUS 
   expect(dirty?.has(DIRTY.MODEL)).toBe(true);
   expect(dirty?.has(DIRTY.STATUS)).toBe(true);
 });
+
+it("loadModelTransmissions 完整保留 neck_motor_ids 与 neck_servo_map", async () => {
+  const { bffClient } = await import("../src/api/bff_client.ts");
+  const { store, setModel, loadModelTransmissions } = await import("../src/core/store.ts");
+  setModel("full_body_with_neck");
+  const spy = vi.spyOn(bffClient, "getModelTransmissions").mockResolvedValue({
+    model: "full_body_with_neck",
+    driver_file: "motor_driver.yaml",
+    groups: [],
+    direct_joints: {},
+    mapping_kind: "real",
+    hardware_ready: true,
+    hardware_block_reason: "",
+    policy_defaults: {},
+    disabled_groups: [],
+    disabled_motor_ids: [],
+    gravity_excluded_groups: [],
+    gravity_excluded_motor_ids: [],
+    neck_motor_ids: [38, 39],
+    neck_servo_map: { "38": 1, "39": 2 },
+  } as any);
+  try {
+    const result = await loadModelTransmissions("full_body_with_neck");
+    expect(result.neck_motor_ids).toEqual([38, 39]);
+    expect(result.neck_servo_map).toEqual({ "38": 1, "39": 2 });
+    expect(store.modelTransmissions.neck_motor_ids).toEqual([38, 39]);
+    expect(store.modelTransmissions.neck_servo_map).toEqual({ "38": 1, "39": 2 });
+  } finally {
+    spy.mockRestore();
+  }
+});

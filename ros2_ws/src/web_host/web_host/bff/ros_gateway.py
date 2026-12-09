@@ -316,7 +316,6 @@ class RosGatewayProtocol(Protocol):
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]: ...
     def events_since(self, last_seq: int) -> list[EventItem]: ...
     def topic_health(self) -> dict[str, TopicHealth]: ...
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None: ...
 
 
 class _ChannelStore:
@@ -488,8 +487,6 @@ class MockRosGateway:
         self.events_log: list[str] = []
         self._store = _ChannelStore(enable_sim=enable_sim)
         self._service_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-        self._sink_lock = threading.Lock()
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
 
     def start(self) -> None:
         self.started = True
@@ -599,14 +596,8 @@ class MockRosGateway:
         ros_stamp_ns: int | None = None,
         raw_bytes: bytes | None = None,
     ) -> TopicSnapshot:
-        snap = self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
-        if raw_bytes is not None and channel in CHANNEL_TOPICS:
-            topic, msg_type = CHANNEL_TOPICS[channel]
-            with self._sink_lock:
-                sink = self._raw_sink
-            if sink is not None:
-                sink(topic, msg_type, raw_bytes, snap.ros_stamp_ns)
-        return snap
+        del raw_bytes
+        return self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
 
     def inject_event(self, payload: dict[str, Any]) -> EventItem:
         return self._store.record_event(payload)
@@ -620,13 +611,9 @@ class MockRosGateway:
     def topic_health(self) -> dict[str, TopicHealth]:
         return self._store.topic_health()
 
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
-
 
 class RosGatewayThread:
-    """Runs an isolated rclpy Context + MultiThreadedExecutor on a daemon thread."""
+    """Runs an isolated rclpy Context + SingleThreadedExecutor on a daemon thread."""
 
     def __init__(self, node_name: str = 'web_host_bff', *, enable_sim: bool | None = None) -> None:
         self._node_name = node_name
@@ -638,7 +625,6 @@ class RosGatewayThread:
 
         self._pub_lock = threading.Lock()
         self._client_lock = threading.Lock()
-        self._sink_lock = threading.Lock()
         self._closed = False
 
         self._ctx = None
@@ -646,7 +632,6 @@ class RosGatewayThread:
         self._executor = None
         self._cb_group = None
         self._clients: dict[tuple[str, str], Any] = {}
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
 
         self._client_count_pub = None
         self._stop_pub = None
@@ -658,7 +643,6 @@ class RosGatewayThread:
         self._JointState = None
         self._JointTrajectory = None
         self._JointTrajectoryPoint = None
-        self._serialize_message = None
 
         self._store = _ChannelStore(enable_sim=self._enable_sim)
         self._last_control_stamp_ns: int = 0
@@ -706,10 +690,6 @@ class RosGatewayThread:
             and self._thread is not None
             and self._thread.is_alive()
         )
-
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
 
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
@@ -841,11 +821,11 @@ class RosGatewayThread:
         from rosidl_runtime_py.set_message import set_message_fields
         from rosidl_runtime_py.utilities import get_service
 
-        if self._closed or self._node is None:
-            raise RuntimeError('ROS 网关尚未就绪')
         srv_cls = get_service(service_type)
         key = (service_name, service_type)
         with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关尚未就绪')
             client = self._clients.get(key)
             if client is None:
                 client = self._node.create_client(
@@ -860,33 +840,36 @@ class RosGatewayThread:
         if request_dict:
             set_message_fields(req, request_dict)
         done = threading.Event()
-        future = client.call_async(req)
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关正在关闭')
+            future = client.call_async(req)
         future.add_done_callback(lambda _f: done.set())
         deadline = time.monotonic() + max(0.2, float(timeout_s))
-        while not done.is_set():
-            if self._stop_event.is_set():
-                raise RuntimeError('ROS 网关正在关闭')
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f'服务无响应: {service_name}')
-            done.wait(timeout=min(0.1, remaining))
-        exc = future.exception()
-        if exc is not None:
-            raise RuntimeError(f'服务调用失败: {exc}') from exc
-        return _to_plain(message_to_ordereddict(future.result()))
-
-    def _emit_raw(self, topic: str, msg_type: str, msg: Any) -> None:
-        with self._sink_lock:
-            sink = self._raw_sink
-        if sink is None or self._serialize_message is None:
-            return
         try:
-            raw = self._serialize_message(msg)
-            sink(topic, msg_type, raw, time.time_ns())
-        except Exception:
-            pass
+            while not done.is_set():
+                if self._stop_event.is_set():
+                    raise RuntimeError('ROS 网关正在关闭')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'服务无响应: {service_name}')
+                done.wait(timeout=min(0.1, remaining))
+            exc = future.exception()
+            if exc is not None:
+                raise RuntimeError(f'服务调用失败: {exc}') from exc
+            return _to_plain(message_to_ordereddict(future.result()))
+        finally:
+            if not future.done():
+                with self._client_lock:
+                    if not self._closed:
+                        try:
+                            client.remove_pending_request(future)
+                        except Exception:
+                            pass
 
     def _make_json_cb(self, channel: str, topic: str, msg_type: str):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             try:
                 parsed = json.loads(str(msg.data))
@@ -894,25 +877,21 @@ class RosGatewayThread:
             except Exception:
                 payload = {'raw': str(getattr(msg, 'data', ''))}
             self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _on_joint_states(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:joints', msg, _joint_states_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/joint_states', 'sensor_msgs/msg/JointState', msg)
 
     def _on_imu(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:imu', msg, _imu_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/imu/data', 'sensor_msgs/msg/Imu', msg)
 
     def _on_imu_temp(self, msg: Any) -> None:
         payload = {'temperature': float(msg.temperature)}
         self._store.record_snapshot('telemetry:imu_temp', payload)
-        self._emit_raw('/imu/temp_raw', 'sensor_msgs/msg/Temperature', msg)
 
     def _make_lazy_cb(
         self,
@@ -921,12 +900,14 @@ class RosGatewayThread:
         msg_type: str,
         converter: Callable[[Any], dict[str, Any]],
     ):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             self._store.record_lazy_snapshot(channel, msg, converter)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _make_rosidl_cb(self, channel: str, topic: str, msg_type: str, *, is_event: bool = False):
+        del topic, msg_type
         from rosidl_runtime_py.convert import message_to_ordereddict
 
         def _cb(msg: Any) -> None:
@@ -935,7 +916,6 @@ class RosGatewayThread:
                 self._store.record_event(payload)
             else:
                 self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _run(self) -> None:
@@ -944,7 +924,6 @@ class RosGatewayThread:
             from rclpy.callback_groups import ReentrantCallbackGroup
             from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            from rclpy.serialization import serialize_message
             from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import Imu, JointState, Temperature
             from std_msgs.msg import Empty, Int32, String
@@ -973,7 +952,6 @@ class RosGatewayThread:
                 self._JointState = JointState
                 self._JointTrajectory = JointTrajectory
                 self._JointTrajectoryPoint = JointTrajectoryPoint
-                self._serialize_message = serialize_message
 
                 self._client_count_pub = node.create_publisher(Int32, '/client_count', latched)
                 self._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
@@ -1081,19 +1059,19 @@ class RosGatewayThread:
             self._start_error = exc
             self._ready_event.set()
         finally:
-            with self._pub_lock:
-                self._closed = True
-                executor = self._executor
-                node = self._node
-                ctx = self._ctx
-                self._client_count_pub = None
-                self._stop_pub = None
-                self._joint_target_pubs = {}
-                self._trajectory_pub = None
-                self._executor = None
-                self._node = None
-                self._ctx = None
             with self._client_lock:
+                with self._pub_lock:
+                    self._closed = True
+                    executor = self._executor
+                    node = self._node
+                    ctx = self._ctx
+                    self._client_count_pub = None
+                    self._stop_pub = None
+                    self._joint_target_pubs = {}
+                    self._trajectory_pub = None
+                    self._executor = None
+                    self._node = None
+                    self._ctx = None
                 self._clients.clear()
             if executor is not None:
                 try:

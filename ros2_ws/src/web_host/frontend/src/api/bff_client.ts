@@ -26,18 +26,12 @@ import type {
   VdmocapLiveRequest,
 } from "./bff";
 
-const CLIENT_ID_KEY = "robot2.bffClientId";
-
 function resolveClientId(): string {
-  try {
-    const existing = globalThis.sessionStorage?.getItem(CLIENT_ID_KEY);
-    if (existing) return existing;
-    const created = `web-${Math.random().toString(16).slice(2, 10)}`;
-    globalThis.sessionStorage?.setItem(CLIENT_ID_KEY, created);
-    return created;
-  } catch {
-    return `web-${Math.random().toString(16).slice(2, 10)}`;
-  }
+  // 每次页面加载生成独立标识，避免浏览器「复制标签页」克隆 sessionStorage 导致多标签 client_id 碰撞。
+  const rnd = typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+    : `${Math.random().toString(16).slice(2, 10)}${Date.now().toString(16).slice(-4)}`;
+  return `web-${rnd}`;
 }
 
 export interface BffSocketCallbacks {
@@ -94,7 +88,7 @@ function resolveFrameId(payload: {
 }
 
 export class BffClient {
-  readonly clientId: string;
+  clientId: string;
   private token: string | null = null;
   private ws: WebSocket | null = null;
   private manualClose = false;
@@ -424,6 +418,9 @@ export class BffClient {
   }
 
   async releaseLease(): Promise<LeaseState> {
+    if (!this.token) {
+      return this.getLease();
+    }
     const res = await this.requestJson<LeaseState>("/api/control/lease/release", {
       method: "POST",
       body: JSON.stringify({
@@ -708,6 +705,9 @@ export class BffClient {
         return;
       }
       if (msg.op === "hello") {
+        if (typeof msg.client_id === "string" && msg.client_id) {
+          this.clientId = msg.client_id;
+        }
         if (msg.lease) this.callbacks.onLease?.(msg.lease as LeaseState);
         this.callbacks.onConnect?.(msg);
       } else if (msg.op === "lease:state" && msg.lease) {
@@ -737,6 +737,10 @@ export class BffClient {
       this.ws = null;
       this.stopHeartbeat();
       this.activeChannels.clear();
+      if (this.token) {
+        this.token = null;
+        this.callbacks.onLeaseLost?.();
+      }
       if (this.manualClose) return;
       const delay = this.backoffMs;
       this.backoffMs = Math.min(8000, this.backoffMs * 2);

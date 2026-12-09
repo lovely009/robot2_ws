@@ -18,7 +18,13 @@ async function handleAcquire(force: boolean) {
 
 <template>
   <div class="lease-bar" role="region" aria-label="控制权租约">
+    <span v-if="leaseStore.isReadonly" class="lease-badge idle">
+      <Lock :size="14" />
+      只读页面 · {{ leaseStore.connectedClients }} 在线
+    </span>
+
     <span
+      v-else
       class="lease-badge"
       :class="leaseStore.isOwner ? 'owner' : leaseStore.hasOtherOwner ? 'busy' : 'idle'"
     >
@@ -35,7 +41,7 @@ async function handleAcquire(force: boolean) {
     </span>
 
     <input
-      v-if="leaseStore.pinRequired && !leaseStore.isOwner"
+      v-if="!leaseStore.isReadonly && leaseStore.pinRequired && !leaseStore.isOwner"
       v-model="pinInput"
       type="password"
       class="lease-pin"
@@ -45,7 +51,7 @@ async function handleAcquire(force: boolean) {
     />
 
     <button
-      v-if="!leaseStore.isOwner"
+      v-if="!leaseStore.isReadonly && !leaseStore.isOwner"
       type="button"
       class="compact"
       :class="leaseStore.hasOtherOwner ? 'secondary' : ''"
@@ -57,7 +63,7 @@ async function handleAcquire(force: boolean) {
     </button>
 
     <button
-      v-else
+      v-else-if="!leaseStore.isReadonly"
       type="button"
       class="secondary compact"
       :disabled="leaseStore.busy"

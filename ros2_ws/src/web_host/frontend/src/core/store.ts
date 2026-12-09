@@ -207,13 +207,11 @@ export function orderedMotorIds(): number[] {
 }
 
 let dirty = new Set<string>();
-let dirtyListener: ((batch: Set<string>) => void) | null = null;
 let lastAgeCheck = 0;
 
 export function markDirty(...keys: string[]): void {
   for (const k of keys) dirty.add(k);
 }
-export function onDirty(fn: ((batch: Set<string>) => void) | null): void { dirtyListener = fn; }
 
 // 单一驱动入口：由 runtime.ts 的唯一 rAF 调度调用，不再自建第二个 rAF 循环。
 export function consumeDirty(now = Date.now()): Set<string> | null {
@@ -459,6 +457,8 @@ export async function loadModelTransmissions(name = MODEL) {
       disabled_motor_ids: Array.isArray(data.disabled_motor_ids) ? [...data.disabled_motor_ids] : [],
       gravity_excluded_groups: Array.isArray(data.gravity_excluded_groups) ? [...data.gravity_excluded_groups] : [],
       gravity_excluded_motor_ids: Array.isArray(data.gravity_excluded_motor_ids) ? [...data.gravity_excluded_motor_ids] : [],
+      neck_motor_ids: Array.isArray(data.neck_motor_ids) ? [...data.neck_motor_ids] : [],
+      neck_servo_map: data.neck_servo_map && typeof data.neck_servo_map === 'object' ? { ...data.neck_servo_map } : {},
     };
     store.selectedGroup = selectedForModel(groups);
     jointMapSource.kind = data.hardware_ready === false ? 'topology' : 'api';

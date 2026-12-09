@@ -71,6 +71,7 @@ let starting: Promise<void> | undefined;
 let disposed = false;
 let generation = 0;
 let navigation: (screen: string) => void = () => {};
+const stopListeners = new Set<() => void>();
 let frame = 0;
 let lastMotionCount = 0;
 let lastMotionAt: number | null = null;
@@ -242,7 +243,7 @@ async function start() {
       ros.setBffObserver({
         onConfigure: (cfg) => leaseStore.configureTransport(cfg),
         onConnected: (hello) => {
-          leaseStore.manualReleased = false;
+          leaseStore.syncClientId(hello?.client_id);
           if (hello?.lease) leaseStore.applyLeaseState(hello.lease);
           void leaseStore.tryAutoAcquire(hello?.control_mode || 'bench').finally(() => {
             data.markDirty(data.DIRTY.CONN);
@@ -257,6 +258,13 @@ async function start() {
           data.markDirty(data.DIRTY.CONN);
         },
         onRtt: (rttMs) => leaseStore.setRtt(rttMs),
+        onError: (detail) => {
+          if (detail.code === 'lease_required') {
+            leaseStore.handleLeaseLost();
+            data.markDirty(data.DIRTY.CONN);
+          }
+          notice.value = detail.message;
+        },
       });
       const runtimeConfig = await bffClient.getRuntime();
       if (disposed) return;
@@ -428,23 +436,43 @@ export const runtime = {
   setActiveChannels(channels: string[]) {
     ros.setActiveChannels(channels);
   },
-  stopMotion() {
-    if (!initialized.value || !ros.isConnected()) return false;
-    const sent = ros.pub('stop', {}) || actions.stopAll();
-    if (sent && snapshot.value.gravity.enabled === true) {
-      void agent.stopGravityFeedforward().catch(() => {});
+  onStopMotion(listener: () => void) {
+    stopListeners.add(listener);
+    return () => { stopListeners.delete(listener); };
+  },
+  async stopMotion() {
+    if (!initialized.value) return false;
+    // 无条件停止本地回放/取消待发策略并撤防实时动捕，绝不因 HTTP 异步发送而短路。
+    actions.stopAll();
+    for (const listener of stopListeners) {
+      try { listener(); } catch { /* ignore listener errors */ }
     }
-    notice.value = sent
-      ? "已请求全部软停（停用运动控制器）；请核对设备反馈"
-      : "停止请求未发送";
-    return sent;
+    if (!ros.isConnected()) {
+      notice.value = "后端未连接，软停请求未发送；已停止本地回放与实时跟随";
+      return false;
+    }
+    try {
+      const res = await bffClient.triggerStop('operator_stop');
+      const published = Boolean(res?.published);
+      if (published && snapshot.value.gravity.enabled === true) {
+        void agent.stopGravityFeedforward().catch(() => {});
+      }
+      notice.value = published
+        ? "已请求全部软停（停用运动控制器）；请核对设备反馈"
+        : "软停接口已受理但 ROS 网关未成功发布 /control/stop，请立即检查连接与急停！";
+      return published;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      notice.value = `软停请求失败（${msg}），请立即检查后端或使用物理急停！`;
+      return false;
+    }
   },
   dispose() {
     disposed = true;
     lastCommandMode = '';
     generation++;
     cancelAnimationFrame(frame);
-    data.onDirty(null);
+    stopListeners.clear();
     ros.disconnect();
   },
 };

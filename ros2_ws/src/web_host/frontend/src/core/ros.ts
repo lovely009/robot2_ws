@@ -20,6 +20,7 @@ export interface BffTransportObserver {
   onLease?(lease: any): void;
   onLeaseLost?(): void;
   onRtt?(rttMs: number): void;
+  onError?(detail: { code?: string; message: string }): void;
 }
 let bffObserver: BffTransportObserver | null = null;
 export function setBffObserver(observer: BffTransportObserver | null): void {
@@ -227,6 +228,9 @@ export function connect(): void {
     },
     onRtt: (rttMs) => {
       bffObserver?.onRtt?.(rttMs);
+    },
+    onError: (detail) => {
+      bffObserver?.onError?.(detail);
     },
     onTelemetry: (channel, payload, meta) => {
       handleBffTelemetry(channel, payload, meta);

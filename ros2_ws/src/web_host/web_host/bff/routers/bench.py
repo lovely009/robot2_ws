@@ -1,6 +1,7 @@
 """Motor service and bench_manager lifecycle endpoints."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -90,7 +91,8 @@ async def execute_motor_config(
     ):
         target_model = (body.model or ctx.robot_model or 'full_body_robot').strip()
         try:
-            sync_motor_params_yaml(
+            await asyncio.to_thread(
+                sync_motor_params_yaml,
                 target_model,
                 body.request.get('targets') or body.request.get('param_targets') or [],
                 root=ctx.models_root,

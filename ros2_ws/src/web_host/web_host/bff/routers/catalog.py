@@ -1,6 +1,8 @@
 """Model catalog, motor parameters, transmissions, and action library endpoints."""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response
 
@@ -24,12 +26,12 @@ router = APIRouter()
 
 @router.get('/api/models', response_model=ModelsResponse)
 async def get_models(ctx: BffContext = Depends(get_ctx)) -> ModelsResponse:
-    return ModelsResponse(models=enumerate_arm_models(ctx.models_root))
+    return ModelsResponse(models=await asyncio.to_thread(enumerate_arm_models, ctx.models_root))
 
 
 @router.get('/api/motor-specs', response_model=MotorSpecsResponse)
 async def get_motor_specs() -> MotorSpecsResponse:
-    return MotorSpecsResponse(motor_types=motor_library())
+    return MotorSpecsResponse(motor_types=await asyncio.to_thread(motor_library))
 
 
 @router.get('/api/motor-params', response_model=MotorParamsResponse)
@@ -38,7 +40,7 @@ async def get_motor_params(
     ctx: BffContext = Depends(get_ctx),
 ) -> MotorParamsResponse:
     try:
-        data = model_motor_params(model, ctx.models_root)
+        data = await asyncio.to_thread(model_motor_params, model, ctx.models_root)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail={'error': str(exc)}) from exc
     return MotorParamsResponse(**data)
@@ -50,7 +52,7 @@ async def get_model_transmissions(
     ctx: BffContext = Depends(get_ctx),
 ) -> ModelTransmissionsResponse:
     try:
-        data = model_transmissions(model, ctx.models_root)
+        data = await asyncio.to_thread(model_transmissions, model, ctx.models_root)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail={'error': str(exc)}) from exc
     return ModelTransmissionsResponse(**data)
@@ -58,13 +60,13 @@ async def get_model_transmissions(
 
 @router.get('/api/actions', response_model=ActionListResponse)
 async def get_actions(ctx: BffContext = Depends(get_ctx)) -> ActionListResponse:
-    return ActionListResponse(actions=list_actions(str(ctx.resolved_web_root)))
+    return ActionListResponse(actions=await asyncio.to_thread(list_actions, str(ctx.resolved_web_root)))
 
 
 @router.get('/api/actions/{name:path}')
 async def get_action(name: str, ctx: BffContext = Depends(get_ctx)) -> Response:
     try:
-        text = read_action(str(ctx.resolved_web_root), name)
+        text = await asyncio.to_thread(read_action, str(ctx.resolved_web_root), name)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={'error': '动作不存在'}) from exc
     except ValueError as exc:
@@ -85,7 +87,8 @@ async def post_action(
 ) -> ActionSaveResponse:
     ctx.require_bench_owner(x_client_id, x_lease_token)
     try:
-        entry = save_action(
+        entry = await asyncio.to_thread(
+            save_action,
             str(ctx.resolved_web_root), body.name, body.text, overwrite=body.overwrite,
         )
     except FileExistsError as exc:

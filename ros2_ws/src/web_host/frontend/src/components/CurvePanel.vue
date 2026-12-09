@@ -32,6 +32,7 @@ const hintText = ref("10 s · 滚轮调整 1–60 s");
 const hintTitle = ref("10 s · 滚轮调整 1–60 s");
 
 let hoverX: number | null = null;
+let pausedAt: number | null = null;
 let lastEntries: ChartEntry[] = [];
 let sizeObserver: ResizeObserver | undefined;
 
@@ -56,7 +57,7 @@ function renderChart() {
   if (!canvas) return;
   const windowMs = clampChartWindowMs(store.chart.windowMs);
   store.chart.windowMs = windowMs;
-  const now = Date.now();
+  const now = running.value ? Date.now() : (pausedAt ?? Date.now());
   const entries = buildChartEntries(
     store.chartBuf,
     selectedMotors.value,
@@ -112,6 +113,7 @@ function onChannelToggle(key: string, event: Event) {
 function togglePause() {
   store.chart.running = !store.chart.running;
   running.value = store.chart.running;
+  pausedAt = running.value ? null : Date.now();
   renderChart();
 }
 
@@ -193,7 +195,7 @@ watch(
     () => workbenchStore.paramRevision,
   ],
   () => {
-    if (props.active) renderChart();
+    if (props.active && running.value) renderChart();
   },
 );
 

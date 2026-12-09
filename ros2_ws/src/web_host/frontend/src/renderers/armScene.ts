@@ -347,7 +347,13 @@ export function disposeScene() {
   markers.clear();
   picked.length = 0;
   if (controls) { controls.dispose(); controls = null; }
-  if (renderer) { renderer.dispose(); renderer = null; }
+  if (ghostMat) { ghostMat.dispose(); ghostMat = null; }
+  if (renderer) {
+    renderer.setAnimationLoop(null);
+    renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+    renderer.dispose();
+    renderer = null;
+  }
   scene = null; camera = null; robot = null; ghost = null; root = null;
   selected = null;
 }

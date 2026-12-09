@@ -513,7 +513,14 @@ watch(() => props.model, () => {
   void connect();
 });
 
+let unsubStopMotion: (() => void) | null = null;
+
 onMounted(() => {
+  unsubStopMotion = runtime.onStopMotion(() => {
+    if (controller.armed) {
+      disarmRobot('已触发全部软停，自动退出同步控制');
+    }
+  });
   refreshTargetStatus();
   watchdogTimer = setInterval(() => {
     const now = Date.now();
@@ -538,6 +545,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (unsubStopMotion) {
+    unsubStopMotion();
+    unsubStopMotion = null;
+  }
   if (watchdogTimer !== null) {
     clearInterval(watchdogTimer);
     watchdogTimer = null;

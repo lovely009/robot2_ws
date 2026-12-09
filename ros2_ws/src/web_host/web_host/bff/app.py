@@ -242,10 +242,10 @@ def create_app(
             telemetry_task.cancel()
             await asyncio.gather(watchdog_task, telemetry_task, return_exceptions=True)
             await hub.close_all()
-            live_stream.close()
+            await asyncio.to_thread(live_stream.close)
             if owns_motion_jobs:
-                motion_jobs.close()
-            gateway.stop()
+                await asyncio.to_thread(motion_jobs.close)
+            await asyncio.to_thread(gateway.stop)
 
     shutdown_started = False
 

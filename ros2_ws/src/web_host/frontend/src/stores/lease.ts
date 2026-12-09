@@ -9,9 +9,12 @@ export const useLeaseStore = defineStore("lease", () => {
   const lease = ref<LeaseState | null>(null);
   const wsRttMs = ref<number | null>(null);
   const pinRequired = ref(false);
+  const controlMode = ref<string>("bench");
   const busy = ref(false);
   const error = ref("");
   const manualReleased = ref(false);
+
+  const isReadonly = computed(() => controlMode.value === "readonly");
 
   const isOwner = computed(
     () => Boolean(token.value) && lease.value?.owner_id === clientId.value,
@@ -29,8 +32,18 @@ export const useLeaseStore = defineStore("lease", () => {
 
   function configureTransport(cfg: {
     pin_required?: boolean;
+    control_mode?: string;
   } | null) {
     pinRequired.value = Boolean(cfg?.pin_required);
+    if (typeof cfg?.control_mode === "string") {
+      controlMode.value = cfg.control_mode;
+    }
+  }
+
+  function syncClientId(id?: string | null) {
+    if (typeof id === "string" && id) {
+      clientId.value = id;
+    }
   }
 
   function applyLeaseState(next: LeaseState) {
@@ -106,17 +119,14 @@ export const useLeaseStore = defineStore("lease", () => {
     }
   }
 
-  async function emergencyStop(reason = "operator_stop") {
-    error.value = "";
-    return bffClient.triggerStop(reason);
-  }
-
   return {
     clientId,
     token,
     lease,
     wsRttMs,
     pinRequired,
+    controlMode,
+    isReadonly,
     busy,
     error,
     manualReleased,
@@ -126,12 +136,12 @@ export const useLeaseStore = defineStore("lease", () => {
     connectedClients,
     activeControllers,
     configureTransport,
+    syncClientId,
     applyLeaseState,
     handleLeaseLost,
     setRtt,
     acquire,
     release,
     tryAutoAcquire,
-    emergencyStop,
   };
 });

@@ -77,7 +77,7 @@ export interface LeaseAcquireResponse {
 
 export interface LeaseReleaseRequest {
   client_id: string;
-  token?: string | null;
+  token: string;
 }
 
 export interface LeaseState {
@@ -120,6 +120,7 @@ export interface MotionJobConvertRequest {
 export interface MotionJobCreateRequest {
   model?: string | null;
   retargeting?: string | null;
+  review_mapping?: boolean;
   up_axis?: string | null;
   scale?: number | null;
   bvh_name?: string | null;
@@ -162,7 +163,7 @@ export interface MotionSourcesStatusResponse {
 
 export interface MotionTrajectoryResponse {
   joint_names?: string[];
-  times?: number[];
+  frame_time?: number;
   positions?: number[][];
 }
 
@@ -275,13 +276,18 @@ export interface ValidationError {
 export interface VdmocapImportRequest {
   model?: string | null;
   name?: string | null;
-  overwrite?: boolean;
-  frames?: unknown;
-  urdf_text?: string | null;
+  capture?: Record<string, unknown> | null;
 }
 
 export interface VdmocapImportResponse {
-  ok?: boolean;
+  state?: string;
+  name?: string;
+  model?: string;
+  job_id?: string | null;
+  matched_targets?: number;
+  joint_count?: number;
+  preview_only?: boolean;
+  result_cached?: boolean;
 }
 
 export interface VdmocapLiveRequest {

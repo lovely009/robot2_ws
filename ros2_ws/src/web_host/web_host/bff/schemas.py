@@ -61,7 +61,7 @@ class LeaseReleaseRequest(BaseModel):
     """Request body to release an active control lease."""
 
     client_id: str = Field(min_length=1, max_length=64)
-    token: str | None = None
+    token: str = Field(min_length=1)
 
 
 class StopRequest(BaseModel):
@@ -379,6 +379,7 @@ class MotionJobCreateRequest(BaseModel):
 
     model: str | None = None
     retargeting: str | None = None
+    review_mapping: bool = False
     up_axis: str | None = None
     scale: float | None = None
     bvh_name: str | None = None
@@ -414,7 +415,7 @@ class MotionTrajectoryResponse(BaseModel):
     model_config = ConfigDict(extra='allow')
 
     joint_names: list[str] = Field(default_factory=list)
-    times: list[float] = Field(default_factory=list)
+    frame_time: float = 0.0
     positions: list[list[float]] = Field(default_factory=list)
 
 
@@ -425,9 +426,7 @@ class VdmocapImportRequest(BaseModel):
 
     model: str | None = None
     name: str | None = None
-    overwrite: bool = False
-    frames: Any = None
-    urdf_text: str | None = None
+    capture: dict[str, Any] | None = None
 
 
 class VdmocapImportResponse(BaseModel):
@@ -435,7 +434,14 @@ class VdmocapImportResponse(BaseModel):
 
     model_config = ConfigDict(extra='allow')
 
-    ok: bool = True
+    state: str = 'done'
+    name: str = ''
+    model: str = ''
+    job_id: str | None = None
+    matched_targets: int = 0
+    joint_count: int = 0
+    preview_only: bool = False
+    result_cached: bool = False
 
 
 class VdmocapLiveRequest(BaseModel):

@@ -39,6 +39,7 @@ async def acquire_lease(
     body: LeaseAcquireRequest,
     ctx: BffContext = Depends(get_ctx),
 ) -> LeaseAcquireResponse:
+    ctx.require_bench_mode()
     try:
         state, token, preempted = ctx.lease.acquire(
             body.client_id, body.label, force=body.force, pin=body.pin,
@@ -62,7 +63,10 @@ async def release_lease(
     body: LeaseReleaseRequest,
     ctx: BffContext = Depends(get_ctx),
 ) -> LeaseState:
-    return ctx.lease.release(body.client_id, body.token)
+    try:
+        return ctx.lease.release(body.client_id, body.token)
+    except LeaseAuthError as exc:
+        raise HTTPException(status_code=403, detail={'error': str(exc)}) from exc
 
 
 @router.post(

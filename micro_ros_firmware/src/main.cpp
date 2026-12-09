@@ -66,8 +66,9 @@ extern "C" void Board_ClockFaultSafeStop(void) {
 }
 void initialize_system(void) {
   // PC15 控制扩展口共享 VCC_5V 轨（当前仅使用 H1 CAN4）：开机默认拉低并释放 SPI3 引脚，
-  // 统一交由 CAN4 初始化/轮询在检测到外接电源 VCC_IN 后再使能，避免仅 USB 供电时无谓耗电。
+  // 并在启动期采样一次 VCC_IN 缓存，后续由低优先级 led_task 每 200ms 刷新，避免阻塞 1kHz motor_rt_task。
   can4_spi_power_set(false);
+  can4_ext_power_sample_once();
 
   // 板级 DMA/BDMA 控制器资源（时钟+NVIC，src/board/dma.c）先于一切设备传输初始化；
   // 设备配置归各设备库自持（lib/board（WS2812 驱动） SPI6+BDMA、lib/board（IMU 驱动）SPI2），

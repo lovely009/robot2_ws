@@ -7,6 +7,8 @@ static SPI_HandleTypeDef spi3;
 static ADC_HandleTypeDef adc1_vbat;
 static bool spi3_initialized = false;
 static bool adc1_vbat_ready = false;
+static uint32_t g_cached_ext_power_mv = 0U;
+static uint8_t g_cached_ext_power_valid = 0U;
 enum { TRANSFER_TIMEOUT_US = 100 };
 
 // DMA1 不能访问 DTCM，调用方的栈也可能在可缓存内存。D2 暂存区由 MPU 设为非缓存。
@@ -352,15 +354,14 @@ void can4_spi_power_set(bool on) {
   }
 }
 
-bool can4_ext_power_mv(uint32_t *out_mv) {
-  if (!out_mv) return false;
+void can4_ext_power_sample_once(void) {
   static bool adc1_init_backoff = false;
   static uint32_t adc1_fail_tick_ms = 0U;
   enum { ADC1_INIT_RETRY_MS = 5000U };
   if (!adc1_vbat_ready) {
     if (adc1_init_backoff &&
         (uint32_t)(HAL_GetTick() - adc1_fail_tick_ms) < ADC1_INIT_RETRY_MS) {
-      return false;
+      return;
     }
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_ADC12_CLK_ENABLE();
@@ -391,7 +392,7 @@ bool can4_ext_power_mv(uint32_t *out_mv) {
       (void)HAL_ADC_DeInit(&adc1_vbat);
       adc1_init_backoff = true;
       adc1_fail_tick_ms = HAL_GetTick();
-      return false;
+      return;
     }
 
     ADC_ChannelConfTypeDef ch = {0};
@@ -405,22 +406,32 @@ bool can4_ext_power_mv(uint32_t *out_mv) {
       (void)HAL_ADC_DeInit(&adc1_vbat);
       adc1_init_backoff = true;
       adc1_fail_tick_ms = HAL_GetTick();
-      return false;
+      return;
     }
 
     adc1_vbat_ready = true;
     adc1_init_backoff = false;
   }
 
-  if (HAL_ADC_Start(&adc1_vbat) != HAL_OK) return false;
+  if (HAL_ADC_Start(&adc1_vbat) != HAL_OK) return;
   if (HAL_ADC_PollForConversion(&adc1_vbat, 1U) != HAL_OK) {
     (void)HAL_ADC_Stop(&adc1_vbat);
-    return false;
+    return;
   }
   const uint32_t raw = HAL_ADC_GetValue(&adc1_vbat);
   (void)HAL_ADC_Stop(&adc1_vbat);
   // VREF = 3.3 V，R86=100k / R87=10k（1:11 分压），12-bit 满量程 4095。
-  *out_mv = (raw * 3300U * 11U) / 4095U;
+  const uint32_t mv = (raw * 3300U * 11U) / 4095U;
+  __atomic_store_n(&g_cached_ext_power_mv, mv, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_cached_ext_power_valid, 1U, __ATOMIC_RELEASE);
+}
+
+bool can4_ext_power_mv(uint32_t *out_mv) {
+  if (!out_mv) return false;
+  if (__atomic_load_n(&g_cached_ext_power_valid, __ATOMIC_ACQUIRE) == 0U) {
+    return false;
+  }
+  *out_mv = __atomic_load_n(&g_cached_ext_power_mv, __ATOMIC_RELAXED);
   return true;
 }
 

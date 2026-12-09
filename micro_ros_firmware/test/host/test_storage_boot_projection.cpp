@@ -49,4 +49,20 @@ int main() {
   assert(storage_projection_blob_to_boot(&blob, out, 2) == 1);
   assert(out[0].motor_id == 28U);
   assert(std::strcmp(out[0].model_name, "cerb_r48_101") == 0);
+
+  // SET_NODE_ID rename (1 -> 2) followed by save under motor_id=2 clears stale motor_id=1 orphan.
+  assert(param_store_blob_reset(&blob, sizeof(blob)));
+  assert(param_store_blob_set_device_raw(&blob, 1U, PARAM_DEVICE_SLOT_DIRECTION, 1U));
+  assert(param_store_blob_set_device_raw(&blob, 1U, PARAM_DEVICE_SLOT_NODE_ID, 2U));
+  motor_control_param_view_t renamed{};
+  renamed.motor_id = 2U;
+  renamed.kp = 20.0f;
+  renamed.kd = 1.0f;
+  renamed.record_raw_present = (1U << PARAM_DEVICE_SLOT_DIRECTION) | (1U << PARAM_DEVICE_SLOT_NODE_ID);
+  renamed.record_raw[PARAM_DEVICE_SLOT_DIRECTION] = 1U;
+  renamed.record_raw[PARAM_DEVICE_SLOT_NODE_ID] = 2U;
+  assert(storage_projection_apply_views_to_blob(&blob, &renamed, 1U));
+  std::memset(out, 0, sizeof(out));
+  assert(storage_projection_blob_to_boot(&blob, out, 2) == 1);
+  assert(out[0].motor_id == 2U);
 }

@@ -473,6 +473,7 @@ static const neck_servo_bus_ops_t g_neck_bus_ops = {
     bus_now_ms_impl,
     bus_delay_ms_impl,
     bus_get_stats_impl,
+    NULL,
 };
 
 const neck_servo_bus_ops_t *neck_servo_bus_ops(void) {

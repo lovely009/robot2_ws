@@ -28,7 +28,12 @@ static neck_servo_state_snapshot_t g_state_snapshot;
 
 static neck_servo_motion_cmd_t g_cmd_mailbox;
 static bool g_cmd_pending = false;
-static bool g_estop_pending = false;
+static std::atomic<bool> g_estop_pending{false};
+
+static bool neck_estop_pending_cb(void *ctx) {
+  (void)ctx;
+  return g_estop_pending.load(std::memory_order_acquire);
+}
 
 static neck_servo_service_req_t g_srv_req;
 static neck_servo_service_res_t g_srv_res;
@@ -69,7 +74,9 @@ static void publish_snapshot(void) {
 static void neck_task_fn(void *parameters) {
   (void)parameters;
   (void)neck_servo_bus_init(neck_sleep_1ms);
-  neck_servo_core_init(&g_neck_core, neck_servo_bus_ops());
+  neck_servo_bus_ops_t ops = *neck_servo_bus_ops();
+  ops.estop_pending = neck_estop_pending_cb;
+  neck_servo_core_init(&g_neck_core, &ops);
   publish_snapshot();
 
   TickType_t last_wake = xTaskGetTickCount();
@@ -102,8 +109,7 @@ static void neck_task_fn(void *parameters) {
     const uint32_t last_hb_ms = g_last_host_hb_ms;
     const bool hb_seen = g_host_hb_seen;
     const uint32_t now_ms = millis();
-    if (g_estop_pending) {
-      g_estop_pending = false;
+    if (g_estop_pending.exchange(false, std::memory_order_acq_rel)) {
       g_cmd_pending = false;
       do_estop = true;
     }
@@ -146,8 +152,7 @@ static void neck_task_fn(void *parameters) {
         // 若服务执行期间收到急停/断链请求（如 OP_ENABLE 刚上扭矩时触发急停），立即补做卸力再发布结果。
         bool estop_arrived = false;
         taskENTER_CRITICAL();
-        if (g_estop_pending) {
-          g_estop_pending = false;
+        if (g_estop_pending.exchange(false, std::memory_order_acq_rel)) {
           g_cmd_pending = false;
           estop_arrived = true;
         }
@@ -189,7 +194,7 @@ bool neck_task_start(void) {
   }
   memset(&g_state_snapshot, 0, sizeof(g_state_snapshot));
   g_cmd_pending = false;
-  g_estop_pending = false;
+  g_estop_pending.store(false, std::memory_order_release);
   g_srv_busy = false;
   g_srv_done = false;
   g_host_hb_seen = false;
@@ -214,8 +219,8 @@ bool neck_task_submit_command(const neck_servo_motion_cmd_t *cmd) {
 }
 
 void neck_task_request_stop_all(void) {
+  g_estop_pending.store(true, std::memory_order_release);
   taskENTER_CRITICAL();
-  g_estop_pending = true;
   g_cmd_pending = false;
   taskEXIT_CRITICAL();
 }

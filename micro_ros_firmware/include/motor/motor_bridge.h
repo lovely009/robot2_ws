@@ -23,7 +23,7 @@ bool motor_bridge_submit_policy_with_lease(control_policy_snapshot_t *policy);
 bool motor_bridge_begin_session(uint64_t epoch_ns);
 bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor);
 void motor_bridge_destroy(rcl_node_t *node, rclc_executor_t *executor);
-void motor_bridge_publish_event(const motor_control_event_t *event);
+bool motor_bridge_publish_event(const motor_control_event_t *event);
 void motor_bridge_publish_motion_if_due(void);
 void motor_bridge_poll(void);
 

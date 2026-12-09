@@ -216,8 +216,8 @@ static void publish_motion(uint32_t now) {
   serial_transport_send_end();
 }
 
-void motor_bridge_publish_event(const motor_control_event_t *event) {
-  if (event == nullptr || g_session_id == 0U || !ros_bridge_is_active()) return;
+bool motor_bridge_publish_event(const motor_control_event_t *event) {
+  if (event == nullptr || g_session_id == 0U || !ros_bridge_is_active()) return false;
   if (event->type == MOTOR_CONTROL_EVENT_CONFIG_RESULT) {
     param_bridge_on_config_result(event);
   }
@@ -234,8 +234,10 @@ void motor_bridge_publish_event(const motor_control_event_t *event) {
   g_event_msg.request_id = event->request_id;
   g_event_msg.event_seq = event->seq;
   serial_transport_send_begin_sized(256U);
-  note_publish(rcl_publish(&g_event_pub, &g_event_msg, nullptr));
+  const rcl_ret_t rc = rcl_publish(&g_event_pub, &g_event_msg, nullptr);
+  note_publish(rc);
   serial_transport_send_end();
+  return rc == RCL_RET_OK;
 }
 
 void motor_bridge_publish_motion_if_due(void) {

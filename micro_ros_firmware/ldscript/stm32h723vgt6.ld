@@ -130,8 +130,6 @@ SECTIONS
     *:cerb_adapter.c.o(.text .text.*)
     */vaxor_adapter.c.o(.text .text.*)
     *:vaxor_adapter.c.o(.text .text.*)
-    */damiao_adapter.c.o(.text .text.*)
-    *:damiao_adapter.c.o(.text .text.*)
     */agent_control_gate.c.o(.text .text.*)
     *:agent_control_gate.c.o(.text .text.*)
     */control_command_mailbox.c.o(.text .text.*)

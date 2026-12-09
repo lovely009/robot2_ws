@@ -8,6 +8,8 @@
 static std::array<uint8_t, 0x4000> flash;
 static bool available = true;
 static uint32_t fake_busy_polls = 0U;
+static bool stuck_busy = false;
+static uint32_t reset_count = 0U;
 
 static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
   uint32_t crc = 0xFFFFFFFFU;
@@ -22,6 +24,12 @@ static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
 
 extern "C" w25q64_status_t w25q64_init(void) {
   return available ? W25Q64_OK : W25Q64_ERROR_ID;
+}
+extern "C" w25q64_status_t w25q64_reset(void) {
+  ++reset_count;
+  stuck_busy = false;
+  fake_busy_polls = 0U;
+  return W25Q64_OK;
 }
 extern "C" w25q64_status_t w25q64_read(uint32_t address, uint8_t *out, uint32_t size) {
   if (address > flash.size() || size > flash.size() - address) return W25Q64_ERROR_ARGUMENT;
@@ -42,7 +50,9 @@ extern "C" w25q64_status_t w25q64_write(uint32_t address, const uint8_t *data, u
 }
 extern "C" w25q64_status_t w25q64_is_busy(bool *busy_out) {
   if (!available) return W25Q64_ERROR_ID;
-  if (fake_busy_polls > 0U) {
+  if (stuck_busy) {
+    *busy_out = true;
+  } else if (fake_busy_polls > 0U) {
     --fake_busy_polls;
     *busy_out = true;
   } else {
@@ -228,6 +238,19 @@ int main() {
   size_t async_count = 0;
   const auto *async_rec = storage_boot_params(&async_count);
   assert(async_count == 2 && async_rec[0].motor_id == 7 && async_rec[1].motor_id == 2);
+
+  // Stuck SR1.BUSY must time out, reset flash, and return FSM to idle so future saves & DFU work.
+  uint32_t stuck_token = 0U;
+  reset_count = 0U;
+  assert(storage_save_begin_token(&only_m2, 1, &stuck_token));
+  stuck_busy = true;
+  guard = 0;
+  while (storage_save_status(stuck_token) == STORAGE_SAVE_BUSY && guard++ < 500) {
+    storage_save_service();
+  }
+  assert(storage_save_status(stuck_token) == STORAGE_SAVE_FAILED);
+  assert(!storage_save_is_busy());
+  assert(reset_count == 1U);
 
   // Active-slot read failure aborts save without wiping flash or offline records.
   available = false;

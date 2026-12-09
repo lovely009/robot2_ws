@@ -367,9 +367,45 @@ static void test_offsets_and_calibration_modes() {
   assert(bus.servos[1].cal_0x28_128_count == 1U);
 }
 
+static void test_mid_enable_estop_callback_preempts() {
+  FakeBus bus;
+  bus.reset_defaults();
+  static bool estop_flag = false;
+  static uint32_t delay_calls = 0U;
+  estop_flag = false;
+  delay_calls = 0U;
+  neck_servo_bus_ops_t ops = make_bus_ops(bus);
+  ops.delay_ms = [](void *ctx, uint32_t ms) {
+    auto *b = static_cast<FakeBus *>(ctx);
+    b->now += ms;
+    if (++delay_calls >= 2U) {
+      estop_flag = true;
+    }
+  };
+  ops.estop_pending = [](void *) -> bool { return estop_flag; };
+
+  neck_servo_core_t core{};
+  neck_servo_core_init(&core, &ops);
+  boot_until_ready(core, bus);
+  estop_flag = false;
+  delay_calls = 0U;
+
+  neck_servo_service_req_t req{};
+  neck_servo_service_res_t res{};
+  req.op = NECK_OP_ENABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_FAILED);
+  assert(res.enabled_mask == 0U);
+  for (uint8_t i = 0U; i < NECK_SERVO_AXES; ++i) {
+    assert(bus.servos[i].regs[NECK_SERVO_REG_TORQUE_ENABLE] == 0U);
+  }
+}
+
 int main() {
   test_startup_enable_hold_motion_and_estop();
   test_jam_protection_and_clear_fault();
   test_offsets_and_calibration_modes();
+  test_mid_enable_estop_callback_preempts();
   return 0;
 }

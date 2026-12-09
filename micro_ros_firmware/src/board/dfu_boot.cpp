@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <STM32FreeRTOS.h>
+#include <atomic>
 #include <stm32h7xx.h>
 
 #if defined(USBCON) && defined(USBD_USE_CDC)
@@ -69,6 +70,7 @@ bool dfu_bkp_consume_magic(void) {
 static dfu_touch_detector_t g_touch_det = {false};
 static volatile bool g_touch_triggered = false;
 static dfu_reboot_gate_t g_reboot_gate = {false, 0U};
+static std::atomic<bool> g_dfu_reboot_latched{false};
 
 #if defined(USBCON) && defined(USBD_USE_CDC)
 extern "C" volatile bool dtrState;
@@ -315,8 +317,11 @@ extern "C" void dfu_boot_install_usb_hook(void) {
 extern "C" bool dfu_boot_request_from_ros(const char **reason_out) {
   const bool motors_enabled = motor_rt_any_motor_enabled();
   const bool neck_unsafe = !neck_task_is_safe_for_dfu();
+  const uint32_t now_ms = millis();
+  taskENTER_CRITICAL();
   const bool accepted = dfu_reboot_gate_request(
-      &g_reboot_gate, millis(), kRosFlushDelayMs, motors_enabled || neck_unsafe);
+      &g_reboot_gate, now_ms, kRosFlushDelayMs, motors_enabled || neck_unsafe);
+  taskEXIT_CRITICAL();
   if (reason_out != nullptr) {
     *reason_out = accepted
                       ? "entering USB DFU bootloader"
@@ -328,7 +333,13 @@ extern "C" bool dfu_boot_request_from_ros(const char **reason_out) {
 }
 
 extern "C" bool dfu_boot_is_reboot_pending(void) {
-  return dfu_reboot_gate_is_pending(&g_reboot_gate);
+  if (g_dfu_reboot_latched.load(std::memory_order_acquire)) {
+    return true;
+  }
+  taskENTER_CRITICAL();
+  const bool pending = dfu_reboot_gate_is_pending(&g_reboot_gate);
+  taskEXIT_CRITICAL();
+  return pending;
 }
 
 extern "C" void dfu_boot_poll_runtime(void) {
@@ -344,12 +355,20 @@ extern "C" void dfu_boot_poll_runtime(void) {
   const bool any_unsafe =
       motor_rt_any_motor_enabled() || !neck_task_is_safe_for_dfu();
   const bool flash_busy = storage_save_is_busy();
+  const uint32_t now_ms = millis();
+  bool should_reboot = false;
+  taskENTER_CRITICAL();
   if (touch_fired) {
-    (void)dfu_reboot_gate_request(&g_reboot_gate, millis(), kTouchFlushDelayMs,
+    (void)dfu_reboot_gate_request(&g_reboot_gate, now_ms, kTouchFlushDelayMs,
                                   any_unsafe);
   }
+  if (!flash_busy && dfu_reboot_gate_poll(&g_reboot_gate, now_ms, any_unsafe)) {
+    g_dfu_reboot_latched.store(true, std::memory_order_release);
+    should_reboot = true;
+  }
+  taskEXIT_CRITICAL();
 
-  if (!flash_busy && dfu_reboot_gate_poll(&g_reboot_gate, millis(), any_unsafe)) {
+  if (should_reboot) {
     motor_rt_request_stop_all();
     neck_task_request_stop_all();
 #if defined(USBCON) && defined(USBD_USE_CDC)

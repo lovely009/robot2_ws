@@ -276,11 +276,6 @@ static inline bool motor_control_dev_params_allow_motion(
       entry->adapter, entry->dev_raw_present, entry->dev_raw);
 }
 
-// 顺序确定化选择器：取下一个「未输出且 motor_id 最小」表项并在 taken
-// 标记；无可取返回 NULL（copy_motion_states/statuses/topology 共用）。
-const motor_control_entry_t *motor_control_entry_take_sorted(
-  const motor_control_context_t *ctx, bool *taken);
-
 // P0 帧重试挂起类别（motor_control_entry_t::p0_kind）。
 #define MOTOR_CONTROL_P0_NONE 0U
 #define MOTOR_CONTROL_P0_SOFT_STOP 1U

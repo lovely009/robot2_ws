@@ -68,27 +68,6 @@ motor_control_bus_sync_mode_t motor_control_bus_sync_mode(
   return MOTOR_CONTROL_BUS_SYNC_NONE;
 }
 
-const motor_control_entry_t *motor_control_entry_take_sorted(
-    const motor_control_context_t *ctx, bool *taken) {
-  if (ctx == NULL || taken == NULL) {
-    return NULL;
-  }
-  int best = -1;
-  for (size_t i = 0; i < ctx->entry_count; ++i) {
-    if (!ctx->entries[i].used || taken[i]) {
-      continue;
-    }
-    if (best < 0 || ctx->entries[i].motor_id < ctx->entries[best].motor_id) {
-      best = (int)i;
-    }
-  }
-  if (best < 0) {
-    return NULL;
-  }
-  taken[best] = true;
-  return &ctx->entries[best];
-}
-
 // 单次收集有效表项索引后做插入排序（表项近乎有序，避免 N 次全表扫描）。
 static size_t collect_sorted_indices(const motor_control_context_t *ctx,
     uint8_t *indices, size_t capacity) {

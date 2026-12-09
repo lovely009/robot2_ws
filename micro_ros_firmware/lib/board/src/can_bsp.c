@@ -290,7 +290,8 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan,
     return;
   }
   const uint8_t bus = (uint8_t)bus_index;
-  if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U) {
+  if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U &&
+      (hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U) {
     __atomic_fetch_add(&g_bus_off_count[bus], 1U, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bus_off_last_tick_ms[bus], isr_now_ms(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_bus_off_recover_pending[bus], 1U, __ATOMIC_RELEASE);

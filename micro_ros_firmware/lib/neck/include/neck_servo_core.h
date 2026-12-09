@@ -69,6 +69,7 @@ typedef struct {
   uint32_t (*now_ms)(void *ctx);
   void (*delay_ms)(void *ctx, uint32_t ms);
   void (*get_stats)(void *ctx, neck_bus_stats_t *stats);
+  bool (*estop_pending)(void *ctx);
 } neck_servo_bus_ops_t;
 
 typedef enum {

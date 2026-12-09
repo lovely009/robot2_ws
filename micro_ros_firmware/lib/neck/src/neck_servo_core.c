@@ -22,10 +22,25 @@ static uint32_t bus_now_ms(const neck_servo_core_t *core) {
   return core->bus.now_ms != NULL ? core->bus.now_ms(core->bus.ctx) : 0U;
 }
 
+static bool bus_estop_pending(const neck_servo_core_t *core) {
+  return core->bus.estop_pending != NULL &&
+         core->bus.estop_pending(core->bus.ctx);
+}
+
 static void bus_delay_ms(const neck_servo_core_t *core, uint32_t ms) {
-  if (core->bus.delay_ms != NULL && ms > 0U) {
-    core->bus.delay_ms(core->bus.ctx, ms);
+  if (core->bus.delay_ms == NULL || ms == 0U) {
+    return;
   }
+  if (core->bus.estop_pending != NULL) {
+    for (uint32_t i = 0U; i < ms; ++i) {
+      if (bus_estop_pending(core)) {
+        return;
+      }
+      core->bus.delay_ms(core->bus.ctx, 1U);
+    }
+    return;
+  }
+  core->bus.delay_ms(core->bus.ctx, ms);
 }
 
 static uint16_t get16(const uint8_t *data) {
@@ -904,7 +919,7 @@ static neck_fault_code_t read_held_axis(
 
 static bool enable_authorized(const neck_servo_core_t *core) {
   return core->startup_state == NECK_STARTUP_READY && !core->fault_latched &&
-         !core->estop_requested;
+         !core->estop_requested && !bus_estop_pending(core);
 }
 
 static bool safe_enable(

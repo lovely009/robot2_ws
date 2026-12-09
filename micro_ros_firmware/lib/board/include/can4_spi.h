@@ -19,7 +19,9 @@ enum {
 
 bool can4_spi_init(void);
 void can4_spi_power_set(bool on);
-// 采样外部电源 VCC_IN（PC4 / ADC1_CH4，100k/10k 分压），写入估测毫伏；ADC 异常返回 false。
+// 在低优先级任务或启动阶段执行一次 ADC1_CH4 采样并更新无锁缓存，避免在 1kHz motor_rt_task 内阻塞。
+void can4_ext_power_sample_once(void);
+// 非阻塞读取外部电源 VCC_IN（PC4 / ADC1_CH4）缓存毫伏；尚未成功采样返回 false。
 bool can4_ext_power_mv(uint32_t *out_mv);
 // 只有控制门禁之前的 RX 消息 RAM 读取可挂起任务。TX 提交期间保留调用方优先级。
 bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may_block);

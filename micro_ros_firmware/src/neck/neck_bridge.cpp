@@ -415,8 +415,13 @@ void neck_bridge_service_step(void) {
     }
   }
 
-  // 每次 spin 取空 /neck/service 待处理请求，避免占满共享 RX 静态历史池。
+  // 每次 spin 取空 /neck/service 待处理请求，避免占满共享 RX 静态历史池；超预算先停止取新请求，避免取出后丢回复。
   for (uint8_t drain = 0U; drain < 4U; ++drain) {
+    if (drain > 0U &&
+        static_cast<uint32_t>(millis() - step_start_ms) >=
+            kNeckServiceStepBudgetMs) {
+      break;
+    }
     rmw_request_id_t incoming_id{};
     if (rcl_take_request(&g_srv, &incoming_id, &g_srv_req) != RCL_RET_OK) {
       break;
@@ -441,14 +446,11 @@ void neck_bridge_service_step(void) {
     }
     const bool busy = g_srv_fsm.active || g_pending_reply_valid;
     if (busy) {
-      if (static_cast<uint32_t>(millis() - step_start_ms) <
-          kNeckServiceStepBudgetMs) {
-        firmware_msgs__srv__NeckServoControl_Response busy_res{};
-        fill_status_snapshot(&busy_res);
-        busy_res.status =
-            firmware_msgs__srv__NeckServoControl_Response__STATUS_BUSY;
-        (void)send_neck_response(&incoming_id, &busy_res);
-      }
+      firmware_msgs__srv__NeckServoControl_Response busy_res{};
+      fill_status_snapshot(&busy_res);
+      busy_res.status =
+          firmware_msgs__srv__NeckServoControl_Response__STATUS_BUSY;
+      (void)send_neck_response(&incoming_id, &busy_res);
     } else {
       start_neck_service_request(incoming_id, g_srv_req);
     }

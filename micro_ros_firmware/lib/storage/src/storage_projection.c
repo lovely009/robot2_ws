@@ -107,6 +107,15 @@ bool storage_projection_apply_views_to_blob(
     if (v->motor_id == 0U) {
       continue;
     }
+    // 清理经 SET_NODE_ID 改号后遗留在旧 motor_id 槽位的孤儿记录，避免旧 ID 被复用时串参数或耗尽 64 槽。
+    for (uint32_t slot_idx = 0U; slot_idx < PARAM_STORE_RECORD_COUNT; ++slot_idx) {
+      param_store_record_t *rec = &blob->records[slot_idx];
+      if (rec->motor_id != v->motor_id &&
+          (rec->device_raw_present & (1U << PARAM_DEVICE_SLOT_NODE_ID)) != 0U &&
+          rec->device_raw[PARAM_DEVICE_SLOT_NODE_ID] == v->motor_id) {
+        memset(rec, 0, sizeof(*rec));
+      }
+    }
     if (isfinite(v->kp) && isfinite(v->kd) && v->kp >= 0.0f && v->kd >= 0.0f) {
       if (!param_store_blob_set(blob, v->motor_id, PARAM_FIELD_KP, v->kp) ||
           !param_store_blob_set(blob, v->motor_id, PARAM_FIELD_KD, v->kd)) {

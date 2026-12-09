@@ -10,7 +10,6 @@
 
 #include "motor_control_internal.h"
 #include "motor_control_profile.h"
-#include "config_transaction.hpp"
 
 // ---------------------------------------------------------------------------
 // 助手
@@ -5119,18 +5118,9 @@ static void test_set_zero_waits_for_device_ack_and_invalidates_old_feedback() {
   (void)motor_control_take_tx_cancellations(&ctx);
   motor_protocol_config_request_t zero{};
   zero.request_id = 301; zero.motor_id = 7; zero.kind = MOTOR_PROTOCOL_CONFIG_SET_ZERO;
-  config_transaction::Coordinator coordinator;
-  config_transaction::Request wire{};
-  wire.session_id = 9; wire.request_id = 1; wire.command = 3; wire.motor_id = 7;
-  wire.valid_until_tick_ms = 1000;
-  const int slot = coordinator.begin(wire, 9, 110);
-  assert(slot >= 0 && coordinator.track(slot, zero.request_id, 7));
-  coordinator.submitted(slot, 1, 0);
   assert(motor_control_submit_config(&ctx, &zero, 110));
   assert(motor_control_take_tx_cancellations(&ctx) == 0); // 不得取消已排队的安全 P0。
   assert(motor_control_take_zero_tx_cancellations(&ctx) == 1);
-  assert(coordinator.begin(wire, 9, 111) < 0); // 同一请求不再次提交设备。
-  assert(coordinator.pending_device_command(3, 7));
   assert(!has_result_event(&ctx, 301, MOTOR_PROTOCOL_CONFIG_OK));
   motor_control_service(&ctx, 111);
   motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
@@ -5151,16 +5141,7 @@ static void test_set_zero_waits_for_device_ack_and_invalidates_old_feedback() {
   motor_control_on_raw_frame(&ctx, &old_feedback);
   auto ack = sdo_write_ack(7, 0x2531, 0, 113);
   motor_control_on_raw_frame(&ctx, &ack);
-  assert(coordinator.pending_device_command(3, 7)); // ACK 尚未回告桥时仍挡住新启用。
-  motor_control_event_t events[64];
-  const size_t count = motor_control_drain_events(&ctx, events, 64);
-  for (size_t i = 0; i < count; ++i) {
-    const auto &event = events[i];
-    if (event.type == MOTOR_CONTROL_EVENT_CONFIG_RESULT)
-      coordinator.on_result(event.request_id, event.reason == MOTOR_PROTOCOL_CONFIG_OK, event.reason, event.motor_id);
-  }
-  assert(coordinator.result(slot)->status == config_transaction::kSucceeded);
-  assert(!coordinator.pending_device_command(3, 7));
+  assert(has_result_event(&ctx, 301, MOTOR_PROTOCOL_CONFIG_OK));
   const auto &entry = ctx.entries[0];
   assert(!entry.tx_active && !entry.has_measured && !entry.has_target && !entry.fresh_target_pending);
   assert(!entry.policy_enable && !entry.motion_enabled && !entry.motion_authorized);

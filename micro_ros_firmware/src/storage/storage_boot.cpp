@@ -29,10 +29,20 @@ static inline void storage_crit_exit(void) {
     taskEXIT_CRITICAL();
   }
 }
+static inline uint32_t storage_now_ms(void) {
+  return HAL_GetTick();
+}
 #else
 static inline void storage_crit_enter(void) {}
 static inline void storage_crit_exit(void) {}
+static uint32_t g_host_storage_tick_ms = 0U;
+static inline uint32_t storage_now_ms(void) {
+  return g_host_storage_tick_ms;
+}
 #endif
+
+static constexpr uint32_t kAsyncEraseSectorTimeoutMs = 1500U;
+static constexpr uint32_t kAsyncWritePageTimeoutMs = 100U;
 
 static constexpr uint32_t kSlotBase[2] = {0U, 0x2000U};
 static constexpr uint32_t kLegacySlotBBase = 0x1000U;
@@ -73,6 +83,7 @@ struct AsyncSaveCtx {
   uint32_t target_base = 0U;
   uint32_t next_seq = 0U;
   uint32_t write_offset = 0U;
+  uint32_t phase_start_ms = 0U;
 };
 static AsyncSaveCtx g_async_save;
 static uint32_t g_next_save_token = 1U;
@@ -294,6 +305,7 @@ bool storage_save_begin_token(const motor_control_param_view_t *views,
   g_async_save.target_base = base;
   g_async_save.next_seq = next_seq;
   g_async_save.write_offset = 0U;
+  g_async_save.phase_start_ms = storage_now_ms();
   g_async_save.phase = AsyncPhase::kEraseSector0;
   if (token_out != nullptr) {
     *token_out = g_async_save.token;
@@ -323,6 +335,19 @@ storage_save_state_t storage_save_poll(void) {
     return finish(STORAGE_SAVE_FAILED);
   }
   if (busy) {
+#if !defined(ARDUINO) && !defined(STM32H7xx)
+    g_host_storage_tick_ms += 10U;
+#endif
+    const uint32_t limit_ms =
+        (g_async_save.phase == AsyncPhase::kEraseSector0 ||
+         g_async_save.phase == AsyncPhase::kEraseSector1)
+            ? kAsyncEraseSectorTimeoutMs
+            : kAsyncWritePageTimeoutMs;
+    if (static_cast<uint32_t>(storage_now_ms() - g_async_save.phase_start_ms) >=
+        limit_ms) {
+      (void)w25q64_reset();
+      return finish(STORAGE_SAVE_FAILED);
+    }
     return STORAGE_SAVE_BUSY;
   }
 
@@ -332,11 +357,13 @@ storage_save_state_t storage_save_poll(void) {
               g_async_save.target_base + W25Q64_SECTOR_SIZE) != W25Q64_OK) {
         return finish(STORAGE_SAVE_FAILED);
       }
+      g_async_save.phase_start_ms = storage_now_ms();
       g_async_save.phase = AsyncPhase::kEraseSector1;
       return STORAGE_SAVE_BUSY;
 
     case AsyncPhase::kEraseSector1:
       g_async_save.write_offset = 0U;
+      g_async_save.phase_start_ms = storage_now_ms();
       g_async_save.phase = AsyncPhase::kWritePages;
       // 紧接着发出首页编程，减少一拍空转。
       [[fallthrough]];
@@ -351,6 +378,7 @@ storage_save_state_t storage_save_poll(void) {
           W25Q64_OK) {
         return finish(STORAGE_SAVE_FAILED);
       }
+      g_async_save.phase_start_ms = storage_now_ms();
       g_async_save.write_offset = offset + chunk;
       if (g_async_save.write_offset >= PARAM_STORE_BLOB_SIZE) {
         g_async_save.phase = AsyncPhase::kWaitLastPage;

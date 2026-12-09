@@ -454,13 +454,20 @@ static void start_execute_config_request(const rmw_request_id_t &req_id,
 
   auto reply_now = [&]() {
     record_cfg_dedup(session, r.request_id, out);
-    send_config_response(&reply_id, &g_config_res);
+    if (!send_config_response(&reply_id, &g_config_res)) {
+      g_pending_reply_valid = true;
+      g_pending_reply_session = session;
+      g_pending_reply_id = reply_id;
+      g_pending_reply_deadline_ms = millis() + kPendingReplyRetryMs;
+    }
   };
 
   g_view_count = motor_rt_copy_param_views(g_views, kMotorCapacity);
 
   if (r.kind == firmware_msgs__msg__ConfigRequest__CONFIG_KIND_PARAM_SET) {
-    if (r.targets.size == 0U || r.targets.size > 16U) {
+    if (r.command != firmware_msgs__msg__ConfigRequest__COMMAND_SAVE ||
+        r.motor_id != kMotorIdNone ||
+        r.targets.size == 0U || r.targets.size > 16U) {
       out.failed_targets = 1U;
       reply_now();
       return;
@@ -608,7 +615,8 @@ static void start_execute_config_request(const rmw_request_id_t &req_id,
     return;
   }
 
-  if (r.kind != firmware_msgs__msg__ConfigRequest__CONFIG_KIND_SYSTEM_COMMAND) {
+  if (r.kind != firmware_msgs__msg__ConfigRequest__CONFIG_KIND_SYSTEM_COMMAND ||
+      r.targets.size != 0U) {
     out.failed_targets = 1U;
     reply_now();
     return;
@@ -741,28 +749,30 @@ void param_bridge_service_step(void) {
   // 共享的 4 槽静态 RX 缓冲池（RMW_UXRCE_MAX_HISTORY=4）进而挤丢 /control/stop。
   // rmw_microxrcedds 无请求时返回 RMW_RET_ERROR，非 RCL_RET_OK 一律视为无请求。
   for (uint8_t drain = 0U; drain < 4U; ++drain) {
+    if (drain > 0U &&
+        static_cast<uint32_t>(millis() - step_start_ms) >= kServiceStepBudgetMs) {
+      break;
+    }
     rmw_request_id_t incoming_id{};
     if (rcl_take_request(&g_config_srv, &incoming_id, &g_config_req) != RCL_RET_OK) {
       break;
     }
     const bool busy = g_cfg_fsm.kind != AsyncConfigKind::kIdle || g_pending_reply_valid;
     if (busy) {
-      if ((uint32_t)(millis() - step_start_ms) < kServiceStepBudgetMs) {
-        firmware_msgs__srv__ExecuteConfig_Response busy_res{};
-        char busy_intent[4] = "";
-        busy_res.result.session_id = motor_bridge_session_id();
-        busy_res.result.request_id = g_config_req.request.request_id;
-        busy_res.result.kind = g_config_req.request.kind;
-        busy_res.result.command = g_config_req.request.command;
-        busy_res.result.status = firmware_msgs__msg__ConfigResult__STATUS_BUSY;
-        busy_res.result.error_code = kInvalid;
-        busy_res.result.completed_targets = 0U;
-        busy_res.result.failed_targets = 1U;
-        busy_res.result.intent_id.data = busy_intent;
-        busy_res.result.intent_id.size = 0U;
-        busy_res.result.intent_id.capacity = sizeof(busy_intent);
-        (void)send_config_response(&incoming_id, &busy_res);
-      }
+      firmware_msgs__srv__ExecuteConfig_Response busy_res{};
+      char busy_intent[4] = "";
+      busy_res.result.session_id = motor_bridge_session_id();
+      busy_res.result.request_id = g_config_req.request.request_id;
+      busy_res.result.kind = g_config_req.request.kind;
+      busy_res.result.command = g_config_req.request.command;
+      busy_res.result.status = firmware_msgs__msg__ConfigResult__STATUS_BUSY;
+      busy_res.result.error_code = kInvalid;
+      busy_res.result.completed_targets = 0U;
+      busy_res.result.failed_targets = 1U;
+      busy_res.result.intent_id.data = busy_intent;
+      busy_res.result.intent_id.size = 0U;
+      busy_res.result.intent_id.capacity = sizeof(busy_intent);
+      (void)send_config_response(&incoming_id, &busy_res);
     } else {
       start_execute_config_request(incoming_id, g_config_req);
     }
@@ -809,7 +819,9 @@ void param_bridge_service_step(void) {
     if (motor_rt_drain_events(&ev, 1U) == 0U) {
       break;
     }
-    motor_bridge_publish_event(&ev);
+    if (!motor_bridge_publish_event(&ev)) {
+      break;
+    }
   }
 
   // 独占监听结果槽兜底：不受其他 policy/归一事件覆写，也不受 128 项事件环丢旧影响。

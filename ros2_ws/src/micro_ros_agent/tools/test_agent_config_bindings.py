@@ -13,7 +13,7 @@ class ConfigBindings(unittest.TestCase):
         self.assertIn('srv, ExecuteConfig)', text)
         self.assertIn('srv, GetDeviceInfo)', text)
         self.assertIn('COMMAND_SYNC_W25', text)
-        self.assertIn('storage_save_records(', text)
+        self.assertIn('storage_save_begin_token(', text)
 
     def test_original_deadline_checked_before_kernel_submit(self):
         text = (ROOT / 'micro_ros_firmware/src/motor/motor_rt_task.cpp').read_text()

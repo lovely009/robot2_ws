@@ -113,10 +113,6 @@ add_library(fw_motor_bridge_schedule OBJECT
 target_include_directories(fw_motor_bridge_schedule PUBLIC
   ../../lib/control/include)
 
-add_library(fw_config_transaction OBJECT
-  ../../lib/control/src/config_transaction.cpp)
-target_include_directories(fw_config_transaction PUBLIC ../../lib/control/include)
-
 # 声明一个 host 测试目标：SOURCES 测试自身源文件，OBLIBS 依赖的固件 OBJECT
 # 库，INCLUDES 额外包含目录，DEFINES 编译宏（如 led 的 HOST_TEST）。
 # 注意 CMake 3.16 不传递 OBJECT 库的目标文件（只传播 include），
@@ -179,7 +175,7 @@ fw_host_test(test_protocol_family_isolation
 
 fw_host_test(test_motor_control
   SOURCES test_motor_control.cpp
-  OBLIBS fw_motor_control fw_adapters fw_motor_protocol fw_config_transaction
+  OBLIBS fw_motor_control fw_adapters fw_motor_protocol
   # 白盒：直读 ctx->entries 等内部布局（internal.h 不向 app 导出）
   INCLUDES ../../lib/motor/src)
 
@@ -315,10 +311,6 @@ add_test(
 add_test(
   NAME usbcanfd_compat
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_usbcanfd_compat.py)
-
-fw_host_test(test_config_transaction
-  SOURCES test_config_transaction.cpp
-  OBLIBS fw_config_transaction)
 
 add_library(fw_serial_write_budget OBJECT ../../src/micro_ros/serial_write_budget.c)
 fw_host_test(test_serial_write_budget SOURCES test_serial_write_budget.cpp OBLIBS fw_serial_write_budget)

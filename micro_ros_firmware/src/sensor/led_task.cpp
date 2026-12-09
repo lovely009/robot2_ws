@@ -24,6 +24,7 @@ led_color_t led_status_select(micro_ros_link_state_t state,
 #include <Arduino.h>
 #include <STM32FreeRTOS.h>
 
+#include "can4_spi.h"
 #include "micro_ros_task.h"
 #include "ws2812.h"
 
@@ -40,8 +41,13 @@ static void led_task_fn(void *parameters) {
   (void)parameters;
   TickType_t last_wake = xTaskGetTickCount();
   led_color_t previous = {0xFFU, 0xFFU, 0xFFU};
+  uint8_t ext_pwr_div = 0U;
 
   for (;;) {
+    if (ext_pwr_div == 0U) {
+      can4_ext_power_sample_once();
+    }
+    ext_pwr_div = static_cast<uint8_t>((ext_pwr_div + 1U) & 3U);
     micro_ros_link_state_t state = MICRO_ROS_LINK_WAIT_AGENT;
     bool ever_connected = false;
     micro_ros_task_get_link_snapshot(&state, &ever_connected);

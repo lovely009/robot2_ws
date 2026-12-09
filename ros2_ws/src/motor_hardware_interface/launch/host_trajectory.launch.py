@@ -31,6 +31,13 @@ def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware
     ids = list(model.actuator_ids.values())
     if not 0 < len(ids) <= 48 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
         raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 48')
+    raw_cfg = yaml.safe_load(Path(config_file).read_text(encoding='utf-8')) or {}
+    can_motor_count = sum(
+        1 for spec in ((raw_cfg.get('motor_hardware') or {}).get('motors') or {}).values()
+        if isinstance(spec, dict) and spec.get('neck_servo_id') in (None, '')
+    )
+    if can_motor_count > 37:
+        raise ValueError('CAN 电机总数不得超过 Schema 8 上限 37 台')
     root = ET.parse(Path(urdf_file).resolve(strict=True)).getroot()
     if root.tag != 'robot' or any('xacro' in element.tag for element in root.iter()):
         raise ValueError('urdf_file 必须是展开后的 robot URDF')

@@ -214,7 +214,7 @@ def main(argv=None):  # pragma: no cover - ROS 2 CLI
 
     import rclpy
     from rclpy.node import Node
-    from firmware_msgs.msg import ConfigRequest
+    from firmware_msgs.msg import ConfigRequest, ConfigResult
     from firmware_msgs.srv import ExecuteConfig, GetDeviceInfo
 
     rclpy.init()
@@ -238,22 +238,29 @@ def main(argv=None):  # pragma: no cover - ROS 2 CLI
 
         if not cfg_cli.wait_for_service(timeout_sec=5.0):
             raise RuntimeError('/motor/execute_config 服务不可用')
-        req_id = 1
-        batches = build_param_set_batches(desired, diffs, info.session_id, start_request_id=req_id)
+        batches = build_param_set_batches(desired, diffs, info.session_id, start_request_id=0)
         for batch in batches:
+            batch.request_id = 0
             res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=batch, timeout_ms=5000))
             print(f'[PARAM_SET] req={batch.request_id} count={len(batch.targets)} status={res.result.status} err={res.result.error_code} ok={res.result.completed_targets}')
-            req_id += 1
+            if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                print(f'[ERROR] PARAM_SET 失败 (status={res.result.status}, err={res.result.error_code})，已中止后续保存', file=sys.stderr)
+                return 1
         if args.save_device:
             for mid in sorted({d.motor_id for d in diffs}):
-                req = build_system_command_request(ConfigRequest.COMMAND_SAVE_DEVICE, info.session_id, req_id, mid)
+                req = build_system_command_request(ConfigRequest.COMMAND_SAVE_DEVICE, info.session_id, 0, mid)
                 res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=req, timeout_ms=5000))
                 print(f'[SAVE_DEVICE] motor={mid} status={res.result.status}')
-                req_id += 1
+                if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                    print(f'[ERROR] SAVE_DEVICE 失败 (motor={mid}, status={res.result.status})', file=sys.stderr)
+                    return 1
         if args.sync_w25:
-            req = build_system_command_request(ConfigRequest.COMMAND_SYNC_W25, info.session_id, req_id, MOTOR_ID_NONE)
+            req = build_system_command_request(ConfigRequest.COMMAND_SYNC_W25, info.session_id, 0, MOTOR_ID_NONE)
             res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=req, timeout_ms=5000))
             print(f'[SYNC_W25] status={res.result.status} err={res.result.error_code} ok={res.result.completed_targets}')
+            if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                print(f'[ERROR] SYNC_W25 失败 (status={res.result.status}, err={res.result.error_code})', file=sys.stderr)
+                return 1
         return 0
     finally:
         node.destroy_node()

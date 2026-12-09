@@ -46,6 +46,7 @@ private:
   std::vector<std::size_t> torque_indices_;
   std::vector<int> v_indices_;
   std::vector<double> effort_limits_;
+  std::vector<bool> joint_in_model_;
   std::vector<bool> joint_valid_;
   std::vector<double> positions_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> commands_;

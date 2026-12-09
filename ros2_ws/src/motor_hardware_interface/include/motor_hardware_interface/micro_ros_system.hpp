@@ -93,6 +93,7 @@ private:
   std::map<uint16_t, std::string> id_to_actuator_;
   std::set<uint16_t> expected_ids_;
   std::set<uint16_t> expected_can_ids_;
+  uint64_t expected_can_mask_{0ULL};
   std::set<uint16_t> gravity_excluded_motor_ids_;
   std::array<uint8_t, 65> motor_id_to_neck_servo_{};
   std::array<int, 8> neck_servo_to_actuator_idx_{};
@@ -127,6 +128,8 @@ private:
   std::vector<uint8_t> rt_actuator_present_;
   std::vector<uint8_t> rt_motor_enabled_;
   std::vector<uint8_t> rt_effort_claimed_;
+  bool rt_motion_claimed_{false};
+  uint8_t prev_neck_enabled_mask_{0U};
   std::vector<double> rt_measured_positions_;
   Command rt_command_msg_;
 
@@ -135,6 +138,7 @@ private:
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr position_limits_callback_;
   rclcpp::Publisher<Command>::SharedPtr command_pub_;
   rclcpp::Publisher<NeckCommand>::SharedPtr neck_command_pub_;
+  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr stop_pub_;
   rclcpp::Subscription<Motion>::SharedPtr motion_sub_;
   rclcpp::Subscription<Control>::SharedPtr control_sub_;
   rclcpp::Subscription<NeckState>::SharedPtr neck_state_sub_;

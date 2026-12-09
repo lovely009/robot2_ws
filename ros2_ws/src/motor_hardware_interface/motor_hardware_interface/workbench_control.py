@@ -52,7 +52,7 @@ from .trajectory_planner import (
     DYNAMIC_LIMIT_EPS, DYNAMIC_STATUS_PERIOD, FRESH_NS, GRAVITY_KD_SCALE,
     HOLD_COMPLIANCE_RAD, POLICY_RETRY_DELAY_S, POLICY_RETRY_MAX,
     RELEASE_HOLD_FRAME_ID, RPC_TIMEOUT, TRAJECTORY_MAX_POINTS,
-    VAXOR_KP_MAX, VAXOR_KP_TO_WIRE, MotorPlan, WorkbenchModel,
+    VAXOR_KP_MAX, VAXOR_KP_TO_WIRE, WorkbenchModel,
     _bounds_close, fresh, stamp_ns,
 )
 
@@ -875,7 +875,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._pending_enable_hold = False
         self._clear_follow()
         self._clear_return_mode_state()
-        self._policy_mode = 'default'
+        if self._policy_mode != 'default':
+            self._policy_mode = 'unknown' if self._policy_enabled_ids else 'default'
         if self._gravity_enabled is True:
             self._turn_off_gravity_param()
         self._input_floor_ns = self.get_clock().now().nanoseconds + 50_000_000
@@ -981,7 +982,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
         stamp = stamp_ns(message.header.stamp)
         reason = next((status.message for status in message.status
                        if status.level == DiagnosticStatus.ERROR and status.message), '')
-        if self._mode != 'follow' and self._pending_follow is None:
+        if self._mode not in ('follow', 'return') and self._pending_follow is None:
             return
         if self._stopping or not reason:
             return

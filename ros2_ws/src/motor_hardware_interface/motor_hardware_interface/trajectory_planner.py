@@ -1051,45 +1051,6 @@ class WorkbenchModel:
                 pending.append(((mid, (q12x, q12y), (m23x, m23y), c3), depth + 1))
                 pending.append(((c0, (m01x, m01y), (q01x, q01y), mid), depth + 1))
 
-    def motor_trajectory(self, plan, measured, now_ns, *, linear=False):
-        fresh(plan.sync_time_ns, now_ns)
-        events = self._new_clamp_events()
-        message = JointTrajectory(joint_names=self.joint_names)
-        frames = {}
-        for point in plan.points:
-            frames.setdefault(point.time_from_start_ms, []).append(point)
-        times = list(frames)
-        if (any(not 0 <= t <= 0xFFFFFFFF for t in times)
-                or any(b <= a for a, b in zip(times, times[1:]))):
-            raise ValueError('轨迹时间必须非负、严格递增且可由状态毫秒表示')
-        for t, points in frames.items():
-            if any(not math.isfinite(p.velocity) for p in points):
-                raise ValueError('轨迹诊断速度包含非有限值')
-            # MotorTrajectory 的 velocity 仅诊断；先映射位置，再在关节空间生成切矢。
-            targets = [MotorCommandTarget(motor_id=p.motor_id, position=p.position,
-                                         velocity=0., effort=p.effort) for p in points]
-            values = self._complete(self._motors(targets), measured, clamp_events=events)
-            message.points.append(JointTrajectoryPoint(
-                positions=[values[n].position for n in self.joint_names],
-                velocities=[values[n].velocity for n in self.joint_names],
-                effort=[values[n].effort for n in self.joint_names],
-                time_from_start=Duration(sec=t // 1000, nanosec=t % 1000 * 10**6)))
-        if linear:
-            return self.joint_trajectory(message, measured, now_ns, linear=True, _clamp_events=events)
-        for index in range(1, len(message.points) - 1):
-            before, point, after = message.points[index-1:index+2]
-            dt0, dt1 = (times[index] - times[index-1])/1000., (times[index+1] - times[index])/1000.
-            w1, w2 = 2*dt1 + dt0, dt1 + 2*dt0
-            for joint in range(len(self.joint_names)):
-                d0 = (point.positions[joint] - before.positions[joint])/dt0
-                d1 = (after.positions[joint] - point.positions[joint])/dt1
-                if not math.isfinite(d0) or not math.isfinite(d1):
-                    raise ValueError('轨迹差分速度非有限')
-                if d0*d1 > 0.:
-                    limit = 3*min(abs(d0), abs(d1))
-                    point.velocities[joint] = max(-limit, min(limit, (w1+w2)/(w1/d0+w2/d1)))
-        return self.joint_trajectory(message, measured, now_ns, _clamp_events=events)
-
 
 @dataclass
 class MotorPlan:

@@ -109,6 +109,17 @@ std::vector<std::string> ArmModel::apply_input(
       ignored.push_back(names[i]);
       continue;
     }
+    if (!std::isfinite(positions[i])) {
+      throw std::invalid_argument(
+          "robot_dynamics: 关节位置包含非有限值: " + names[i]);
+    }
+  }
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto slot =
+        std::find(joint_names_.begin(), joint_names_.end(), names[i]);
+    if (slot == joint_names_.end()) {
+      continue;
+    }
     q[joint_q_positions_[static_cast<std::size_t>(slot - joint_names_.begin())]] =
         positions[i];
   }

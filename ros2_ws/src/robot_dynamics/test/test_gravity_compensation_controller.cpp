@@ -366,6 +366,30 @@ TEST_F(GravityControllerTest, SupportsSingleArmAndSingleLegSubtreesWithClosedFor
     EXPECT_DOUBLE_EQ(eff[2], 0.0);
   }
 
+  // ignored_joints that exist in the URDF (e.g. ancestor torso/shoulder) must still feed live
+  // measured angles into Pinocchio so downstream child gravity torques remain accurate, while output stays 0.0.
+  {
+    const std::vector<std::string> names{"left_arm_shoulder", "left_arm_elbow"};
+    std::vector<double> pos{0.5, -0.2}, eff;
+    auto controller = std::make_unique<Controller>();
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({
+      rclcpp::Parameter("joints", names),
+      rclcpp::Parameter("ignored_joints", std::vector<std::string>{"left_arm_shoulder"}),
+      rclcpp::Parameter("urdf_file",
+                        std::string(TEST_SOURCE_DIR) + "/test/fixtures/branched_robot.urdf"),
+      rclcpp::Parameter("enabled", true),
+      rclcpp::Parameter("effort_gain", 1.0)});
+    ASSERT_EQ(controller->init("gravity_controller_ignored_ancestor_test", "", options), Return::OK);
+    ASSERT_EQ(controller->on_configure(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    assign_subset(*controller, names, pos, eff);
+    ASSERT_EQ(controller->on_activate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+    ASSERT_EQ(update(*controller), Return::OK);
+    const double elbow_with_live_shoulder = -9.81 * 0.5 * 0.25 * std::cos(0.5 - 0.2);
+    EXPECT_DOUBLE_EQ(eff[0], 0.0);
+    EXPECT_NEAR(eff[1], elbow_with_live_shoulder, 1e-12);
+  }
+
   // assumed_zero_joints allows upstream joints to run gravity compensation with missing distal joints assumed at 0.
   {
     const std::vector<std::string> names{"right_arm_shoulder"};

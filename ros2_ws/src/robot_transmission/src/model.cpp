@@ -340,6 +340,19 @@ bool Model::joint_to_actuator_rt(
       out_actuators[r.actuator_indices[i]] = r.actuators[i];
     }
     if (r.config.position_dependent) {
+      bool any_nonzero_effort = false;
+      for (std::size_t i = 0; i < r.joints.size(); ++i) {
+        if (target_joints[r.joint_indices[i]].effort != 0.0) {
+          any_nonzero_effort = true;
+          break;
+        }
+      }
+      if (!any_nonzero_effort) {
+        for (std::size_t i = 0; i < r.actuators.size(); ++i) {
+          out_actuators[r.actuator_indices[i]].effort = 0.0;
+        }
+        continue;
+      }
       if (!measured_joint_positions) {
         set_err("missing measured joint positions");
         return false;

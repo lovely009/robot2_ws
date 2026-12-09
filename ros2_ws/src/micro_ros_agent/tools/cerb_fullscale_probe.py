@@ -9,7 +9,7 @@
 
 本脚本只做两件事，**不 flash、不写任何设备对象**：
   1. 发满量程 MIT 单轴帧（`0x110|id`，12B，控制字 0xcc）：
-       目标力矩 = 4095（12bit 满量程）→ 读 `0x6077`（力矩传感器，0.01 N·m）
+       目标力矩 = 4095（12bit 满量程）→ 读 `0x6077`（力矩传感器，0.05 N·m/LSB）
        目标速度 = 4095              → 读 `0x606C`（速度实际值）
        目标位置 = 65535 / 0（16bit 两极端）→ 读 `0x6064`（位置实际值）
   2. 顺带读 `0x6080`（电机端最大转速 RPM）与 `0x2538`（峰值电流 mA）作对照。
@@ -42,7 +42,7 @@ SDO_REQUEST_ID_BASE = 0x600
 SDO_RESPONSE_ID_BASE = 0x580
 
 # 只读对照对象。子索引均为 0。
-OBJ_TORQUE_SENSOR = 0x6077    # 力矩传感器（RO，0.01 N·m）
+OBJ_TORQUE_SENSOR = 0x6077    # 力矩传感器（RO，0.05 N·m/LSB）
 OBJ_VELOCITY_ACTUAL = 0x606C  # 速度实际值
 OBJ_POSITION_ACTUAL = 0x6064  # 位置实际值
 OBJ_MAX_SPEED = 0x6080        # 电机端最大转速（RPM）
@@ -133,8 +133,9 @@ class CerbProbe:
         self.send(SDO_REQUEST_ID_BASE + self.node, req)
         for can_id, data in self._drain(timeout):
             if can_id == SDO_RESPONSE_ID_BASE + self.node and len(data) >= 8:
-                if data[0] == 0x43:  # 快速上传 4 字节
-                    return int.from_bytes(data[4:8], "little", signed=True), True
+                if (data[0] & 0xE2) == 0x42:  # 快速上传（1/2/4 字节）
+                    n = 4 - ((data[0] >> 2) & 0x03)
+                    return int.from_bytes(data[4:4 + n], "little", signed=True), True
                 if data[0] == 0x80:  # abort
                     return None, False
         return None, False
@@ -197,12 +198,12 @@ def main():
         max_cur, ok_c = probe.sdo_read(OBJ_MAX_CURRENT)
         _line("0x2538 峰值电流", max_cur, ok_c, 0.001, "A 电机端")
 
-        print("[probe] 满量程力矩 4095 → 读 0x6077（0.01 N·m）")
+        print("[probe] 满量程力矩 4095 → 读 0x6077（0.05 N·m/LSB）")
         probe.hold_mit(cerb_mit_frame(True, tau_raw=0xFFF,
                                       kp_raw=args.kp, kd_raw=args.kd),
                        args.hold_ms)
         tau, ok = probe.sdo_read(OBJ_TORQUE_SENSOR)
-        _line("0x6077 力矩传感器", tau, ok, 0.01, "N·m")
+        _line("0x6077 力矩传感器", tau, ok, 0.05, "N·m")
 
         print("[probe] 满量程速度 4095 → 读 0x606C")
         probe.hold_mit(cerb_mit_frame(True, vel_raw=0xFFF,

@@ -90,7 +90,7 @@ octospi_status_t octospi2_init(void) {
   g_hospi2.Init.DualQuad = HAL_OSPI_DUALQUAD_DISABLE;
   g_hospi2.Init.MemoryType = HAL_OSPI_MEMTYPE_MICRON;
   g_hospi2.Init.DeviceSize = 23U; // 2^23 = 8 MiB，对应 W25Q64_FLASH_SIZE
-  g_hospi2.Init.ChipSelectHighTime = 1U;
+  g_hospi2.Init.ChipSelectHighTime = 5U; // 5 * 12.5ns = 62.5ns >= 50ns (W25Q64JV t_SHSL2)
   g_hospi2.Init.FreeRunningClock = HAL_OSPI_FREERUNCLK_DISABLE;
   g_hospi2.Init.ClockMode = HAL_OSPI_CLOCK_MODE_3;
   g_hospi2.Init.WrapSize = HAL_OSPI_WRAP_NOT_SUPPORTED;

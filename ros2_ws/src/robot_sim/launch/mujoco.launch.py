@@ -82,9 +82,9 @@ def _launch_setup(context):
     model_path = Path(LaunchConfiguration("mujoco_model").perform(context))
     model_dir = Path(get_package_share_directory("robot_description")) / "models" / model
     variant = "standalone"
-    if model == "full_body_robot" and model_path.resolve() in {
+    if model in ("full_body_robot", "full_body_with_neck") and model_path.resolve() in {
         (model_dir / "mujoco" / filename).resolve()
-        for filename in ("full_body_robot.xml", "full_body_robot.torque.xml", "full_body_robot.180deg.xml")
+        for filename in (f"{model}.xml", f"{model}.torque.xml", f"{model}.180deg.xml")
     }:
         variant = "standing"
     urdf = (model_dir / "urdf" / f"{model}.{variant}.urdf").read_text()

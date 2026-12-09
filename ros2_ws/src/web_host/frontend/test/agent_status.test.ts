@@ -5,7 +5,7 @@ const {describeAgentStatus} = await import('../src/core/agent.ts');
 const {applyAgentWireStatus} = await import('../src/core/store.ts');
 function state() {
   return {conn: {connected: true}, agentWireStatus: {at: 1000, data: {
-    schema_version: 6, session_id: 100, sequence: 1,
+    schema_version: 8, session_id: 100, sequence: 1,
     header: {stamp: {sec: 1, nanosec: 0}, frame_id: ''},
     clock_valid: true, clock_sync_age_ms: 100,
     clock_sync_failures: 0, snapshot_tick_ms: 100,

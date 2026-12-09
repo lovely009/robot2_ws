@@ -1,6 +1,5 @@
 import { ref, shallowRef } from "vue";
-import type { WorkbenchSnapshot, PanelId, MountedPanel, EventLogEntry } from "./contracts";
-import { PanelScheduler } from "./panel_scheduler";
+import type { WorkbenchSnapshot, EventLogEntry } from "./contracts";
 import * as data from "./core/store";
 import * as ros from "./core/ros";
 import * as agent from "./core/agent";
@@ -10,20 +9,16 @@ import * as actions from "./core/playback";
 import * as gravity from "./core/gravity_control";
 import * as motorEnable from "./core/motor_enable";
 import * as jointControl from "./core/joint_control";
-import * as jointList from "./panels/jointList";
-import * as arm from "./panels/arm";
-import * as readout from "./panels/readout";
-import * as actionLibrary from "./panels/actionLibrary";
-import * as curve from "./panels/curve";
-import * as imu from "./panels/imu";
-import { createMotionPreview } from "./panels/motion_preview";
+import * as armScene from "./renderers/armScene";
+import { createMotionPreview } from "./renderers/motionPreview";
 import { pinia } from "./stores";
 import { useLeaseStore } from "./stores/lease";
+import { useWorkbenchStore } from "./stores/workbench";
+import { bffClient } from "./api/bff_client";
 
 export const initialized = ref(false);
 export const startupError = ref("");
 export const notice = ref("");
-export const configuredRosUrl = ref("");
 export const eventLog = shallowRef<readonly EventLogEntry[]>([]);
 export const benchRevision = ref(0);
 export const paramRevision = ref(0);
@@ -60,15 +55,6 @@ export const snapshot = shallowRef<WorkbenchSnapshot>({
   mappingError: "",
 });
 
-const panelModules: Record<PanelId, { mount(root: HTMLElement, ctx: any): MountedPanel }> = {
-  jointList,
-  arm,
-  readout,
-  actionLibrary,
-  curve,
-  imu,
-};
-
 export function installTestHooks() {
   window.__workbench = {
     data,
@@ -76,34 +62,12 @@ export function installTestHooks() {
     markDirty: data.markDirty,
     DIRTY: data.DIRTY,
     ros,
-    jointList,
-    arm,
+    arm: armScene,
     createMotionPreview,
   };
 }
 
 let starting: Promise<void> | undefined;
-let resolveReady: () => void;
-let rejectReady: (error: unknown) => void;
-const ready = new Promise<void>((resolve, reject) => {
-  resolveReady = resolve;
-  rejectReady = reject;
-});
-const panelIds: PanelId[] = [
-  "jointList",
-  "arm",
-  "readout",
-  "actionLibrary",
-  "curve",
-  "imu",
-];
-const mounted = new Set<PanelId>();
-const requiredPanels = new Set<PanelId>(["jointList"]);
-let requiredPanelError = "";
-let resolvePanels: () => void;
-const panelsReady = new Promise<void>((resolve) => {
-  resolvePanels = resolve;
-});
 let disposed = false;
 let generation = 0;
 let navigation: (screen: string) => void = () => {};
@@ -112,14 +76,11 @@ let lastMotionCount = 0;
 let lastMotionAt: number | null = null;
 let lastMotionBumpAt = 0;
 let wasConnected = false;
+let lastCommandMode = '';
 let feedbackSyncKey = '';
 let feedbackSyncPending = false;
 let feedbackSyncFailed = false;
 let feedbackSyncAt = 0;
-const scheduler = new PanelScheduler((id, error) => {
-  notice.value = `面板 ${id}：${error instanceof Error ? error.message : String(error)}`;
-  console.error(notice.value, error);
-});
 
 function updateSnapshot() {
   const s = data.store;
@@ -169,9 +130,25 @@ function dirty(batch: Set<string>, now = Date.now()) {
   if (wasConnected !== s.conn.connected) {
     generation++;
     wasConnected = s.conn.connected;
+    if (!s.conn.connected) lastCommandMode = '';
   }
+  const currentMode = String(s.commandStatus.data?.mode || '');
+  if ((lastCommandMode === 'return' || lastCommandMode === 'gravity') &&
+      currentMode !== '' && currentMode !== lastCommandMode &&
+      currentMode !== 'return' && currentMode !== 'gravity') {
+    const restoreIds = new Set<number>([
+      ...s.policyGainOverrides.keys(),
+      ...(lastCommandMode === 'return' ? s.springTorqueLimits.keys() : []),
+    ]);
+    if (restoreIds.size > 0 && s.conn.connected && s.runtimeMode === 'bench') {
+      void motorEnable.applySpringTorqueLimits([...restoreIds]).catch((err) => {
+        console.warn('恢复用户增益/弹簧上限失败', err);
+      });
+    }
+  }
+  if (currentMode !== '') lastCommandMode = currentMode;
   const leaseStore = useLeaseStore(pinia);
-  const canWriteControl = !leaseStore.isBff || leaseStore.isOwner;
+  const canWriteControl = leaseStore.isOwner;
   const feedbackKey = `${generation}:${data.MODEL}`;
   const feedbackNeedsModel = s.bench.feedback && !s.bench.feedback.desired_model;
   if (s.conn.connected && canWriteControl && !feedbackSyncPending &&
@@ -213,27 +190,54 @@ function dirty(batch: Set<string>, now = Date.now()) {
     s.selectedId = s.motors.keys().next().value!;
     batch.add(data.DIRTY.SELECTED);
   }
+  const wb = useWorkbenchStore(pinia);
   if (batch.has(data.DIRTY.EVENTS)) eventLog.value = s.events.slice();
-  if (batch.has(data.DIRTY.BENCH)) benchRevision.value++;
+  if (batch.has(data.DIRTY.BENCH)) {
+    benchRevision.value++;
+    wb.benchRevision++;
+  }
   if (batch.has(data.DIRTY.PARAMS) || batch.has(data.DIRTY.SELECTED) || batch.has(data.DIRTY.TOPOLOGY)) {
     paramRevision.value++;
+    wb.paramRevision++;
   }
-  if (batch.has(data.DIRTY.STATUS) || batch.has(data.DIRTY.CONN) || batch.has(data.DIRTY.COMMAND) || batch.has(data.DIRTY.POLICY)) {
+  if (batch.has(data.DIRTY.MODEL) || batch.has(data.DIRTY.TOPOLOGY)) {
+    wb.modelRevision++;
+  }
+  if (batch.has(data.DIRTY.TRAJ)) {
+    wb.trajRevision++;
+  }
+  if (batch.has(data.DIRTY.IMU)) {
+    wb.imuRevision++;
+  }
+  if (batch.has(data.DIRTY.NECK)) {
+    wb.neckRevision++;
+  }
+  if (batch.has(data.DIRTY.STATUS) || batch.has(data.DIRTY.CONN) || batch.has(data.DIRTY.COMMAND) || batch.has(data.DIRTY.POLICY) || batch.has(data.DIRTY.TRAJ) || batch.has(data.DIRTY.NECK)) {
     statusRevision.value++;
+    wb.statusRevision++;
+  }
+  if (batch.has(data.DIRTY.MOTION) || batch.has(data.DIRTY.TF)) {
+    wb.fastMotionRevision++;
   }
   if (batch.has(data.DIRTY.MOTION) && now - lastMotionBumpAt >= 200) {
     lastMotionBumpAt = now;
     motionRevision.value++;
+    wb.motionRevision++;
   }
   updateSnapshot();
-  scheduler.invalidate(batch);
 }
 
 async function start() {
   if (starting) return starting;
   starting = (async () => {
     try {
-      installTestHooks();
+      if (
+        import.meta.env.DEV
+        || globalThis.navigator?.webdriver
+        || new URLSearchParams(location.search).has("test_modules")
+      ) {
+        installTestHooks();
+      }
       const leaseStore = useLeaseStore(pinia);
       ros.setBffObserver({
         onConfigure: (cfg) => leaseStore.configureTransport(cfg),
@@ -248,21 +252,21 @@ async function start() {
           leaseStore.applyLeaseState(leaseState);
           if (leaseStore.isOwner) data.markDirty(data.DIRTY.CONN);
         },
+        onLeaseLost: () => {
+          leaseStore.handleLeaseLost();
+          data.markDirty(data.DIRTY.CONN);
+        },
         onRtt: (rttMs) => leaseStore.setRtt(rttMs),
       });
-      const configuration = await fetch("/api/runtime", { cache: "no-store" });
+      const runtimeConfig = await bffClient.getRuntime();
       if (disposed) return;
-      if (!configuration.ok) throw new Error('无法读取工作台运行配置，控制保持关闭');
-      const runtimeConfig = await configuration.json();
-      if (runtimeConfig.rosbridge_port) configuredRosUrl.value = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${runtimeConfig.rosbridge_port}`;
       ros.configureControl(runtimeConfig);
       if (runtimeConfig.robot_model) data.setModel(runtimeConfig.robot_model);
-      const render = (now: number) => {
+      const render = () => {
         if (!disposed) {
           const wallNow = Date.now();
           const batch = data.consumeDirty(wallNow);
           if (batch) dirty(batch, wallNow);
-          scheduler.flush(now);
           frame = requestAnimationFrame(render);
         }
       };
@@ -271,75 +275,18 @@ async function start() {
       if (disposed) return;
       eventLog.value = data.store.events.slice();
       updateSnapshot();
-      resolveReady();
-      await panelsReady;
-      if (disposed) return;
-      if (requiredPanelError) throw new Error(requiredPanelError);
       initialized.value = true;
       ros.connect();
     } catch (error) {
       startupError.value =
         error instanceof Error ? error.message : String(error);
-      rejectReady(error);
     }
   })();
   return starting;
 }
 
-async function mountPanel(
-  id: PanelId,
-  root: HTMLElement,
-  visible: () => boolean,
-  signal: AbortSignal,
-) {
-  try {
-    return await mountPanelContent(id, root, visible, signal);
-  } catch (error) {
-    if (requiredPanels.has(id))
-      requiredPanelError = `关键面板 ${id} 初始化失败，未连接 ROS：${String(error)}`;
-    throw error;
-  } finally {
-    mounted.add(id);
-    if (panelIds.every((panelId) => mounted.has(panelId))) resolvePanels();
-  }
-}
-
-async function mountPanelContent(
-  id: PanelId,
-  root: HTMLElement,
-  visible: () => boolean,
-  signal: AbortSignal,
-) {
-  await ready;
-  if (signal.aborted || disposed) return () => {};
-  const module = panelModules[id];
-  if (!module) throw new Error(`未知面板：${id}`);
-  const instance: MountedPanel = module.mount(root, {
-    store: data.store,
-    markDirty: data.markDirty,
-    ui: {
-      selectMotor: runtime.selectMotor,
-      setModel(name: string) {
-        data.setModel(name);
-      },
-      gotoScreen(targetId: string) {
-        navigation(targetId);
-      },
-      toast(text: string) {
-        notice.value = text;
-      },
-    },
-  });
-  const release = scheduler.add(id, instance, visible);
-  scheduler.invalidate(new Set(Object.values(data.DIRTY) as string[]));
-  return () => {
-    release();
-  };
-}
-
 export const runtime = {
   start,
-  mountPanel,
   setModel(name: string) {
     if (disposed) return;
     data.setModel(name);
@@ -380,6 +327,10 @@ export const runtime = {
     if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
     return device.readFirmwareParameter(name);
   },
+  async writeFirmwareParameters(updates: Record<string, number>) {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    return device.writeFirmwareParameters(updates);
+  },
   clearEvents() {
     if (disposed) return;
     data.store.events.length = 0;
@@ -404,27 +355,66 @@ export const runtime = {
     data.setAllSpringTorqueLimits(ids, limitNm);
     return motorEnable.applySpringTorqueLimits(ids);
   },
+  async resetSpringTorqueLimits() {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    const ids = [...new Set<number>(
+      (data.store.modelTransmissions?.groups || [])
+        .flatMap((g: any) => (g.motors || []).map((m: any) => Number(m.id))),
+    )].filter(id => Number.isInteger(id) && id >= 1 && id <= 64);
+    data.resetSpringTorqueLimits(ids);
+    return motorEnable.applySpringTorqueLimits(ids);
+  },
+  async setMotorImpedance(
+    id: number,
+    opts: { kp?: number; kd?: number; maxSpringTorqueNm?: number },
+  ) {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    if (opts.kp !== undefined && opts.kd !== undefined) {
+      data.setPolicyGains(id, opts.kp, opts.kd);
+    }
+    if (opts.maxSpringTorqueNm !== undefined) {
+      data.setSpringTorqueLimit(id, opts.maxSpringTorqueNm);
+    }
+    return motorEnable.applySpringTorqueLimits([id]);
+  },
+  async setMotorImpedanceBatch(
+    items: Array<{ id: number; kp?: number; kd?: number; maxSpringTorqueNm?: number }>,
+  ) {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    if (!items.length) return { applied: 0, savedOnly: true };
+    const ids: number[] = [];
+    for (const item of items) {
+      if (item.kp !== undefined && item.kd !== undefined) {
+        data.setPolicyGains(item.id, item.kp, item.kd);
+      }
+      if (item.maxSpringTorqueNm !== undefined) {
+        data.setSpringTorqueLimit(item.id, item.maxSpringTorqueNm);
+      }
+      ids.push(item.id);
+    }
+    return motorEnable.applySpringTorqueLimits(ids);
+  },
+  async resetMotorImpedance(id?: number) {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    if (id !== undefined) {
+      data.resetPolicyGains([id]);
+      data.resetSpringTorqueLimits([id]);
+      return motorEnable.applySpringTorqueLimits([id]);
+    }
+    const ids = [...new Set<number>(
+      (data.store.modelTransmissions?.groups || [])
+        .flatMap((g: any) => (g.motors || []).map((m: any) => Number(m.id))),
+    )].filter(mid => Number.isInteger(mid) && mid >= 1 && mid <= 64);
+    data.resetPolicyGains(ids);
+    data.resetSpringTorqueLimits(ids);
+    return motorEnable.applySpringTorqueLimits(ids);
+  },
   setNavigation(callback: (screen: string) => void) {
     navigation = callback;
   },
   wake() {
     if (!initialized.value || disposed) return;
-    scheduler.syncVisibility();
-    scheduler.retryFailed();
-    scheduler.invalidate(
-      new Set(Object.values(data.DIRTY) as string[]),
-    );
     window.dispatchEvent(new Event("resize"));
-  },
-  connect(url: string) {
-    if (!initialized.value || disposed) return;
-    const trimmed = url.trim();
-    const input = document.getElementById("rosUrl") as HTMLInputElement | null;
-    if (input) input.value = trimmed;
-    lastMotionAt = null;
-    localStorage.setItem(format.ROS_URL_STORAGE_KEY, trimmed);
-    generation++;
-    ros.connect(trimmed);
   },
   async startAgent() {
     if (initialized.value) await agent.startAgent();
@@ -440,7 +430,7 @@ export const runtime = {
   },
   stopMotion() {
     if (!initialized.value || !ros.isConnected()) return false;
-    const sent = ros.pub(format.TOPICS.stop ? 'stop' : 'stop', {}) || actions.stopAll();
+    const sent = ros.pub('stop', {}) || actions.stopAll();
     if (sent && snapshot.value.gravity.enabled === true) {
       void agent.stopGravityFeedforward().catch(() => {});
     }
@@ -451,11 +441,9 @@ export const runtime = {
   },
   dispose() {
     disposed = true;
+    lastCommandMode = '';
     generation++;
     cancelAnimationFrame(frame);
-    resolveReady();
-    resolvePanels();
-    scheduler.dispose();
     data.onDirty(null);
     ros.disconnect();
   },

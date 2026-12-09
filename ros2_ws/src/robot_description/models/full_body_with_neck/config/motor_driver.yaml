@@ -1,0 +1,405 @@
+motor_hardware:
+  motor_specs_file: ../../../config/motor.yaml
+  transmissions_file: transmissions.yaml
+  coupled_limits_file: coupled_limits.yaml
+  gravity_excluded_motor_ids:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 13
+  - 14
+  - 15
+  - 16
+  - 22
+  - 23
+  - 38
+  - 39
+  - 40
+  - 41
+  - 42
+  - 43
+  - 44
+  - 45
+  gravity_joint_effort_gains:
+    left_shoulder_pitch: 0.4
+    left_shoulder_roll: 0.4
+    left_shoulder_yaw: 0.4
+    left_elbow_pitch: 0.4
+    left_forearm_yaw: 0.4
+    right_shoulder_pitch: 0.4
+    right_shoulder_roll: 0.4
+    right_shoulder_yaw: 0.4
+    right_elbow_pitch: 0.4
+    right_forearm_yaw: 0.4
+    left_hip_pitch: 0.5
+    left_hip_roll: 0.5
+    left_hip_yaw: 0.5
+    left_knee_pitch: 0.5
+    left_shank_yaw: 0.5
+    left_ankle_pitch: 0.5
+    left_ankle_roll: 0.5
+    right_hip_pitch: 0.5
+    right_hip_roll: 0.5
+    right_hip_yaw: 0.5
+    right_knee_pitch: 0.5
+    right_shank_yaw: 0.5
+    right_ankle_pitch: 0.5
+    right_ankle_roll: 0.5
+  buses:
+    arm:
+      transport: serial_slcan
+      tty: /dev/ttyACM0
+    neck_uart:
+      transport: mcu_uart7
+      baud: 1000000
+  motors:
+    motor_01:
+      id: 1
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 60.0
+        kd: 2.0
+      joint: waist_yaw
+    motor_02:
+      id: 2
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 60.0
+        kd: 2.0
+    motor_03:
+      id: 3
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 60.0
+        kd: 2.0
+    motor_04:
+      id: 4
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 60.0
+        kd: 2.0
+    motor_05:
+      id: 5
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 60.0
+        kd: 2.0
+    motor_06:
+      id: 6
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+    motor_07:
+      id: 7
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+    motor_08:
+      id: 8
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: left_shoulder_pitch
+    motor_09:
+      id: 9
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: left_shoulder_roll
+    motor_10:
+      id: 10
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_shoulder_yaw
+    motor_11:
+      id: 11
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_elbow_pitch
+    motor_12:
+      id: 12
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_forearm_yaw
+    motor_13:
+      id: 13
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.008
+        kd: 1.0
+    motor_14:
+      id: 14
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.008
+        kd: 1.0
+    motor_15:
+      id: 15
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+    motor_16:
+      id: 16
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+    motor_17:
+      id: 17
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: right_shoulder_pitch
+    motor_18:
+      id: 18
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: right_shoulder_roll
+    motor_19:
+      id: 19
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_shoulder_yaw
+    motor_20:
+      id: 20
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_elbow_pitch
+    motor_21:
+      id: 21
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_forearm_yaw
+    motor_22:
+      id: 22
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.008
+        kd: 1.0
+    motor_23:
+      id: 23
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.008
+        kd: 1.0
+    motor_24:
+      id: 24
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: left_hip_pitch
+    motor_25:
+      id: 25
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: left_hip_roll
+    motor_26:
+      id: 26
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: left_hip_yaw
+    motor_27:
+      id: 27
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_knee_pitch
+    motor_28:
+      id: 28
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_shank_yaw
+    motor_29:
+      id: 29
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: left_ankle_pitch
+    motor_30:
+      id: 30
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.004
+        kd: 0.5
+      joint: left_ankle_roll
+    motor_31:
+      id: 31
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: right_hip_pitch
+    motor_32:
+      id: 32
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: right_hip_roll
+    motor_33:
+      id: 33
+      type: cerb_r58_101
+      bus: arm
+      command:
+        kp: 30.0
+        kd: 1.0
+        max_spring_torque_nm: 1.5
+      joint: right_hip_yaw
+    motor_34:
+      id: 34
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_knee_pitch
+    motor_35:
+      id: 35
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_shank_yaw
+    motor_36:
+      id: 36
+      type: cerb_r48_101
+      bus: arm
+      command:
+        kp: 15.0
+        kd: 0.5
+        max_spring_torque_nm: 1.0
+      joint: right_ankle_pitch
+    motor_37:
+      id: 37
+      type: vaxor_2550
+      bus: arm
+      command:
+        kp: 0.004
+        kd: 0.5
+      joint: right_ankle_roll
+    neck_servo_1:
+      id: 38
+      neck_servo_id: 1
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_2:
+      id: 39
+      neck_servo_id: 2
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_3:
+      id: 40
+      neck_servo_id: 3
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_4:
+      id: 41
+      neck_servo_id: 4
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_5:
+      id: 42
+      neck_servo_id: 5
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_6:
+      id: 43
+      neck_servo_id: 6
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_7:
+      id: 44
+      neck_servo_id: 7
+      type: hls3640m
+      bus: neck_uart
+    neck_servo_8:
+      id: 45
+      neck_servo_id: 8
+      type: hls3640m
+      bus: neck_uart

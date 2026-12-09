@@ -38,10 +38,14 @@ typedef struct {
 
 void motor_tx_router_init(motor_tx_router_t *router);
 
-// Perform exactly one scheduler pump. While P0 is queued, only P0 is dequeued;
-// the first rejected P0 stops this pump and it plus later P0 frames are restored
-// to the FIFO front. P1/P2 remain queued until P0 drains. The caller owns the
-// HAL callback and serializes calls (motor_rt_task is the sole owner).
+// Perform exactly one scheduler pump with explicit per-bus physical budget
+// (injected by the BSP/task layer; 0 falls back to MOTOR_TX_ROUTER_PHYSICAL_BUDGET).
+motor_tx_router_stats_t motor_tx_router_pump_budget(
+  motor_tx_router_t *router, can_tx_scheduler_t *scheduler,
+  uint8_t bus_index, uint32_t physical_budget,
+  motor_tx_router_submit_fn submit, void *context);
+
+// Legacy convenience wrapper using MOTOR_TX_ROUTER_PHYSICAL_BUDGET.
 motor_tx_router_stats_t motor_tx_router_pump(
   motor_tx_router_t *router, can_tx_scheduler_t *scheduler,
   uint8_t bus_index, motor_tx_router_submit_fn submit, void *context);

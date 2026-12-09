@@ -1,4 +1,6 @@
 #include <cassert>
+#include <cmath>
+#include <cstring>
 #include "storage_projection.h"
 
 int main() {
@@ -19,4 +21,32 @@ int main() {
   assert(out[0].device_raw[PARAM_DEVICE_SLOT_DIRECTION] == 1U);
   assert(storage_projection_blob_to_boot(nullptr, out, 2) == 0);
   assert(storage_projection_blob_to_boot(&blob, out, 0) == 0);
+
+  // Hygiene: skip motor_id == 0, reject non-finite/out-of-range floats, mask device_raw_present.
+  assert(param_store_blob_reset(&blob, sizeof(blob)));
+  blob.records[0].motor_id = 0U;
+  blob.records[0].present = (1U << PARAM_FIELD_KP) | (1U << PARAM_FIELD_KD);
+  blob.records[0].kp = 1.0f; blob.records[0].kd = 1.0f;
+  blob.records[1].motor_id = 8U;
+  blob.records[1].present = (1U << PARAM_FIELD_KP) | (1U << PARAM_FIELD_KD) |
+                            (1U << PARAM_FIELD_POS_MIN) | (1U << PARAM_FIELD_POS_MAX) |
+                            (1U << PARAM_FIELD_VEL_LIMIT) | (1U << PARAM_FIELD_TORQUE_LIMIT);
+  blob.records[1].kp = -1.0f; blob.records[1].kd = 1.0f;
+  blob.records[1].pos_min = 2.0f; blob.records[1].pos_max = 1.0f;
+  blob.records[1].vel_limit = 0.0f;
+  blob.records[1].torque_limit = NAN;
+  blob.records[1].device_raw_present = 0xFFFFU;
+  assert(storage_projection_blob_to_boot(&blob, out, 2) == 1);
+  assert(out[0].motor_id == 8U);
+  assert(!out[0].has_kp_kd && !out[0].has_position_limits);
+  assert(!out[0].has_velocity_limit && !out[0].has_torque_limit);
+  assert(out[0].device_raw_present == ((1U << PARAM_DEVICE_SLOT_COUNT) - 1U));
+
+  // Record with only model_name set (no present or device_raw_present bits) projects fallback model_name.
+  assert(param_store_blob_reset(&blob, sizeof(blob)));
+  assert(param_store_blob_set_model_name(&blob, 28U, "cerb_r48_101"));
+  std::memset(out, 0, sizeof(out));
+  assert(storage_projection_blob_to_boot(&blob, out, 2) == 1);
+  assert(out[0].motor_id == 28U);
+  assert(std::strcmp(out[0].model_name, "cerb_r48_101") == 0);
 }

@@ -13,11 +13,23 @@ bool param_value_ok(param_field_t field, float value, float upper_limit,
   case PARAM_FIELD_T_MAX:
   case PARAM_FIELD_KP_MAX:
   case PARAM_FIELD_KD_MAX:
-  case PARAM_FIELD_NODE_ID:
-    if (value < 1.0f || floorf(value) != value ||
-        value > (field == PARAM_FIELD_NODE_ID ? 64.0f : 16777215.0f)) return false;
+  case PARAM_FIELD_NODE_ID: {
+    const float max_v =
+        field == PARAM_FIELD_NODE_ID ? 64.0f
+        : field == PARAM_FIELD_KP_MAX ? 5000.0f
+        : 500.0f;
+    if (value < 1.0f || floorf(value) != value || value > max_v) return false;
     if (clamped != NULL) *clamped = value;
     return true;
+  }
+  case PARAM_FIELD_P_MAX:
+  case PARAM_FIELD_V_MAX: {
+    if (value < 0.01f || value > 10.0f) return false;
+    const float scaled = value * 100.0f;
+    if (fabsf(scaled - roundf(scaled)) > 1e-3f) return false;
+    if (clamped != NULL) *clamped = value;
+    return true;
+  }
   case PARAM_FIELD_KP:
   case PARAM_FIELD_KD:
     if (value < 0.0f) {
@@ -43,7 +55,7 @@ bool param_value_ok(param_field_t field, float value, float upper_limit,
     }
     return true;
   default:
-    break;   // enable/位置字段不走本函数（enable 是 bool，位置成对校验）
+    return false;   // enable/位置字段不走本函数（enable 是 bool，位置成对校验）
   }
   if (upper_limit > 0.0f && value > upper_limit) {
     value = upper_limit;

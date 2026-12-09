@@ -9,7 +9,7 @@ afterEach(() => {
 });
 
 async function loadCurve() {
-  return import("../src/panels/curve.ts");
+  return import("../src/renderers/curveCanvas.ts");
 }
 
 describe("曲线面板纯逻辑", () => {

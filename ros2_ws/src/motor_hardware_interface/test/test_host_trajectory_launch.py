@@ -108,10 +108,10 @@ def test_gravity_controller_claims_effort_interfaces(model):
                        'enabled': False, 'effort_gain': 1.0}
 
 
-def test_follow_uses_urdf_velocity_and_preserves_50hz(model):
+def test_follow_uses_urdf_velocity_and_200hz(model):
     params = module().controller_parameters(['shoulder', 'elbow'], str(model[1]))
     manager = params['/host_control/controller_manager']['ros__parameters']
-    assert manager['update_rate'] == 50
+    assert manager['update_rate'] == 200
     assert manager['follow_controller']['type'] == 'motor_hardware_interface/JointFollowController'
     assert params['/host_control/follow_controller']['ros__parameters'] == {
         'joints': ['shoulder', 'elbow'], 'max_velocity': [2.5, 3.0]}

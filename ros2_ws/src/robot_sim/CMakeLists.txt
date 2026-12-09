@@ -95,7 +95,7 @@ install(FILES hardware_plugins.xml DESTINATION share/${PROJECT_NAME})
 install(TARGETS motor_sim_node
   RUNTIME DESTINATION lib/${PROJECT_NAME})
 # 统一仿真入口与辅助节点；机械模型由 robot_description 提供。
-install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config launch tools DESTINATION share/${PROJECT_NAME})
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS
   scripts/agent_after_sim_ready.py

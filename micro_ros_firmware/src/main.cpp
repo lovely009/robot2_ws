@@ -1,15 +1,19 @@
 // micro-ROS 固件入口：初始化板级资源，创建业务任务并启动 FreeRTOS。
 
+#include "fatal_error.h"
+#include "fault_record.h"
 #include <Arduino.h>
 #include <STM32FreeRTOS.h>
 #include <micro_ros_platformio.h>
 
 #include "dma.h"
+#include "dfu_boot.h"
 #include "can4_spi.h"
 #include "led_task.h"
 #include "micro_ros_task.h"
 #include "serial_transport.h"
 #include "motor_rt_task.h"
+#include "neck_task.h"
 #include "sensor_task.h"
 #include "storage_boot.h"
 #include "ws2812.h"
@@ -57,18 +61,8 @@ extern "C" void vApplicationGetTimerTaskMemory(
 }
 #endif
 
-// 栈溢出 fail-safe（configCHECK_FOR_STACK_OVERFLOW=2，STM32FreeRTOSConfig.h）：
-// 栈已不可信，只记录任务名指针供 GDB 观察后关中断停机；不得调用任何依赖
-// 栈深度或内核服务的函数（Serial/WS2812 均不可用）。
-static const char *volatile g_stack_overflow_task = nullptr;
-
-extern "C" void vApplicationStackOverflowHook(TaskHandle_t pxTask,
-    char *pcTaskName) {
-  (void)pxTask;
-  g_stack_overflow_task = pcTaskName;
-  taskDISABLE_INTERRUPTS();
-  for (;;) {
-  }
+extern "C" void Board_ClockFaultSafeStop(void) {
+  board_emergency_hardware_safe_off();
 }
 void initialize_system(void) {
   // PC15 控制扩展口共享 VCC_5V 轨（当前仅使用 H1 CAN4）：开机默认拉低并释放 SPI3 引脚，
@@ -85,6 +79,7 @@ void initialize_system(void) {
 
   // micro-ROS 使用 USB CDC 暴露的 Serial 作为串行传输。USB CDC 下波特率参数不决定物理链路速率，但 begin() 仍用于启动串口设备。
   kMicroRosSerial.begin(kSerialBaud);
+  dfu_boot_install_usb_hook();
   serial_transport_setup(kMicroRosSerial);
 
   // 给 USB 枚举和主机侧串口就绪预留时间；此处调度器尚未启动，可使用 delay()。
@@ -105,6 +100,9 @@ static void start_task(void *pv_parameters) {
   }
   storage_boot_load();
   if (!motor_rt_task_start()) {
+    Error_Handler();
+  }
+  if (!neck_task_start()) {
     Error_Handler();
   }
   // 通信在实时任务创建后开放。
@@ -131,6 +129,12 @@ void setup() {
   // 正常情况下调度器不会返回；若返回则停留在此处，禁止继续执行未受调度的业务。
   for (;;) {}
 }
+
+#ifndef NDEBUG
+extern "C" void _Error_Handler(const char *file, int line) {
+  firmware_fault_record_and_reset(BOOT_FAULT_FATAL, (uint32_t)line, file);
+}
+#endif
 
 // STM32FreeRTOS 将 Arduino loop() 作为 idle hook 调用，因此必须保持非阻塞且不承载业务逻辑；所有周期性工作均由独立任务负责。
 void loop() {

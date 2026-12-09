@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.8)
 project(robot_dynamics)
 
 find_package(ament_cmake REQUIRED)
-find_package(can_bridge_msgs REQUIRED)
 find_package(controller_interface REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -64,7 +63,7 @@ install(TARGETS gravity_torque_node
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_include_directories(include)
-ament_export_dependencies(can_bridge_msgs controller_interface hardware_interface pinocchio pluginlib
+ament_export_dependencies(controller_interface hardware_interface pinocchio pluginlib
   rclcpp rclcpp_lifecycle rcl_interfaces realtime_tools sensor_msgs)
 
 if(BUILD_TESTING)

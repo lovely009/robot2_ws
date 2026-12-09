@@ -19,9 +19,9 @@ it("默认模型为全身模型", async () => {
 it("控制话题使用主机控制器入口和对应消息类型", async () => {
   const { TOPICS } = await import("../src/core/format.ts");
   expect(TOPICS).toMatchObject({
-    state: { name: "/motor/state", type: "can_bridge_msgs/msg/MotorSystemState" },
-    motion: { name: "/motor/motion", type: "can_bridge_msgs/msg/MotorMotionStateArray" },
-    events: { name: "/motor/events", type: "can_bridge_msgs/msg/MotorEvent" },
+    state: { name: "/motor/state", type: "firmware_msgs/msg/MotorSystemState" },
+    motion: { name: "/motor/motion", type: "firmware_msgs/msg/MotorMotionStateArray" },
+    events: { name: "/motor/events", type: "firmware_msgs/msg/MotorEvent" },
     temp: { name: "/imu/temp_raw", type: "sensor_msgs/msg/Temperature" },
     trajectory: { name: "/control/trajectory", type: "trajectory_msgs/msg/JointTrajectory" },
     jointTarget: { name: "/control/joint_target", type: "sensor_msgs/msg/JointState" },

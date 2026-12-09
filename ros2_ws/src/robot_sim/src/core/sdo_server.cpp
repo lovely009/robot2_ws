@@ -62,8 +62,12 @@ std::map<SdoObjectKey, int32_t> cerb_sdo_initial_objects(
       {{0x2650, 0x00},
        static_cast<int32_t>(motor.sdo_overrides.protection_enabled)},
       {{0x2541, 0x00}, static_cast<int32_t>(motor.sdo_overrides.direction)},
-      // 节点 ID 与 MIT 编码量程（Kp_max / Kd_max / T_max）。
+      // 节点 ID 与 MIT 编码量程（P_max / V_max / Kp_max / Kd_max / T_max）。
       {{0x2530, 0x00}, static_cast<int32_t>(motor.id)},
+      {{0x2542, 0x00},
+       static_cast<int32_t>(std::llround(motor.mit_position_limit_rad * 100.0))},
+      {{0x2543, 0x00},
+       static_cast<int32_t>(std::llround(motor.mit_velocity_limit_rad_s * 100.0))},
       {{0x2544, 0x00}, static_cast<int32_t>(std::llround(motor.mit_kp_limit))},
       {{0x2545, 0x00}, static_cast<int32_t>(std::llround(motor.mit_kd_limit))},
       {{0x2546, 0x00},
@@ -116,8 +120,10 @@ bool CerbSdoServer::handle(unsigned node_id, const SdoFrame &request,
                 response);
       return true;
     }
-    if ((index == 0x2544U || index == 0x2545U || index == 0x2546U) &&
-        sub == 0x00U && (value < 1 || value > 16777215)) {
+    if (sub == 0x00U &&
+        (((index == 0x2542U || index == 0x2543U) && (value < 1 || value > 1000)) ||
+         (index == 0x2544U && (value < 1 || value > 5000)) ||
+         ((index == 0x2545U || index == 0x2546U) && (value < 1 || value > 500)))) {
       put_abort(index, sub, kCerbSdoAbortValueRange, response);
       return true;
     }

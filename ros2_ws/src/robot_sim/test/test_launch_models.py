@@ -230,3 +230,46 @@ def test_simulation_launch_exposes_gazebo_model_parameters(argument):
     assert (sim_context.launch_configurations[argument]
             == gazebo_context.launch_configurations[argument]), (
         f"{argument} 在两处的默认值不一致")
+
+
+@pytest.mark.parametrize("backend", ["mujoco", "gazebo"])
+def test_simulation_external_controller_mode_launches_motor_sim(backend, tmp_path, monkeypatch):
+    """controller_mode='external' 应启动 motor_sim_node，不再引用已删除的 gate。"""
+    import yaml
+
+    spec = importlib.util.spec_from_file_location("simulation_launch", LAUNCH_DIR / "simulation.launch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    context = LaunchContext()
+    context.launch_configurations.update({
+        "backend": backend,
+        "model": MODEL,
+        "controller_mode": "external",
+        "transport": "socketcan",
+        "sim_interface": "test_can",
+        "start_fdcan_sim": "false",
+        "start_web_host": "false",
+        "start_micro_ros_agent": "false",
+        "start_host_control": "false",
+    })
+    for action in module.generate_launch_description().entities:
+        if isinstance(action, DeclareLaunchArgument):
+            action.execute(context)
+    monkeypatch.setattr(module, "_validate_socketcan_interface", lambda interface: "can")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.setattr(module.tempfile, "mkdtemp", lambda **kwargs: str(runtime))
+
+    actions = module.launch_simulation(context)
+    nodes = [action for action in actions if isinstance(action, Node)]
+    assert any(node.node_executable == "motor_sim_node" for node in nodes)
+
+    if backend == "gazebo":
+        synthesized = runtime / "gazebo_controllers.yaml"
+        assert synthesized.is_file()
+        doc = yaml.safe_load(synthesized.read_text(encoding="utf-8"))
+        assert "/**/controller_manager" in doc
+        assert "/**/arm_effort_controller" in doc
+        assert "/**/arm_position_controller" in doc
+        assert len(doc["/**/arm_effort_controller"]["ros__parameters"]["joints"]) > 0
+

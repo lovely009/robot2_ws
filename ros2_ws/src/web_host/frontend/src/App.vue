@@ -12,7 +12,6 @@ import {
   SlidersHorizontal,
   Cpu,
   Workflow,
-  Cable,
   RefreshCw,
   CircleStop,
   PanelLeftClose,
@@ -35,18 +34,20 @@ import ResizeHandle from "./components/ResizeHandle.vue";
 import MotionWorkbench from "./components/MotionWorkbench.vue";
 import GravityControl from "./components/GravityControl.vue";
 import CompliancePanel from "./components/CompliancePanel.vue";
+import NeckServoPanel from "./components/NeckServoPanel.vue";
 import { useLeaseStore } from "./stores/lease";
+import { useWorkbenchStore } from "./stores/workbench";
 import {
   runtime,
   snapshot,
   initialized,
   startupError,
   notice,
-  configuredRosUrl,
 } from "./runtime";
 import type { Screen } from "./contracts";
 
 const leaseStore = useLeaseStore();
+const workbenchStore = useWorkbenchStore();
 
 const resizablePanelMinHeight = 64;
 const normalize = (hash: string): Screen => {
@@ -58,9 +59,8 @@ watch(screen, (value) => {
   mobilePane.value = value === "teach" ? "objects" : "stage";
 });
 const observation = ref("curve");
-const runInspectorTab = ref<'joints' | 'actions' | 'motors' | 'compliance'>('joints');
+const runInspectorTab = ref<'joints' | 'actions' | 'motors' | 'compliance' | 'neck'>('joints');
 const mobilePane = ref('stage');
-const connectionSettings = ref(false);
 const mobilePanes = [
   {id:'objects', title:'电机'}, {id:'stage', title:'工作区'},
   {id:'observer', title:'观察'}, {id:'parameters', title:'参数'},
@@ -74,7 +74,7 @@ const navCollapsed = ref(
 watch(navCollapsed, (value) => {
   localStorage.setItem("robot2.navCollapsed", String(value));
 });
-const deviceParameters = ref<'firmware' | 'motor'>('motor');
+const deviceParameters = ref<'firmware' | 'motor' | 'neck'>('motor');
 const motorListOpen = ref(true);
 const selectedParameterMotor = computed(() => snapshot.value.motors.find(
   motor => motor.id === snapshot.value.selectedId)?.id ?? snapshot.value.motors[0]?.id ?? 0);
@@ -83,11 +83,6 @@ function toggleMotorList() {
   deviceParameters.value = 'motor';
 }
 const now = ref(Date.now());
-const rosUrl = ref(
-  localStorage.getItem("robot2.rosbridgeUrl") ||
-    `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:9090`,
-);
-watch(configuredRosUrl, value => { if (value) rosUrl.value = value; });
 const scenes = [
   {
     id: "run" as const,
@@ -171,12 +166,12 @@ function activeChannels(): string[] {
     "telemetry:motor_state",
   ];
   if (screen.value === "run") {
-    ch.push("telemetry:joints", "telemetry:motor_motion", "telemetry:events");
+    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:events", "telemetry:neck_state");
     if (observe.value && observation.value === "imu") ch.push("telemetry:imu", "telemetry:imu_temp");
   } else if (screen.value === "sim") {
     ch.push("telemetry:joints", "telemetry:sim_position");
   } else if (screen.value === "teach") {
-    ch.push("telemetry:motor_motion", "telemetry:events");
+    ch.push("telemetry:motor_motion", "telemetry:events", "telemetry:neck_state");
   } else if (screen.value === "motion") {
     ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion");
   }
@@ -227,31 +222,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="workbench" :data-mobile-pane="mobilePane" :class="{ 'observer-hidden': !observe, 'nav-collapsed': navCollapsed, 'viewer-readonly': leaseStore.isBff && !leaseStore.isOwner }">
-    <header class="app-header studio-topbar" :class="{'settings-open': connectionSettings}">
+  <div class="workbench" :data-mobile-pane="mobilePane" :class="{ 'observer-hidden': !observe, 'nav-collapsed': navCollapsed, 'viewer-readonly': !leaseStore.isOwner }">
+    <header class="app-header studio-topbar">
       <a class="brand" href="#/run" @click="go('run')"
         ><span class="brand-mark"><Box :size="18" /></span
         ><span>元与定序具身智能<span class="brand-light"> 控制台</span></span></a
       >
-      <template v-if="!leaseStore.isBff">
-        <button class="connection-settings secondary compact" :aria-expanded="connectionSettings" aria-controls="rosUrl" @click="connectionSettings = !connectionSettings">连接设置</button>
-        <label class="session-item connection-address"
-          ><Cable :size="14" /><span class="session-label">ROS</span
-          ><input
-            id="rosUrl"
-            v-model="rosUrl"
-            aria-label="rosbridge WebSocket 地址"
-            spellcheck="false"
-        /></label>
-        <button
-          class="secondary compact reconnect-button"
-          :disabled="!initialized"
-          @click="runtime.connect(rosUrl)"
-        >
-          重新连接
-        </button>
-      </template>
-      <ControlLeaseBar v-else />
+      <ControlLeaseBar />
       <span class="session-item connection"
         ><i class="dot" :class="snapshot.connected ? 'green' : 'amber'" />{{
           snapshot.connectionText
@@ -269,15 +246,27 @@ onBeforeUnmount(() => {
               ><span class="session-label">控制板</span
               ><select
                 id="serialPort"
+                v-model="workbenchStore.selectedSerialPort"
                 aria-label="控制板串口"
+                :title="workbenchStore.serialPortTitle"
                 :disabled="
+                  workbenchStore.serialPortLoading ||
                   !snapshot.connected ||
                   snapshot.agent === 'running' ||
                   snapshot.agent === 'starting' ||
                   snapshot.agent === 'stopping'
                 "
+                @change="workbenchStore.setSelectedSerialPort(workbenchStore.selectedSerialPort)"
               >
-                <option value="">等待串口枚举</option>
+                <option value="">{{ workbenchStore.serialPortPlaceholder }}</option>
+                <option
+                  v-for="port in workbenchStore.serialPorts"
+                  :key="port.path"
+                  :value="port.path"
+                  :disabled="port.disabled"
+                >
+                  {{ port.label }}
+                </option>
               </select></label
             >
             <button
@@ -321,7 +310,7 @@ onBeforeUnmount(() => {
           <i class="dot" :class="fresh ? 'green' : 'amber'" />{{ snapshot.online }}/{{ snapshot.total }} · MCU:{{ snapshot.communication.link }}
         </span>
         <span
-          v-if="leaseStore.isBff && !leaseStore.isOwner"
+          v-if="!leaseStore.isOwner"
           class="info-badge warn"
           tabindex="0"
           role="status"
@@ -430,6 +419,9 @@ onBeforeUnmount(() => {
               </button>
               <p v-if="!snapshot.motors.length" class="micro">等待电机反馈</p>
             </div>
+            <button :class="{ active: deviceParameters === 'neck' }" :aria-pressed="deviceParameters === 'neck'" @click="deviceParameters = 'neck'">
+              <Cpu :size="14" />颈部舵机
+            </button>
           </nav>
           <div class="tree-footer">选择电机，查看设备反馈与参数</div>
         </section>
@@ -466,6 +458,9 @@ onBeforeUnmount(() => {
             <button type="button" role="tab" :aria-selected="runInspectorTab === 'compliance'" :class="{ active: runInspectorTab === 'compliance' }" @click="runInspectorTab = 'compliance'">
               柔顺
             </button>
+            <button type="button" role="tab" :aria-selected="runInspectorTab === 'neck'" :class="{ active: runInspectorTab === 'neck' }" @click="runInspectorTab = 'neck'">
+              颈部
+            </button>
           </div>
           <div class="inspector-body">
             <div v-show="runInspectorTab === 'joints'" id="run-joints" class="joint-list-panel">
@@ -481,13 +476,17 @@ onBeforeUnmount(() => {
             <div v-show="runInspectorTab === 'compliance'" class="compliance-inspector-panel">
               <CompliancePanel :active="screen === 'run' && runInspectorTab === 'compliance'" />
             </div>
+            <div v-show="runInspectorTab === 'neck'" class="neck-inspector-panel">
+              <NeckServoPanel :active="screen === 'run' && runInspectorTab === 'neck'" />
+            </div>
           </div>
         </aside>
         <aside v-show="screen === 'teach'" class="device-details-area inspector surface">
-          <div class="panel-title"><span>{{ deviceParameters === 'firmware' ? '固件固定配置' : selectedParameterMotor ? `电机 ${selectedParameterMotor} 详细参数` : '电机详细参数' }}</span></div>
+          <div class="panel-title"><span>{{ deviceParameters === 'firmware' ? '固件参数配置' : deviceParameters === 'neck' ? '颈部 8 轴舵机状态与维护' : selectedParameterMotor ? `电机 ${selectedParameterMotor} 详细参数` : '电机详细参数' }}</span></div>
           <div class="inspector-scroll">
             <FirmwareParameters :active="screen === 'teach' && deviceParameters === 'firmware'" />
             <DeviceParameters :active="screen === 'teach' && deviceParameters === 'motor'" />
+            <NeckServoPanel :active="screen === 'teach' && deviceParameters === 'neck'" />
           </div>
         </aside>
         <section v-show="screen === 'run'" class="observer-area observer surface">
@@ -505,7 +504,7 @@ onBeforeUnmount(() => {
                   { id: 'curve', title: '曲线' },
                   { id: 'events', title: '事件日志' },
                   { id: 'imu', title: 'IMU' },
-                  { id: 'diag', title: '诊断与录播' },
+                  { id: 'diag', title: '链路诊断' },
                 ]"
                 :key="item.id"
                 :class="{ active: observation === item.id }"

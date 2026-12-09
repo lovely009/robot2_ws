@@ -116,7 +116,7 @@ void test_cerb_feedback_decodes_big_endian_units() {
                           0x00, 0x00, 0x00, 0xf0, 0x06, 0xc0};
   motor_protocol_joint_state_t state{};
   assert(motor_protocol_unpack_cerb_feedback(bytes, sizeof(bytes), &state));
-  assert(std::abs(state.position - 10.0 * MOTOR_PROTOCOL_PI / 180.0) < 1e-12);
+  assert(std::abs(state.position - 1820.0 * MOTOR_PROTOCOL_PI / 32768.0) < 1e-12);
   assert(std::abs(state.velocity + 2.0 * MOTOR_PROTOCOL_PI) < 1e-12);
   assert(state.effort == 30.0); // Iq 码 1500 × 20 mA/码
   // data[8..9] = 0x00f0 = 240 → 24.0 °C
@@ -355,6 +355,31 @@ void test_cerb_sdo_limit_scales_invert_forward_encodings() {
       2.5 * 0.077 * gear * 0.8) < 1e-12);
 }
 
+void test_limit_and_vaxor_clamping_before_narrowing() {
+  assert(motor_protocol_limit_joint_nm_to_ma(1.0, 1e12) == UINT32_MAX);
+  assert(motor_protocol_limit_joint_nm_to_ma(1.0, INFINITY) == UINT32_MAX);
+  assert(motor_protocol_limit_joint_nm_to_ma(1.0, -5.0) == 0U);
+  assert(motor_protocol_limit_joint_nm_to_ma(0.0, 10.0) == 0U);
+
+  motor_protocol_joint_command_t cmd = {};
+  cmd.position = 0.0;
+  cmd.velocity = 1e12;
+  cmd.feedforward = 1e12;
+  uint8_t wire[12] = {};
+  motor_protocol_pack_vaxor_command(&cmd, wire);
+  motor_protocol_joint_command_t decoded = {};
+  assert(motor_protocol_unpack_vaxor_command(wire, sizeof(wire), &decoded));
+  assert(decoded.velocity > 0.0 && std::isfinite(decoded.velocity));
+  assert(decoded.feedforward > 0.0 && std::isfinite(decoded.feedforward));
+
+  cmd.velocity = -1e12;
+  cmd.feedforward = -1e12;
+  motor_protocol_pack_vaxor_command(&cmd, wire);
+  assert(motor_protocol_unpack_vaxor_command(wire, sizeof(wire), &decoded));
+  assert(decoded.velocity < 0.0 && std::isfinite(decoded.velocity));
+  assert(decoded.feedforward < 0.0 && std::isfinite(decoded.feedforward));
+}
+
 }  // namespace
 
 int main() {
@@ -378,5 +403,6 @@ int main() {
   test_cerb_multi_mit_rejects_invalid_axes_without_partial_output();
   test_cerb_multi_mit_recognizes_only_cerb_control_frames();
   test_cerb_sdo_limit_scales_invert_forward_encodings();
+  test_limit_and_vaxor_clamping_before_narrowing();
   return 0;
 }

@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -232,7 +234,6 @@ TEST(MotorSimNodeInterfaces, PublishesBrakeStateAndRejectsResetWithoutFault) {
   EXPECT_FALSE(response->success);
   EXPECT_EQ(response->message, "当前没有锁存故障");
 
-  static_cast<void>(state_subscription);
   executor.remove_node(observer);
   executor.remove_node(motor_node);
   rclcpp::shutdown();
@@ -544,4 +545,114 @@ TEST_F(SpatialMotorSimTest, InvalidNonlinearGroupDoesNotReuseCachedPose) {
   EXPECT_EQ(output[0],0); EXPECT_EQ(output[2],0); EXPECT_GT(output[1],1.5);
   feedback({"pitch","yaw","elbow"},{1.57,0,.1});
   EXPECT_EQ(output[0],0); EXPECT_EQ(output[2],0); EXPECT_GT(output[1],1.5);
+}
+
+TEST(MotorSimNodeInterfaces, NonTransmissionIgnoresNonFiniteJointStateSamples) {
+  ensure_rclcpp_initialized();
+  auto config = one_axis_config();
+  config.timing.command_timeout_ms = 3000U;
+  config.motors[0].plant.torque_constant_nm_per_a = 1.0;
+  config.motors[0].plant.current_limit_a = 10.0;
+  auto transport = std::make_unique<ScriptedTransport>();
+  auto *wire = transport.get();
+  ros::TransportMap transports;
+  transports.emplace("arm", std::move(transport));
+  ros::NodeDefaults defaults;
+  defaults.joint_names = {"joint_a"};
+  defaults.joint_states_topic = "nonfinite/states";
+  defaults.effort_topic = "nonfinite/efforts";
+
+  auto node = std::make_shared<ros::MotorSimNode>(
+      rclcpp::NodeOptions{}, config, std::move(transports), defaults);
+  auto peer = std::make_shared<rclcpp::Node>("nonfinite_joint_state_peer");
+  auto states = peer->create_publisher<sensor_msgs::msg::JointState>(
+      defaults.joint_states_topic, 10);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  executor.add_node(peer);
+  auto spin_for = [&executor](std::chrono::milliseconds duration) {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+      executor.spin_some();
+    }
+  };
+  const auto wait_end = std::chrono::steady_clock::now() + 2s;
+  while (states->get_subscription_count() == 0U &&
+         std::chrono::steady_clock::now() < wait_end) {
+    spin_for(10ms);
+  }
+  ASSERT_GT(states->get_subscription_count(), 0U);
+
+  motor_sim::protocol::CanFrame control;
+  control.id = motor_sim::protocol::vaxor_control_id(1U);
+  control.size = 8U;
+  const auto ctrl_bytes = motor_sim::protocol::pack_vaxor_control(
+      true, false, motor_sim::protocol::CommandMode::Mit);
+  std::copy(ctrl_bytes.begin(), ctrl_bytes.end(), control.data.begin());
+  wire->push(control);
+
+  motor_sim::protocol::MotorCommand cmd;
+  cmd.position = 0.5;
+  cmd.kp = 10.0;
+  cmd.kd = 1.0;
+  cmd.feedforward = 0.0;
+  motor_sim::protocol::CanFrame cmd_frame;
+  cmd_frame.id = motor_sim::protocol::vaxor_command_id(1U);
+  cmd_frame.fd = true;
+  cmd_frame.size = 12U;
+  const auto cmd_bytes = motor_sim::protocol::pack_vaxor_command(cmd);
+  std::copy(cmd_bytes.begin(), cmd_bytes.end(), cmd_frame.data.begin());
+  wire->push(cmd_frame);
+
+  sensor_msgs::msg::JointState valid_msg;
+  valid_msg.name = {"joint_a"};
+  valid_msg.position = {0.1};
+  valid_msg.velocity = {0.2};
+  states->publish(valid_msg);
+  spin_for(30ms);
+
+  ASSERT_EQ(node->last_efforts().size(), 1U);
+  const double baseline_effort = node->last_efforts()[0];
+  EXPECT_TRUE(std::isfinite(baseline_effort));
+  EXPECT_GT(std::abs(baseline_effort), 0.01);
+
+  sensor_msgs::msg::JointState nan_inf_msg;
+  nan_inf_msg.name = {"joint_a"};
+  nan_inf_msg.position = {std::numeric_limits<double>::quiet_NaN()};
+  nan_inf_msg.velocity = {std::numeric_limits<double>::infinity()};
+  states->publish(nan_inf_msg);
+  spin_for(30ms);
+
+  ASSERT_EQ(node->last_efforts().size(), 1U);
+  EXPECT_TRUE(std::isfinite(node->last_efforts()[0]));
+  EXPECT_DOUBLE_EQ(node->last_efforts()[0], baseline_effort);
+
+  sensor_msgs::msg::JointState neg_inf_nan_msg;
+  neg_inf_nan_msg.name = {"joint_a"};
+  neg_inf_nan_msg.position = {-std::numeric_limits<double>::infinity()};
+  neg_inf_nan_msg.velocity = {std::numeric_limits<double>::quiet_NaN()};
+  states->publish(neg_inf_nan_msg);
+  spin_for(30ms);
+
+  ASSERT_EQ(node->last_efforts().size(), 1U);
+  EXPECT_TRUE(std::isfinite(node->last_efforts()[0]));
+  EXPECT_DOUBLE_EQ(node->last_efforts()[0], baseline_effort);
+
+  sensor_msgs::msg::JointState updated_msg;
+  updated_msg.name = {"joint_a"};
+  updated_msg.position = {-0.5};
+  updated_msg.velocity = {0.0};
+  states->publish(updated_msg);
+  spin_for(30ms);
+
+  ASSERT_EQ(node->last_efforts().size(), 1U);
+  EXPECT_NE(node->last_efforts()[0], baseline_effort);
+
+  executor.remove_node(peer);
+  executor.remove_node(node);
+  states.reset();
+  peer.reset();
+  node.reset();
+  rclcpp::shutdown();
 }

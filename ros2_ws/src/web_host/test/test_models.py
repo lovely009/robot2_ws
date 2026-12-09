@@ -19,10 +19,17 @@ from web_host.models import (
 PKG = Path(__file__).resolve().parent.parent
 
 
-def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware():
+def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware(tmp_path):
+    import shutil
     import xml.etree.ElementTree as ET
     root = PKG.parent / 'robot_description/models'
-    metadata = model_transmissions('full_body_robot', root)
+    source = root / 'full_body_robot'
+    directory = tmp_path / 'full_body_robot'
+    (directory / 'config').mkdir(parents=True)
+    (directory / 'urdf').mkdir()
+    shutil.copy(source / 'urdf/full_body_robot.urdf', directory / 'urdf')
+    shutil.copy(source / 'config/motor_topology.yaml', directory / 'config')
+    metadata = model_transmissions('full_body_robot', tmp_path)
     groups = metadata['groups']
     assert metadata['mapping_kind'] == 'topology'
     assert metadata['hardware_ready'] is False
@@ -40,6 +47,12 @@ def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware()
     assert [m['id'] for m in waist['motors']] == [2, 3]
     assert waist['joints'] == ['waist_pitch', 'waist_roll']
     assert all(not g['direct_mapping'] for g in groups)
+
+    calibrated = model_transmissions('full_body_robot', root)
+    assert calibrated['driver_file'].endswith('motor_driver.yaml')
+    assert calibrated['policy_defaults']
+    assert len(calibrated['groups']) == 31
+    assert len([g for g in calibrated['groups'] if len(g['motors']) == 2]) == 6
 
 
 def test_model_motor_params_returns_37_excel_motors():
@@ -97,35 +110,6 @@ def test_invalid_driver_does_not_fall_back_to_topology(tmp_path, monkeypatch):
     monkeypatch.setattr(robot_transmission, 'Model', BadModel)
     with pytest.raises(ValueError, match='bad driver'):
         model_transmissions('robot', tmp_path)
-
-
-def test_trial_arm_spatial_metadata_keeps_coupled_ids():
-    root = PKG.parent / 'robot_description/models'
-    metadata = model_transmissions('trial_arm_7dof', root)
-    assert metadata['policy_defaults'] == {}
-    assert metadata['direct_joints'] == {i: f'Joint_Link{i}' for i in range(3, 8)}
-    groups = metadata['groups']
-    assert len(groups) == 6
-    shoulder = next(g for g in groups if g['name'] == 'shoulder_linkage')
-    assert shoulder['motors'] == [
-        {'name': 'arm_joint1', 'id': 1}, {'name': 'arm_joint2', 'id': 2}]
-    assert shoulder['joints'] == ['Joint_Link1', 'Joint_Link2']
-    assert not shoulder['direct_mapping']
-    assert shoulder['legacy_mapping_reason'] == 'coupled_group_not_flattened'
-
-
-def test_trial_arm_uncalibrated_limits_block_workbench():
-    import xml.etree.ElementTree as ET
-    from motor_hardware_interface.workbench_control import WorkbenchModel
-    model = PKG.parent / 'robot_description/models/trial_arm_7dof'
-    urdf = model / 'urdf/trial_arm_7dof.urdf'
-    joints = [j for j in ET.parse(urdf).getroot().findall('joint') if j.get('type') == 'revolute']
-    assert len(joints) == 7
-    for joint in joints:
-        assert all(float(joint.find('limit').get(key)) == 0 for key in ('lower', 'upper', 'effort', 'velocity'))
-    with pytest.raises(ValueError, match='P/V/E 限位'):
-        WorkbenchModel(str(model / 'config/motor_driver.yaml'), str(urdf))
-
 
 
 # --- 枚举：臂视图候选 --------------------------------------------------------
@@ -409,6 +393,12 @@ def test_sync_motor_params_yaml_updates_overrides_cleans_defaults_and_mirrors(tm
     src_cfg.mkdir(parents=True)
     shutil.copy(src_yaml, install_cfg / "motor_params.yaml")
     shutil.copy(src_yaml, src_cfg / "motor_params.yaml")
+    init_doc = yaml.safe_load(src_yaml.read_text(encoding="utf-8"))
+    next(m for m in init_doc["motors"] if m["id"] == 1)["overrides"] = {}
+    tpl = init_doc["templates"]["cerb_r58_101"]
+    clean_text = yaml.safe_dump(init_doc, sort_keys=False, allow_unicode=True)
+    (install_cfg / "motor_params.yaml").write_text(clean_text, encoding="utf-8")
+    (src_cfg / "motor_params.yaml").write_text(clean_text, encoding="utf-8")
 
     models_root = ws / "install/robot_description/share/robot_description/models"
     res = sync_motor_params_yaml(
@@ -443,8 +433,8 @@ def test_sync_motor_params_yaml_updates_overrides_cleans_defaults_and_mirrors(tm
     res2 = sync_motor_params_yaml(
         "full_body_robot",
         [
-            {"motor_id": 1, "field": 8, "value": 2500.0},
-            {"motor_id": 1, "field": 9, "value": 500.0},
+            {"motor_id": 1, "field": 8, "value": float(tpl["kp_max"])},
+            {"motor_id": 1, "field": 9, "value": float(tpl["kd_max"])},
         ],
         root=models_root,
     )
@@ -468,6 +458,9 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
     cfg_dir = model_dir / "models/full_body_robot/config"
     cfg_dir.mkdir(parents=True)
     shutil.copy(src_yaml, cfg_dir / "motor_params.yaml")
+    initial_overrides = dict(
+        next(m for m in yaml.safe_load((cfg_dir / "motor_params.yaml").read_text(encoding="utf-8"))["motors"] if m["id"] == 1)["overrides"]
+    )
 
     gw = MockRosGateway()
     next_result = {"result": {"status": 1, "failed_targets": 0}}
@@ -477,7 +470,6 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
         web_root=tmp_path / "web",
         model_dir=str(model_dir),
         motion_data_dir=tmp_path / "data",
-        recordings_dir=tmp_path / "rec",
         control_mode="bench",
         robot_model="full_body_robot",
     )
@@ -500,7 +492,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
         )
         assert r_fail.status_code == 200
         doc = yaml.safe_load((cfg_dir / "motor_params.yaml").read_text(encoding="utf-8"))
-        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == {}
+        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == initial_overrides
 
         # 非 PARAM_SET（kind != 0）不应改写 YAML。
         next_result["result"] = {"status": 1, "failed_targets": 0}
@@ -516,7 +508,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
             },
         )
         doc = yaml.safe_load((cfg_dir / "motor_params.yaml").read_text(encoding="utf-8"))
-        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == {}
+        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == initial_overrides
 
         # 成功的 PARAM_SET 同步写回 overrides。
         r_ok = client.post(
@@ -532,7 +524,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
         )
         assert r_ok.status_code == 200
         doc = yaml.safe_load((cfg_dir / "motor_params.yaml").read_text(encoding="utf-8"))
-        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == {"kp_max": 999.0}
+        assert next(m for m in doc["motors"] if m["id"] == 1)["overrides"] == {**initial_overrides, "kp_max": 999.0}
 
 
 def test_bff_execute_config_syncs_targets_with_t_kp_kd_max(tmp_path: Path) -> None:
@@ -568,7 +560,6 @@ def test_bff_execute_config_syncs_targets_with_t_kp_kd_max(tmp_path: Path) -> No
         web_root=tmp_path / "web",
         model_dir=str(model_dir),
         motion_data_dir=tmp_path / "data",
-        recordings_dir=tmp_path / "rec",
         control_mode="bench",
         robot_model="demo_robot",
     )

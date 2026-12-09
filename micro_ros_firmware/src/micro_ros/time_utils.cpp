@@ -25,6 +25,11 @@ bool time_clock_valid(void) {
   time_clock_snapshot(&clock);
   return clock_health_valid(&clock, millis());
 }
+bool time_clock_needs_recheck(void) {
+  clock_health_t clock;
+  time_clock_snapshot(&clock);
+  return !clock_health_valid(&clock, millis()) || clock.jump_suspects != 0U;
+}
 bool time_sample_epoch(uint32_t sample_tick_ms, uint64_t *epoch_ns) {
   clock_health_t clock;
   time_clock_snapshot(&clock);
@@ -38,7 +43,4 @@ uint64_t time_epoch_now(void) {
 void fill_epoch_stamp(builtin_interfaces__msg__Time *stamp, uint64_t epoch_ns) {
   stamp->sec = (int32_t)(epoch_ns / 1000000000ULL);
   stamp->nanosec = (uint32_t)(epoch_ns % 1000000000ULL);
-}
-void fill_header_stamp(builtin_interfaces__msg__Time *stamp) {
-  fill_epoch_stamp(stamp, time_epoch_now());
 }

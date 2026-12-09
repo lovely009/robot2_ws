@@ -69,7 +69,7 @@ export function detectLiveFollowTarget(
   activeModel: string,
   liveModel: string,
   controlJointNames: string[],
-  options: { isBff: boolean; isOwner: boolean; now?: number },
+  options: { isOwner: boolean; now?: number },
 ): LiveFollowTargetStatus {
   const now = options.now ?? Date.now();
   if (!activeModel || liveModel !== activeModel) {
@@ -81,7 +81,7 @@ export function detectLiveFollowTarget(
   if (state.runtimeMode === 'readonly') {
     return emptyTargetStatus('工作台当前为只读模式');
   }
-  if (options.isBff && !options.isOwner) {
+  if (!options.isOwner) {
     return emptyTargetStatus('未持有控制权，请先在顶部栏获取控制权');
   }
 

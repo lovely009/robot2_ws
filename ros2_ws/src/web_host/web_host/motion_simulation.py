@@ -1,5 +1,6 @@
 """Registered simulation constraints and CAD poses for offline motion jobs."""
 
+import copy
 import hashlib
 import json
 import math
@@ -12,6 +13,10 @@ import numpy as np
 import yaml
 
 from robot_transmission.coupled_limits import CoupledLimits
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+_SIMULATION_CACHE: dict = {}
+_SIMULATION_CACHE_LIMIT = 8
 
 
 def _bound_pair(bound):
@@ -63,7 +68,16 @@ def registered_simulation(request, models_root):
     if request['urdf_text'].replace('\r\n', '\n') != source:
         raise ValueError('模型已更新或与模型库不一致，请重新导入')
     config_bytes = config_path.read_bytes()
-    limits = yaml.safe_load(config_bytes)
+    cache_key = (
+        str(directory),
+        config_path.name,
+        hashlib.sha256(config_bytes).digest(),
+        hashlib.sha256(source.encode('utf-8')).digest(),
+    )
+    cached = _SIMULATION_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    limits = yaml.load(config_bytes, Loader=_YAML_LOADER)
     robot = ET.fromstring(source)
     joints = [joint for joint in robot.findall('joint') if joint.get('type') != 'fixed']
     if set(limits['joint_limits']) != {joint.get('name') for joint in joints}:
@@ -78,9 +92,13 @@ def registered_simulation(request, models_root):
             element = ET.SubElement(joint, 'limit')
         # This rate is an offline preview cap, not a calibrated motor specification.
         element.attrib.update(lower=str(lower), upper=str(upper), velocity=str(math.pi), effort='0')
-    return {'directory': directory, 'limits': limits,
-            'config_sha256': _constraints_sha256(limits, math.pi),
-            'urdf_text': ET.tostring(robot, encoding='unicode'), 'velocity_limit_rad_s': math.pi}
+    result = {'directory': directory, 'limits': limits,
+              'config_sha256': _constraints_sha256(limits, math.pi),
+              'urdf_text': ET.tostring(robot, encoding='unicode'), 'velocity_limit_rad_s': math.pi}
+    _SIMULATION_CACHE[cache_key] = copy.deepcopy(result)
+    while len(_SIMULATION_CACHE) > _SIMULATION_CACHE_LIMIT:
+        _SIMULATION_CACHE.pop(next(iter(_SIMULATION_CACHE)))
+    return result
 
 
 def position_filter(simulation, names):

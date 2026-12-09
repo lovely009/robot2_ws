@@ -51,11 +51,22 @@ struct Fixture {
     }
     assert(entry.profile != nullptr);
     entry.lifecycle = MOTOR_CONTROL_LIFECYCLE_ACTIVE;
+    entry.online = true;
     entry.motion_enabled = entry.motion_authorized = entry.policy_enable = true;
     entry.last_rx_tick_ms = entry.last_motion_rx_tick_ms = 100U;
+    entry.has_motion_rx = true;
     entry.identity_read_done = entry.dev_read_done = entry.boot_record_offered = true;
-    entry.dev_raw_present |= 1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX;
+    entry.dev_raw_present |=
+        (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
     entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300U;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000U;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500U;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250U;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000U;
     return entry;
   }
 

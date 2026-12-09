@@ -102,8 +102,8 @@ def main() -> None:
         / args.environment
         / "micro_ros_platformio"
     )
-    package_link = firmware_root / "extra_packages" / "can_bridge_msgs"
-    require(package_link, "extra_packages/can_bridge_msgs 权威消息入口")
+    package_link = firmware_root / "extra_packages" / "firmware_msgs"
+    require(package_link, "extra_packages/firmware_msgs 权威消息入口")
     require(platformio_root / "build" / "dev" / "install" / "setup.sh", "micro-ROS dev 环境")
     require(platformio_root / "build" / "mcu" / "src", "micro-ROS MCU 源码缓存")
     require(platformio_root / "platformio_toolchain.cmake", "PlatformIO CMake toolchain")
@@ -120,10 +120,10 @@ def main() -> None:
         os.environ["PATH"] = str(toolchain_bin) + os.pathsep + os.environ.get("PATH", "")
 
     resolved_package = package_link.resolve(strict=True)
-    expected_package = (firmware_root.parent / "ros2_ws" / "src" / "can_bridge_msgs").resolve()
+    expected_package = (firmware_root.parent / "ros2_ws" / "src" / "firmware_msgs").resolve()
     if resolved_package != expected_package:
         raise SystemExit(
-            "extra_packages/can_bridge_msgs 未指向权威消息包：\n"
+            "extra_packages/firmware_msgs 未指向权威消息包：\n"
             f"  actual:   {resolved_package}\n"
             f"  expected: {expected_package}"
         )
@@ -167,7 +167,20 @@ def main() -> None:
     if patch_uxr_heartbeat.ensure_patched(uxr_stream_src):
         print(f"已修补 XRCE 可靠流心跳逻辑: {uxr_stream_src}")
 
-    for pkg in ("microxrcedds_client", "rmw_microxrcedds", "can_bridge_msgs"):
+    for stale_dir in (
+        Path(builder.build_folder) / "mcu" / "src" / "can_bridge_msgs",
+        Path(builder.build_folder) / "mcu" / "build" / "can_bridge_msgs",
+        Path(builder.build_folder) / "mcu" / "install" / "include" / "can_bridge_msgs",
+        Path(builder.build_folder) / "mcu" / "install" / "share" / "can_bridge_msgs",
+    ):
+        if stale_dir.exists():
+            shutil.rmtree(stale_dir)
+    install_lib = Path(builder.build_folder) / "mcu" / "install" / "lib"
+    if install_lib.exists():
+        for stale_lib in install_lib.glob("libcan_bridge_msgs*"):
+            stale_lib.unlink()
+
+    for pkg in ("microxrcedds_client", "rmw_microxrcedds", "firmware_msgs"):
         pkg_build = Path(builder.build_folder) / "mcu" / "build" / pkg
         if pkg_build.exists():
             shutil.rmtree(pkg_build)
@@ -187,13 +200,13 @@ def main() -> None:
     builder.package_mcu_library()
 
     detail_dir = (
-        platformio_root / "libmicroros" / "include" / "can_bridge_msgs" / "msg" / "detail"
+        platformio_root / "libmicroros" / "include" / "firmware_msgs" / "msg" / "detail"
     )
     srv_detail_dir = (
-        platformio_root / "libmicroros" / "include" / "can_bridge_msgs" / "srv" / "detail"
+        platformio_root / "libmicroros" / "include" / "firmware_msgs" / "srv" / "detail"
     )
     generated_header = detail_dir / "motor_topology_entry__struct.h"
-    require(generated_header, "重新生成的 can_bridge_msgs 头文件")
+    require(generated_header, "重新生成的 firmware_msgs 头文件")
     header_text = generated_header.read_text(encoding="utf-8")
     if "PROTOCOL_CERB" not in header_text or "PROTOCOL_CREB" in header_text:
         raise SystemExit("生成结果仍包含旧协议常量，拒绝报告成功")
@@ -201,17 +214,18 @@ def main() -> None:
     for struct_name in (
         "motor_command_array",
         "motor_motion_state_array",
+        "motor_state",
         "motor_system_state",
         "motor_device_info",
         "motor_event",
         "config_request",
         "config_result",
-        "system_command",
-        "system_status",
+        "neck_servo_command",
+        "neck_servo_state",
     ):
         require(detail_dir / f"{struct_name}__struct.h", f"原生消息 {struct_name} 的生成头")
 
-    for srv_name in ("submit_policy", "execute_config", "get_device_info"):
+    for srv_name in ("submit_policy", "execute_config", "get_device_info", "neck_servo_control"):
         require(srv_detail_dir / f"{srv_name}__struct.h", f"原生服务 {srv_name} 的生成头")
 
     uxr_config = (

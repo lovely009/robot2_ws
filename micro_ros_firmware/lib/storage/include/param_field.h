@@ -29,6 +29,8 @@ typedef enum {
   PARAM_FIELD_NODE_ID,
   PARAM_FIELD_KP_MAX,
   PARAM_FIELD_KD_MAX,
+  PARAM_FIELD_P_MAX,
+  PARAM_FIELD_V_MAX,
   PARAM_FIELD_COUNT
 } param_field_t;
 
@@ -48,7 +50,9 @@ typedef enum {
   PARAM_DEVICE_SLOT_NODE_ID = 7,
   PARAM_DEVICE_SLOT_KP_MAX = 8,
   PARAM_DEVICE_SLOT_KD_MAX = 9,
-  PARAM_DEVICE_SLOT_COUNT = 10
+  PARAM_DEVICE_SLOT_P_MAX = 10,
+  PARAM_DEVICE_SLOT_V_MAX = 11,
+  PARAM_DEVICE_SLOT_COUNT = 12
 } param_device_slot_t;
 
 // 标量校验：有限值；kp/kd ≥ 0；vel/torque > 0；limit_protect 只接受 0/1

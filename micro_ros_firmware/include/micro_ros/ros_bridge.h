@@ -12,6 +12,7 @@ bool ros_bridge_create(void);
 void ros_bridge_destroy(void);
 void ros_bridge_spin(void);
 bool ros_bridge_is_active(void);
+bool ros_bridge_is_finalized(void);
 
 #ifdef __cplusplus
 }

@@ -1,23 +1,30 @@
 // 电机实时任务：1ms 服务、配置周期的控制边界。运行期不动态分配，
 // 不等待 ROS/Agent/设备响应/W25Q64；RX/TX/配置均有每周期配额。
 
+#include "fatal_error.h"
+#include "fault_record.h"
 #include "motor_rt_task.h"
 
 #include <Arduino.h>
 #include <STM32FreeRTOS.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "agent_control_gate.h"
+#include "dfu_boot.h"
 #include "time_utils.h"
 #include "can4_spi.h"
 #include "can_bsp.h"
 #include "fdcan.h"
+#include "micro_ros_task.h"
 #include "motor_config_contract.hpp"
 #include "motor_control_profile.h"
 #include "motor_protocol_adapter.h"
 #include "motor_tx_router.h"
+#include "neck_task.h"
 #include "firmware_config.h"
+#include "firmware_runtime_config.h"
 #include "storage_boot.h"
 
 // 各库电机容量须一致；RX ring 深度不是电机容量，不纳入此约束。
@@ -35,9 +42,9 @@ static const uint32_t kMotorRtTaskStack = 1024U;
 static const UBaseType_t kMotorRtTaskPrio = 3U;
 static const TickType_t kServicePeriodTicks = pdMS_TO_TICKS(1U);
 static_assert(pdMS_TO_TICKS(1U) > 0U, "1kHz 控制需要至少 1kHz 的 RTOS tick");
-// 默认 5ms/200Hz、可配至 1ms/1kHz：轨迹插值与快照保持每台每边界一条命令。
+// 默认 2ms/500Hz、可配至 1ms/1kHz：轨迹插值与快照保持每台每边界一条命令。
 // P1 槽 latest-wins；CERB 出队后聚合为每帧最多 6 轴的 0x210。
-// 20ms/50Hz SYNC 与上行状态独立；总线负载和 WCET/jitter 需无负载台架验证。
+// 按总线动态 0x080 SYNC（全控且新鲜 0Hz / 部分或超龄兜底 50Hz / 空闲按 max(50Hz, 上行)）与 50Hz ROS 上行状态独立；总线负载和 WCET/jitter 需无负载台架验证。
 
 // 每周期配额，需按台架数据验证。
 static const uint32_t kRxDrainBudgetPerBus = 16U;   // 每 1ms 每总线最多解码帧数
@@ -48,8 +55,8 @@ static const uint32_t kTxCollectBudget =
 static const uint32_t kConfigDrainPerBoundary = 4U; // 每个控制边界最多转发配置数
 static const motor_control_stored_params_t *g_stored_params;
 static size_t g_stored_count;
+static uint32_t g_stored_revision = 0U;
 
-static const uint32_t kDiscoverySyncPeriodMs = FIRMWARE_MOTOR_REPORT_PERIOD_MS;
 // SYNC 心跳维持 CERB 状态上报；VAXOR 自推周期由设备配置决定。
 
 // 不透明内核单例（布局在 motor_control 库内私有；本任务只持指针）。
@@ -57,15 +64,39 @@ static motor_control_context_t *const g_motor_control =
     motor_control_instance();
 static control_mailbox_t g_control_mailbox;
 static agent_control_gate_t g_agent_gate;
+static agent_gate_actions_t g_gate_actions;
 static bool g_clock_requested = false;
 
 // boot 存储参数（start 时从 storage 任务快照；控制边界套用到内核）。
+static StackType_t g_motor_rt_task_stack[kMotorRtTaskStack]
+    __attribute__((section(".dtcm_noinit"), aligned(8)));
+static StaticTask_t g_motor_rt_task_tcb;
 static TaskHandle_t g_task_handle = nullptr;
 static bool g_task_started = false;
+static std::atomic<uint32_t> g_rt_overrun_count{0U};
+static std::atomic<bool> g_supervisor_stop_latched{false};
+
+// 轻量 DWT 1kHz 实时环诊断（32B，位于 .dtcm_noinit，供 SWD/GDB 在运行期直读；不改 ROS 消息）。
+struct motor_rt_dwt_diag_t {
+  uint32_t magic;
+  uint32_t samples;
+  uint32_t last_exec_cycles;
+  uint32_t max_exec_cycles;
+  uint32_t last_exec_us;
+  uint32_t max_exec_us;
+  uint32_t last_period_us;
+  uint32_t max_jitter_us;
+};
+static_assert(sizeof(motor_rt_dwt_diag_t) == 32U,
+    "motor_rt_dwt_diag_t must remain 32 bytes");
+static volatile motor_rt_dwt_diag_t g_motor_rt_dwt_diag
+    __attribute__((section(".dtcm_noinit"), aligned(8)));
+static constexpr uint32_t kMotorRtDwtDiagMagic = 0x4D525431U; // "MRT1"
+static constexpr uint32_t kDwtCyclesPerUs = DM_MC_EXPECTED_SYSCLK_HZ / 1000000U;
 
 // motor_rt 的任务通知槽由 CAN4 RX 独占。EOT 或硬件超时在 IRQ 中给一次通知。
-void can4_spi_wait_dma(void) {
-  (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+bool can4_spi_wait_dma(uint32_t timeout_ms) {
+  return ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms)) > 0U;
 }
 
 void can4_spi_wake_from_isr(void) {
@@ -89,31 +120,47 @@ static motor_tx_router_t g_tx_router;
 bool motor_rt_submit_control_lease(uint64_t session_id, uint64_t lease_id,
     uint32_t sequence, uint32_t deadline, bool active) {
   taskENTER_CRITICAL();
-  const bool ok = control_lease_submit(&g_agent_gate.authority, session_id,
+  const bool ok = agent_gate_submit_lease(&g_agent_gate, session_id,
       lease_id, sequence, deadline, active, millis());
   taskEXIT_CRITICAL();
   return ok;
 }
 void motor_rt_copy_control_lease(control_lease_state_t *out) {
   if (!out) return;
+  agent_gate_status_t st = {};
   taskENTER_CRITICAL();
-  *out = g_agent_gate.authority;
-  out->active = control_lease_allows(out, out->lease_id, millis());
+  agent_gate_copy_status(&g_agent_gate, millis(), &st);
   taskEXIT_CRITICAL();
+  *out = st.authority;
 }
 
-bool motor_rt_submit_command(const control_command_snapshot_t *snapshot) {
+bool motor_rt_submit_command_with_lease(control_command_snapshot_t *snapshot,
+    uint64_t session_id, uint64_t *lease_id_io, uint32_t *lease_seq_io,
+    uint32_t *lease_epoch_io, uint32_t lease_timeout_ms,
+    bool require_matching_lease) {
+  if (g_supervisor_stop_latched.load(std::memory_order_acquire) ||
+      dfu_boot_is_reboot_pending()) {
+    return false;
+  }
   taskENTER_CRITICAL();
-  const bool ok = agent_gate_submit_command(&g_agent_gate, &g_control_mailbox,
-      snapshot, millis());
+  const bool ok = agent_gate_submit_command_with_lease(&g_agent_gate,
+      &g_control_mailbox, snapshot, session_id, lease_id_io, lease_seq_io,
+      lease_epoch_io, lease_timeout_ms, require_matching_lease, millis());
   taskEXIT_CRITICAL();
   return ok;
 }
 
-bool motor_rt_submit_policy(const control_policy_snapshot_t *snapshot) {
+bool motor_rt_submit_policy_with_lease(control_policy_snapshot_t *snapshot,
+    uint64_t session_id, uint64_t *lease_id_io, uint32_t *lease_seq_io,
+    uint32_t *lease_epoch_io, uint32_t lease_timeout_ms) {
+  if (g_supervisor_stop_latched.load(std::memory_order_acquire) ||
+      dfu_boot_is_reboot_pending()) {
+    return false;
+  }
   taskENTER_CRITICAL();
-  const bool ok = agent_gate_submit_policy(&g_agent_gate, &g_control_mailbox,
-      snapshot, millis());
+  const bool ok = agent_gate_submit_policy_with_lease(&g_agent_gate,
+      &g_control_mailbox, snapshot, session_id, lease_id_io, lease_seq_io,
+      lease_epoch_io, lease_timeout_ms, millis());
   taskEXIT_CRITICAL();
   return ok;
 }
@@ -133,7 +180,9 @@ bool motor_rt_submit_config(
       request->kind != CONTROL_MAILBOX_CONFIG_SET_T_MAX &&
       request->kind != CONTROL_MAILBOX_CONFIG_SET_NODE_ID &&
       request->kind != CONTROL_MAILBOX_CONFIG_SET_KP_MAX &&
-      request->kind != CONTROL_MAILBOX_CONFIG_SET_KD_MAX)) return false;
+      request->kind != CONTROL_MAILBOX_CONFIG_SET_KD_MAX &&
+      request->kind != CONTROL_MAILBOX_CONFIG_SET_P_MAX &&
+      request->kind != CONTROL_MAILBOX_CONFIG_SET_V_MAX)) return false;
   taskENTER_CRITICAL();
   const bool ok = control_mailbox_submit_config(&g_control_mailbox, request);
   taskEXIT_CRITICAL();
@@ -142,7 +191,7 @@ bool motor_rt_submit_config(
 
 void motor_rt_set_agent_connected(bool connected) {
   taskENTER_CRITICAL();
-  control_mailbox_request_agent_connected(&g_control_mailbox, connected);
+  agent_gate_set_connected(&g_agent_gate, &g_control_mailbox, connected);
   taskEXIT_CRITICAL();
 }
 
@@ -166,21 +215,22 @@ void motor_rt_request_stop_all(void) {
 
 void motor_rt_set_clock_valid(bool valid) {
   taskENTER_CRITICAL();
-  if (g_clock_requested && !valid) agent_gate_request_stop(&g_agent_gate);
   g_clock_requested = valid;
+  agent_gate_set_clock_valid(&g_agent_gate, valid);
   taskEXIT_CRITICAL();
 }
 
 void motor_rt_copy_link_status(motor_rt_link_status_t *out) {
   if (out == nullptr) return;
+  agent_gate_status_t st = {};
   taskENTER_CRITICAL();
-  const agent_link_t *link = &g_agent_gate.link;
-  out->command_sequence = link->command_sequence;
-  out->stop_generation = link->stop_generation;
-  out->required_policy_generation = link->barrier_generation;
-  out->lease_valid = link->lease_valid;
-  out->authorized = link->authorized && g_agent_gate.kernel_authorized;
+  agent_gate_copy_status(&g_agent_gate, millis(), &st);
   taskEXIT_CRITICAL();
+  out->command_sequence = st.command_sequence;
+  out->stop_generation = st.stop_generation;
+  out->required_policy_generation = st.required_policy_generation;
+  out->lease_valid = st.lease_valid;
+  out->authorized = st.authorized;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,8 +242,8 @@ size_t motor_rt_copy_motion_states(motor_control_motion_state_t *out,
   if (out == nullptr || capacity == 0U) {
     return 0U;
   }
-  const uint32_t now_ms = millis();
   taskENTER_CRITICAL();
+  const uint32_t now_ms = millis();
   const size_t count =
       motor_control_copy_motion_states(g_motor_control, out, capacity, now_ms);
   taskEXIT_CRITICAL();
@@ -204,8 +254,8 @@ size_t motor_rt_copy_statuses(motor_control_status_t *out, size_t capacity) {
   if (out == nullptr || capacity == 0U) {
     return 0U;
   }
-  const uint32_t now_ms = millis();
   taskENTER_CRITICAL();
+  const uint32_t now_ms = millis();
   const size_t count =
       motor_control_copy_statuses(g_motor_control, out, capacity, now_ms);
   taskEXIT_CRITICAL();
@@ -222,6 +272,40 @@ size_t motor_rt_copy_param_views(motor_control_param_view_t *out,
       motor_control_copy_param_views(g_motor_control, out, capacity);
   taskEXIT_CRITICAL();
   return count;
+}
+
+uint32_t motor_rt_param_revision(void) {
+  return motor_control_param_revision(g_motor_control);
+}
+
+bool motor_rt_any_motor_enabled(void) {
+  if (g_motor_control == nullptr) {
+    return false;
+  }
+  taskENTER_CRITICAL();
+  const bool enabled = motor_control_any_policy_enabled(g_motor_control);
+  taskEXIT_CRITICAL();
+  return enabled;
+}
+
+void motor_rt_clear_record_dirty(void) {
+  taskENTER_CRITICAL();
+  motor_control_clear_record_dirty(g_motor_control);
+  taskEXIT_CRITICAL();
+}
+
+void motor_rt_clear_record_dirty_matching(
+    const motor_control_param_view_t *views, size_t count) {
+  taskENTER_CRITICAL();
+  motor_control_clear_record_dirty_matching(g_motor_control, views, count);
+  taskEXIT_CRITICAL();
+}
+
+void motor_rt_clear_record_dirty_matching_stored(
+    const motor_control_stored_params_t *records, size_t count) {
+  taskENTER_CRITICAL();
+  motor_control_clear_record_dirty_matching_stored(g_motor_control, records, count);
+  taskEXIT_CRITICAL();
 }
 
 // ---------------------------------------------------------------------------
@@ -242,72 +326,81 @@ size_t motor_rt_drain_events(motor_control_event_t *out, size_t capacity) {
   return count;
 }
 
+void motor_rt_watch_config_result(uint32_t request_id) {
+  taskENTER_CRITICAL();
+  motor_control_watch_config_result(g_motor_control, request_id);
+  taskEXIT_CRITICAL();
+}
+
+bool motor_rt_peek_config_result(uint32_t request_id,
+    uint16_t *reason_out, uint16_t *motor_id_out) {
+  taskENTER_CRITICAL();
+  const bool hit = motor_control_peek_config_result(
+      g_motor_control, request_id, reason_out, motor_id_out);
+  taskEXIT_CRITICAL();
+  return hit;
+}
+
 void motor_rt_copy_diagnostics(motor_rt_diagnostics_t *out) {
   if (out == nullptr) {
     return;
   }
   taskENTER_CRITICAL();
   motor_control_copy_diagnostics(g_motor_control, &out->kernel);
+  // 拒绝计数包含外层授权/会话拒绝与内层非法载荷，两者均未进入内核。
+  out->mailbox_rejected_command = g_control_mailbox.command_rejected_count +
+      g_control_mailbox.command.invalid_snapshot_count;
+  out->mailbox_rejected_policy = g_control_mailbox.policy_rejected_count +
+      g_control_mailbox.policy.invalid_policy_count;
   taskEXIT_CRITICAL();
   // ring 溢出在 lib/board 侧，堆余量只有本任务能问（内核不感知堆）。
   static_assert(MOTOR_CONTROL_MAX_BUSES == CAN_RX_BUS_COUNT,
       "总线数契约：内核与 fdcan 必须一致");
   for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     can_rx_ring_t *ring = can_bsp_rx_ring(bus);
-    out->ring_drop[bus] = ring != nullptr ? ring->overflow_count : 0U;
+    out->ring_drop[bus] = ring != nullptr ? can_rx_ring_overflow_count(ring) : 0U;
   }
-  // 拒绝计数包含外层授权/会话拒绝与内层非法载荷，两者均未进入内核。
-  out->mailbox_rejected_command = g_control_mailbox.command_rejected_count +
-      g_control_mailbox.command.invalid_snapshot_count;
-  out->mailbox_rejected_policy = g_control_mailbox.policy_rejected_count +
-      g_control_mailbox.policy.invalid_policy_count;
   for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     out->rx_hw_lost[bus] = can_bsp_rx_hw_lost(bus);
     out->tx_frame_count[bus] = can_bsp_tx_frame_count(bus);
   }
   out->heap_free = (uint32_t)xPortGetFreeHeapSize();
+  out->rt_overrun_count = g_rt_overrun_count.load(std::memory_order_relaxed);
 }
 
 size_t motor_rt_copy_topology(motor_rt_topology_entry_t *out, size_t capacity) {
   if (out == nullptr || capacity == 0U) {
     return 0U;
   }
-  taskENTER_CRITICAL();
-  // 内核按 motor_id 升序产出拓扑，这里只做协议编号映射与字符串落地。
+  const size_t clamped_capacity = capacity < MOTOR_CONTROL_MAX_MOTORS
+      ? capacity : MOTOR_CONTROL_MAX_MOTORS;
+  // 临界区内仅拷贝 POD 拓扑与原始身份字节，协议映射与字符串格式化全部在临界区外完成。
   motor_control_topology_entry_t topo_in[MOTOR_CONTROL_MAX_MOTORS];
-  size_t adapter_count = 0U;
-  const motor_protocol_adapter_t *const *adapters =
-      motor_protocol_adapter_registry(&adapter_count);
-  const size_t kernel_count =
-      motor_control_copy_topology(g_motor_control, topo_in, capacity);
+  motor_control_identity_diag_snapshot_t diag_in[MOTOR_CONTROL_MAX_MOTORS];
+  taskENTER_CRITICAL();
+  const size_t kernel_count = motor_control_copy_topology_with_diag(
+      g_motor_control, topo_in, diag_in, clamped_capacity);
+  taskEXIT_CRITICAL();
   for (size_t i = 0; i < kernel_count; ++i) {
     const motor_control_topology_entry_t *in = &topo_in[i];
     motor_rt_topology_entry_t *topo = &out[i];
     topo->motor_id = in->motor_id;
     topo->bus_index = in->bus_index;
-    topo->protocol = 0xFFU; // 未登记协议（防御；当前两协议均可命中）
-    for (size_t k = 0U; k < adapter_count; ++k) {
-      if (adapters[k] == in->protocol) {
-        topo->protocol = (uint8_t)k; // 注册顺序 = MotorTopologyEntry 协议枚举
-        break;
-      }
-    }
+    topo->protocol = in->protocol != nullptr ? in->protocol->protocol_id : 0xFFU;
     topo->model_name[0] = '\0';
     if (in->model_name != nullptr) {
       strncpy(topo->model_name, in->model_name,
           sizeof(topo->model_name) - 1U);
       topo->model_name[sizeof(topo->model_name) - 1U] = '\0';
     } else {
-      (void)motor_control_format_identity_diag(
-          g_motor_control, in->motor_id, topo->model_name,
-          sizeof(topo->model_name));
+      (void)motor_control_format_identity_diag_snapshot(
+          &diag_in[i], topo->model_name, sizeof(topo->model_name));
     }
     topo->capability_flags = in->capability_flags;
     topo->online = in->online;
     topo->conflict = in->lifecycle == MOTOR_CONTROL_LIFECYCLE_CONFIG_CONFLICT;
     topo->lifecycle = (uint8_t)in->lifecycle;
   }
-  taskEXIT_CRITICAL();
   return kernel_count;
 }
 
@@ -349,16 +442,31 @@ static void drain_rx_rings(void) {
   }
 }
 
-// CERB 总线每 20ms 发 0x080 SYNC，维持状态上报及发现/热插拔心跳；
-// VAXOR 无 SYNC。此心跳不得用于触发控制。
+// CERB 总线按状态动态发 0x080 SYNC：全控且反馈新鲜（≤20ms）停发，部分使能/超龄兜底 50Hz，
+// 空闲总线按 max(50Hz, motion_report_hz)；与 ROS 上行遥测解耦；VAXOR 无 SYNC。此心跳不得用于触发控制。
 static void sustain_discovery_sync(uint32_t now_ms) {
-  static uint32_t last_sync_ms = 0U;
-  if ((uint32_t)(now_ms - last_sync_ms) < kDiscoverySyncPeriodMs) {
-    return;
-  }
-  last_sync_ms = now_ms;
+  static uint32_t last_sync_ms[CAN_TX_BUS_COUNT] = {0U};
+  static bool sync_active[CAN_TX_BUS_COUNT] = {false};
   for (uint8_t bus = 0U; bus < CAN_TX_BUS_COUNT; ++bus) {
-    if (can_bsp_bus_ready(bus)) (void)motor_control_probe_discovery(g_motor_control, bus);
+    if (!can_bsp_bus_ready(bus)) {
+      sync_active[bus] = false;
+      continue;
+    }
+    const motor_control_bus_sync_mode_t mode =
+        motor_control_bus_sync_mode(g_motor_control, bus, now_ms);
+    if (mode == MOTOR_CONTROL_BUS_SYNC_NONE) {
+      sync_active[bus] = false;
+      continue;
+    }
+    const uint32_t period_ms = mode == MOTOR_CONTROL_BUS_SYNC_PARTIAL
+        ? FIRMWARE_MOTOR_SYNC_PERIOD_MS
+        : firmware_runtime_motor_sync_period_ms();
+    if (!sync_active[bus] ||
+        (uint32_t)(now_ms - last_sync_ms[bus]) >= period_ms) {
+      last_sync_ms[bus] = now_ms;
+      sync_active[bus] = true;
+      (void)motor_control_probe_discovery(g_motor_control, bus);
+    }
   }
 }
 
@@ -437,8 +545,10 @@ static void pump_tx_schedulers(void) {
         scheduler->p1.dirty[slot] = false;
       }
     }
-    (void)motor_tx_router_pump(&g_tx_router, scheduler, bus,
-        submit_routed_tx, nullptr);
+    const uint32_t physical_budget =
+        bus == FIRMWARE_CAN4_INDEX ? 4U : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
+    (void)motor_tx_router_pump_budget(&g_tx_router, scheduler, bus,
+        physical_budget, submit_routed_tx, nullptr);
   }
 }
 
@@ -468,10 +578,9 @@ static void convert_config(const control_mailbox_config_request_t *in,
   if (in->kind == CONTROL_MAILBOX_CONFIG_SET_NODE_ID) out->new_node_id = in->value.new_node_id;
   if (in->kind == CONTROL_MAILBOX_CONFIG_SET_KP_MAX) out->kp_max_raw = in->value.kp_max_raw;
   if (in->kind == CONTROL_MAILBOX_CONFIG_SET_KD_MAX) out->kd_max_raw = in->value.kd_max_raw;
+  if (in->kind == CONTROL_MAILBOX_CONFIG_SET_P_MAX) out->p_max_raw = in->value.p_max_raw;
+  if (in->kind == CONTROL_MAILBOX_CONFIG_SET_V_MAX) out->v_max_raw = in->value.v_max_raw;
 }
-
-// 左右小腿偏航（28/35）已确认为 CERB R48；当 SDO 0x1008 自动识别失败时回退绑定为 cerb_r48_101。
-static const uint16_t kFallbackR48MotorIds[] = {28U, 35U};
 
 static const motor_protocol_model_profile_t *find_profile_by_name(
     const char *name) {
@@ -486,32 +595,40 @@ static const motor_protocol_model_profile_t *find_profile_by_name(
   return nullptr;
 }
 
-static void bind_fallback_r48_motors(uint32_t now_ms) {
-  for (size_t i = 0U;
-       i < sizeof(kFallbackR48MotorIds) / sizeof(kFallbackR48MotorIds[0]);
-       ++i) {
-    const uint16_t motor_id = kFallbackR48MotorIds[i];
-    if (!motor_control_is_identity_unresolved(g_motor_control, motor_id)) {
+static void bind_fallback_stored_models(uint32_t now_ms) {
+  if (g_stored_params == nullptr || g_stored_count == 0U ||
+      !motor_control_has_unresolved_identity(g_motor_control)) {
+    return;
+  }
+  for (size_t i = 0U; i < g_stored_count; ++i) {
+    const auto &rec = g_stored_params[i];
+    if (rec.model_name[0] == '\0' ||
+        !motor_control_is_identity_unresolved(g_motor_control, rec.motor_id)) {
       continue;
     }
-    const motor_protocol_model_profile_t *r48 =
-        find_profile_by_name("cerb_r48_101");
-    if (r48 == nullptr) {
-      return;
+    const motor_protocol_model_profile_t *profile =
+        find_profile_by_name(rec.model_name);
+    if (profile == nullptr) {
+      continue;
     }
-    taskENTER_CRITICAL();
     (void)motor_control_bind_profile_ptr(
-        g_motor_control, motor_id, r48, now_ms);
-    taskEXIT_CRITICAL();
+        g_motor_control, rec.motor_id, profile, now_ms);
   }
 }
 
 static void control_boundary(uint32_t now_ms) {
   const bool clock_valid = time_clock_valid();
   taskENTER_CRITICAL();
-  agent_gate_step(&g_agent_gate, &g_control_mailbox, g_motor_control, now_ms,
-      clock_valid && g_clock_requested);
+  agent_gate_pop_step_actions(&g_agent_gate, &g_control_mailbox, now_ms,
+      clock_valid && g_clock_requested, &g_gate_actions);
   taskEXIT_CRITICAL();
+  agent_gate_feedback_t fb = {0};
+  (void)agent_gate_execute_actions(&g_gate_actions, g_motor_control, now_ms, &fb);
+  if (fb.update_kernel_auth || fb.update_applied_gen || fb.clear_auth_on_fail) {
+    taskENTER_CRITICAL();
+    agent_gate_commit_feedback(&g_agent_gate, &fb);
+    taskEXIT_CRITICAL();
+  }
   // 快照通道的边界保持重发与线性插帧，每边界每台恰好产生一帧 P1。
   motor_control_hold_step(g_motor_control, now_ms);
 
@@ -536,12 +653,22 @@ static void control_boundary(uint32_t now_ms) {
     (void)motor_control_submit_config(g_motor_control, &request, now_ms);
   }
 
-  bind_fallback_r48_motors(now_ms);
+  // 运行期 W25 保存校验通过后，经双缓冲修订号安全刷新内存存储视图，
+  // 并门控 500Hz 空扫（全部表项套尽且修订号未变时 O(1) 返回）。
+  const uint32_t cur_stored_rev = storage_boot_params_revision();
+  const bool stored_rev_changed = cur_stored_rev != g_stored_revision;
+  if (stored_rev_changed) {
+    g_stored_params = storage_boot_params(&g_stored_count);
+    g_stored_revision = cur_stored_rev;
+  }
 
-  // boot 存储参数：Profile 未绑定的电机保留待套用位，后续边界自动重试。
-  // 无记录（count=0）时也必须调用：内核据此把"记录已就位（哪怕是没有记录）"
-  // 告知每个表项，上电设备参数回读才会发起（见 motor_control_config_step 0b）。
-  motor_control_apply_stored_params(g_motor_control, g_stored_params, g_stored_count, now_ms);
+  bind_fallback_stored_models(now_ms);
+
+  if (stored_rev_changed ||
+      motor_control_has_pending_stored_params(g_motor_control, g_stored_count)) {
+    motor_control_apply_stored_params(
+        g_motor_control, g_stored_params, g_stored_count, now_ms);
+  }
 
   // 写事务只更新内存记录与脏位；COMMAND_SAVE 显式触发设备 Flash 和 W25 保存。
 }
@@ -556,15 +683,21 @@ static IWDG_HandleTypeDef g_iwdg;
 
 static void watchdog_start(void) {
   __HAL_RCC_LSI_ENABLE();
+  const uint32_t lsi_start = HAL_GetTick();
   while (!__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY)) {
+    if ((uint32_t)(HAL_GetTick() - lsi_start) >= 100U) {
+      Error_Handler();
+    }
   }
   g_iwdg.Instance = IWDG1; // H7 实例名为 IWDG1
   g_iwdg.Init.Prescaler = IWDG_PRESCALER_32; // LSI 32kHz / 32 = 1kHz
   g_iwdg.Init.Reload = 500U;                 // ~500ms 超时
   g_iwdg.Init.Window = IWDG_WINDOW_DISABLE;
-  (void)HAL_IWDG_Init(&g_iwdg);
-#ifdef __HAL_DBGMCU_FREEZE_IWDG
-  __HAL_DBGMCU_FREEZE_IWDG();
+  if (HAL_IWDG_Init(&g_iwdg) != HAL_OK) {
+    Error_Handler();
+  }
+#if defined(DEBUG) && defined(__HAL_DBGMCU_FREEZE_IWDG1)
+  __HAL_DBGMCU_FREEZE_IWDG1();
 #endif
 }
 
@@ -580,6 +713,8 @@ static void watchdog_feed(void) {
 
 static void motor_rt_task_fn(void *pv_parameters) {
   (void)pv_parameters;
+  // 任务首句自注册禁堆保护，消除高优先级任务先于 *_task_start 返回执行时的时间窗。
+  ram_d1_heap_forbid_task(xTaskGetCurrentTaskHandle());
 
   // FDCAN 三路硬件初始化归 lib/board 门卫（bsp_can_init 建 ring/调度器/
   // 过滤器并启动硬件）；任务层不直接触碰 HAL 句柄。
@@ -588,28 +723,146 @@ static void motor_rt_task_fn(void *pv_parameters) {
   MX_FDCAN3_Init();
   bsp_can_init();
 
+  // 在 CAN 硬件（含外部 SPI CAN4）初始化完成后再启动 500ms IWDG，
+  // 避免启动期慢速探测触发看门狗复位死循环；主循环首拍即喂狗。
+  watchdog_start();
+
   TickType_t last_wake = xTaskGetTickCount();
   uint32_t last_control_ms = millis();
+  bool first_cycle = true;
+  uint32_t prev_wake_cyccnt = 0U;
+
+  // 跨任务心跳监督状态：motor_rt 独占 IWDG1，同时监督 micro_ros 与 neck_servo 活性。
+  // 任一任务失活 >3s 时：锁存停机封禁新授权 → 先软停（120ms 阻尼）→ 发 P0 失能并持续泵送至
+  // CAN 调度器与内核完全静默（+20ms 线缆排空，或 500ms 硬上限）→ 写故障快照并复位自愈。
+  static constexpr uint32_t kSupervisorBootGraceMs = 5000U;
+  static constexpr uint32_t kSupervisorTimeoutMs = 3000U;
+  static constexpr uint32_t kSupervisorSoftStopDwellMs = 120U;
+  static constexpr uint32_t kSupervisorDisableFlushMs = 20U;
+  static constexpr uint32_t kSupervisorSafeStopCapMs = 500U;
+  static constexpr uint32_t kSupervisorDfuSuppressMaxMs = 2000U;
+  const uint32_t supervisor_boot_ms = last_control_ms;
+  uint32_t last_uros_hb = micro_ros_task_heartbeat();
+  uint32_t last_uros_hb_ms = last_control_ms;
+  uint32_t last_neck_hb = neck_task_heartbeat();
+  uint32_t last_neck_hb_ms = last_control_ms;
+  bool supervisor_stopping = false;
+  bool supervisor_disable_sent = false;
+  uint32_t supervisor_stop_start_ms = 0U;
+  uint32_t supervisor_disable_sent_ms = 0U;
+  const char *supervisor_stalled_task = nullptr;
+  bool dfu_pending_seen = false;
+  uint32_t dfu_pending_since_ms = 0U;
+
+  g_motor_rt_dwt_diag.magic = kMotorRtDwtDiagMagic;
+  g_motor_rt_dwt_diag.samples = 0U;
+  g_motor_rt_dwt_diag.last_exec_cycles = 0U;
+  g_motor_rt_dwt_diag.max_exec_cycles = 0U;
+  g_motor_rt_dwt_diag.last_exec_us = 0U;
+  g_motor_rt_dwt_diag.max_exec_us = 0U;
+  g_motor_rt_dwt_diag.last_period_us = 0U;
+  g_motor_rt_dwt_diag.max_jitter_us = 0U;
 
   for (;;) {
     watchdog_feed(); // 活性监督：本循环停摆 ≥ 超时即复位
-    vTaskDelayUntil(&last_wake, kServicePeriodTicks);
+    // 防止 CAN4 SPI 重试/ADC 超拍后无延时追帧饿死低优先级任务。
+    if ((TickType_t)(xTaskGetTickCount() - last_wake) < kServicePeriodTicks) {
+      vTaskDelayUntil(&last_wake, kServicePeriodTicks);
+    } else {
+      if (!first_cycle) {
+        g_rt_overrun_count.fetch_add(1U, std::memory_order_relaxed);
+      }
+      vTaskDelay(kServicePeriodTicks);
+      last_wake = xTaskGetTickCount();
+    }
+    const uint32_t cycle_start_cyccnt = DWT->CYCCNT;
+    if (!first_cycle) {
+      const uint32_t period_us =
+          (uint32_t)(cycle_start_cyccnt - prev_wake_cyccnt) / kDwtCyclesPerUs;
+      const uint32_t jitter_us =
+          (period_us >= 1000U) ? (period_us - 1000U) : (1000U - period_us);
+      g_motor_rt_dwt_diag.last_period_us = period_us;
+      if (jitter_us > g_motor_rt_dwt_diag.max_jitter_us) {
+        g_motor_rt_dwt_diag.max_jitter_us = jitter_us;
+      }
+    }
+    prev_wake_cyccnt = cycle_start_cyccnt;
+    first_cycle = false;
+    const uint32_t wake_ms = millis();
+    heater_watchdog_check(wake_ms); // 跨任务监督加热器心跳（>250ms 硬锁死 TIM3 CCR4=0）
+    can_bsp_service_bus_off(wake_ms); // 1ms 限流恢复片内 FDCAN Bus-Off，防止总线永久停机
+
+    // 跨任务心跳监督：更新 micro_ros / neck 活性戳；失活超限时先软停→失能→排空 CAN 再自愈复位。
+    const uint32_t cur_uros_hb = micro_ros_task_heartbeat();
+    if (cur_uros_hb != last_uros_hb) {
+      last_uros_hb = cur_uros_hb;
+      last_uros_hb_ms = wake_ms;
+    }
+    const uint32_t cur_neck_hb = neck_task_heartbeat();
+    if (cur_neck_hb != last_neck_hb) {
+      last_neck_hb = cur_neck_hb;
+      last_neck_hb_ms = wake_ms;
+    }
+    const bool dfu_now = dfu_boot_is_reboot_pending();
+    if (dfu_now && !dfu_pending_seen) {
+      dfu_pending_seen = true;
+      dfu_pending_since_ms = wake_ms;
+    } else if (!dfu_now) {
+      dfu_pending_seen = false;
+    }
+    const bool dfu_suppress = dfu_now &&
+        static_cast<uint32_t>(wake_ms - dfu_pending_since_ms) < kSupervisorDfuSuppressMaxMs;
+
+    if (!supervisor_stopping &&
+        !dfu_suppress &&
+        static_cast<uint32_t>(wake_ms - supervisor_boot_ms) >= kSupervisorBootGraceMs) {
+      if (static_cast<uint32_t>(wake_ms - last_uros_hb_ms) >= kSupervisorTimeoutMs) {
+        supervisor_stalled_task = "micro_ros";
+      } else if (static_cast<uint32_t>(wake_ms - last_neck_hb_ms) >= kSupervisorTimeoutMs) {
+        supervisor_stalled_task = "neck_servo";
+      }
+      if (supervisor_stalled_task != nullptr) {
+        g_supervisor_stop_latched.store(true, std::memory_order_release);
+        supervisor_stopping = true;
+        supervisor_stop_start_ms = wake_ms;
+        // 阶段 1：先对在线带载电机下发阻尼软停并向颈部请求急停（不立即硬切）。
+        motor_control_soft_stop_all(g_motor_control, wake_ms);
+        neck_task_request_stop_all();
+        if (!motor_control_any_policy_enabled(g_motor_control)) {
+          motor_control_stop_all(g_motor_control, wake_ms);
+          supervisor_disable_sent = true;
+          supervisor_disable_sent_ms = wake_ms;
+        }
+      }
+    }
+    if (supervisor_stopping) {
+      // 阶段 2：软停阻尼满 120ms 后强制下发 P0 失能帧并撤销全部授权。
+      if (!supervisor_disable_sent &&
+          static_cast<uint32_t>(wake_ms - supervisor_stop_start_ms) >=
+              kSupervisorSoftStopDwellMs) {
+        motor_control_stop_all(g_motor_control, wake_ms);
+        supervisor_disable_sent = true;
+        supervisor_disable_sent_ms = wake_ms;
+      }
+    }
     // 1ms 服务：有界 RX → 内核运行时服务 → SYNC → 待发帧路由。
-    can_bsp_poll_can4(millis());
+    can_bsp_poll_can4(wake_ms);
     drain_rx_rings();
     const uint32_t now_ms = millis(); // 以完成 RX 后的实际时间判断授权到期
-    const bool clock_valid = time_clock_valid();
-    taskENTER_CRITICAL();
-    (void)agent_gate_service(&g_agent_gate,
-        &g_control_mailbox, g_motor_control, now_ms,
-        clock_valid && g_clock_requested);
-    agent_gate_admit_command(&g_agent_gate, &g_control_mailbox, g_motor_control, now_ms);
-    taskEXIT_CRITICAL();
-    // 配置周期的控制边界：按 millis 差触发，不补发过期边界。
-    if ((uint32_t)(now_ms - last_control_ms) >=
-        FIRMWARE_MOTOR_COMMAND_PERIOD_MS) {
-      last_control_ms = now_ms;
+    const uint32_t ctrl_period = firmware_runtime_motor_command_period_ms();
+    if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
+      last_control_ms += ctrl_period;
+      if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
+        last_control_ms = wake_ms;
+      }
       control_boundary(now_ms);
+    } else {
+      const bool clock_valid = time_clock_valid();
+      taskENTER_CRITICAL();
+      agent_gate_pop_service_actions(&g_agent_gate, &g_control_mailbox,
+          now_ms, clock_valid && g_clock_requested, true, &g_gate_actions);
+      taskEXIT_CRITICAL();
+      (void)agent_gate_execute_actions(&g_gate_actions, g_motor_control, now_ms, nullptr);
     }
 
     // Consume an already queued, fresh replacement at this same boundary
@@ -623,6 +876,40 @@ static void motor_rt_task_fn(void *pv_parameters) {
     route_kernel_tx();
     // 1ms 服务：每总线 P0/P1/P2 出队并提交硬件。
     pump_tx_schedulers();
+
+    // 阶段 3：在完成本拍 CAN TX 泵送后再判定是否已彻底静默，防止失能帧滞留队列即复位。
+    if (supervisor_stopping && supervisor_disable_sent) {
+      bool p0_sched_empty = true;
+      for (uint8_t bus = 0U; bus < CAN_TX_BUS_COUNT; ++bus) {
+        const can_tx_scheduler_t *sched = can_bsp_tx_scheduler(bus);
+        if (sched != nullptr && sched->p0.count > 0U) {
+          p0_sched_empty = false;
+          break;
+        }
+      }
+      const uint32_t post_now = millis();
+      const bool can_quiescent = motor_control_is_safely_quiescent(g_motor_control) &&
+          p0_sched_empty &&
+          static_cast<uint32_t>(post_now - supervisor_disable_sent_ms) >=
+              kSupervisorDisableFlushMs;
+      const bool all_quiescent = can_quiescent && neck_task_is_safe_for_dfu();
+      if (all_quiescent ||
+          static_cast<uint32_t>(post_now - supervisor_stop_start_ms) >=
+              kSupervisorSafeStopCapMs) {
+        firmware_fault_record_and_reset(
+            BOOT_FAULT_HEARTBEAT_TIMEOUT, 0U, supervisor_stalled_task);
+      }
+    }
+
+    const uint32_t exec_cycles = (uint32_t)(DWT->CYCCNT - cycle_start_cyccnt);
+    const uint32_t exec_us = exec_cycles / kDwtCyclesPerUs;
+    g_motor_rt_dwt_diag.last_exec_cycles = exec_cycles;
+    g_motor_rt_dwt_diag.last_exec_us = exec_us;
+    if (exec_cycles > g_motor_rt_dwt_diag.max_exec_cycles) {
+      g_motor_rt_dwt_diag.max_exec_cycles = exec_cycles;
+      g_motor_rt_dwt_diag.max_exec_us = exec_us;
+    }
+    g_motor_rt_dwt_diag.samples = g_motor_rt_dwt_diag.samples + 1U;
   }
 }
 
@@ -638,15 +925,17 @@ bool motor_rt_task_start(void) {
       motor_protocol_adapter_registry(&adapter_count);
   motor_control_init(g_motor_control, adapters, adapter_count);
   g_stored_params = storage_boot_params(&g_stored_count);
-  // 型号绑定不需要注入：内核在发现建档/重连时向设备读自报身份并查型号
-  // 目录（协议 adapter 的 READ_IDENTITY 事务），无身份读对象的协议回退到
-  // "协议内唯一型号"。表外设备保持未绑定不可控。
-  // IWDG 先于任务创建就绪：首拍即开始喂狗，任务创建后 500ms 内必有第一次
-  // 喂狗。复位后果是回到 WAIT_AGENT + 授权清零的初始态（安全侧）。
-  watchdog_start();
+  g_stored_revision = storage_boot_params_revision();
 
-  if (xTaskCreate(motor_rt_task_fn, "motor_rt", kMotorRtTaskStack, nullptr,
-      kMotorRtTaskPrio, &g_task_handle) != pdPASS) {
+  vTaskSuspendAll();
+  g_task_handle = xTaskCreateStatic(motor_rt_task_fn, "motor_rt",
+      kMotorRtTaskStack, nullptr, kMotorRtTaskPrio,
+      g_motor_rt_task_stack, &g_motor_rt_task_tcb);
+  if (g_task_handle != nullptr) {
+    ram_d1_heap_forbid_task(g_task_handle);
+  }
+  (void)xTaskResumeAll();
+  if (g_task_handle == nullptr) {
     // 任务创建失败是致命配置错误：停在这里，禁止系统带残缺实时层运行。
     Error_Handler();
     return false;

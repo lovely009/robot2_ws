@@ -44,6 +44,6 @@ export function collectModelJoints(robot: any) {
     });
   }
   store.modelJoints = out;
-  markDirty(DIRTY.TF);
+  markDirty(DIRTY.TF, DIRTY.MODEL, DIRTY.STATUS);
   return out;
 }

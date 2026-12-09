@@ -35,6 +35,9 @@ typedef struct {
   uint32_t last_motion_rx_tick_ms; // 最近有效运动反馈（state_age）
   uint32_t last_commanded_tick_ms; // 最近 MIT/使能/配置帧（非自主心跳协议的
                                    // OFFLINE 判定输入）
+  uint32_t soft_stop_started_tick_ms; // 进入 SAFE_STOP 时刻（超时升级 DISABLE）
+  bool has_motion_rx;
+  bool has_commanded;
 
   bool has_target;
   bool fresh_target_pending; // admitted at 1ms, emitted only at the 200Hz boundary
@@ -75,6 +78,8 @@ typedef struct {
   // 逐电机运动授权（ARD §36/§10.4）：故障、离线、撤权或 SET_ENABLE(false)
   // 会清除此位，恢复必须显式 SET_ENABLE(true)，不得由新快照自动复立。
   bool motion_authorized;
+  // 逐电机新快照门禁：单轴离线/重连只置本轴此位，不冻结其余健康轴。
+  bool require_new_snapshot;
 
   // 最近一次受理的 SET_POLICY 代数。「未武装 → 武装」要求代数严格前进，
   // 用于挡住「周期重发同一条策略」在故障后把电机自动重新武装。
@@ -86,6 +91,8 @@ typedef struct {
   bool p0_pending;
   uint8_t p0_kind; // 0=无，1=软停，2=失能，3=使能（见 motor_control_internal.h）
   uint8_t last_p0_kind; // 最近生成的 P0 帧类别：下游重入队失败转挂起的依据
+  bool p0_retry_frame_valid;
+  motor_protocol_tx_frame_t p0_retry_frame;
 
   motor_protocol_measured_state_t measured;
   bool has_measured;
@@ -97,6 +104,7 @@ typedef struct {
   uint32_t limit_flags;
   uint32_t protocol_error_count;
   uint16_t last_failure_reason;
+  uint8_t over_temp_samples;
 
   // 设备侧参数影子（CERB）：当前生效的四个限值 + 来源。写事务核验值、
   // REFRESH 回读值、Flash 记录、型号标定都往这里落，limits_source 标明是
@@ -160,11 +168,13 @@ typedef struct {
   // 配置事务（每电机至多一个未决；新请求 BUSY——ARD §20.3）。
   bool tx_active;
   bool tx_awaiting;
+  bool tx_dwelling;
   uint32_t tx_request_id;
   motor_protocol_config_kind_t tx_kind;
   motor_protocol_config_request_t tx_request; // 事务全程持有请求副本
   uint8_t tx_stage;
   uint8_t tx_retries;
+  uint16_t tx_node_override; // SET_NODE_ID 阶段 0 已切新号时，阶段 1 读回使用新节点号
   uint32_t tx_deadline_tick_ms;
   // 本事务各阶段实际编码出的设备端原值（写阶段发出时登记）。写事务成功
   // 收尾时用它同步固件记录——记录必须与设备里真正存的原值同口径。
@@ -221,6 +231,12 @@ struct motor_control_context {
   // 事件序号分配器：每 push 一条 +1（回绕安全，消费者只比相邻差值）。
   uint32_t event_seq;
 
+  // 独占配置事务完成槽（由 watch 注册目标 request_id，不被其他 policy/自动归一事件覆写）。
+  uint32_t watched_config_request_id;
+  bool watched_config_done;
+  uint16_t watched_config_motor_id;
+  uint16_t watched_config_reason;
+
   // 诊断计数（ARD §32）。
   uint32_t rx_frame_count;
   uint32_t unknown_frame_count;
@@ -228,7 +244,17 @@ struct motor_control_context {
   uint32_t snapshot_accepted_count;
   uint32_t snapshot_rejected_count;
   uint32_t config_rejected_count;
+
+  // 参数视图与拓扑修订号（原子写/读），替代 param_bridge 200Hz 全量拷贝哈希。
+  uint32_t param_revision;
 };
+
+static inline void motor_control_bump_param_revision(
+    motor_control_context_t *ctx) {
+  if (ctx != NULL) {
+    __atomic_fetch_add(&ctx->param_revision, 1U, __ATOMIC_RELEASE);
+  }
+}
 
 // 表项索引（tx_slot 的取值来源）：依赖"表项只增不减"不变量（见
 // context entries 注释）。P1 latest-wins 槽位与 P0 回告重入队
@@ -243,8 +269,11 @@ static inline size_t motor_control_entry_index(
 // dev_init 状态机、上电回读与 device_param_report 仍生效。
 static inline bool motor_control_dev_params_allow_motion(
     const motor_control_entry_t *entry) {
-  return entry != NULL && motor_protocol_adapter_allows_motion(entry->adapter,
-      entry->dev_raw_present, entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX]);
+  if (entry == NULL) {
+    return false;
+  }
+  return motor_protocol_adapter_allows_motion_slots(
+      entry->adapter, entry->dev_raw_present, entry->dev_raw);
 }
 
 // 顺序确定化选择器：取下一个「未输出且 motor_id 最小」表项并在 taken
@@ -289,6 +318,17 @@ bool motor_control_send_p0(motor_control_context_t *ctx,
 // 全局键查找（线性扫描：40 台规模 + 64 容量下足够，确定性优于哈希）。
 motor_control_entry_t *motor_control_find_entry(motor_control_context_t *ctx,
     uint16_t motor_id);
+
+// 统一清除表项运动目标与待发送标志（停机/失能/软停/撤权/离线/故障/冲突/重连共用）。
+static inline void motor_control_clear_motion_intent(
+    motor_control_entry_t *entry) {
+  if (entry == NULL) {
+    return;
+  }
+  entry->has_target = false;
+  entry->has_prev_target = false;
+  entry->fresh_target_pending = false;
+}
 
 // 撤销运动授权的统一安全路径（断链 / 撤权 / 100ms 超时共用）：
 // 对所有已使能电机发协议级停机/失能（P0），清目标与使能状态，
@@ -338,6 +378,40 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
 // 避免上层请求悬挂；身份读取不判成败也不回事件，待表项回到可绑定态重发。
 void motor_control_abort_tx(motor_control_context_t *ctx,
     motor_control_entry_t *entry, uint32_t now_ms);
+
+static inline bool motor_control_tick_elapsed(
+    uint32_t now, uint32_t then, uint32_t threshold) {
+  return (int32_t)(now - then) >= (int32_t)threshold;
+}
+
+static inline uint32_t motor_control_signed_age_ms(
+    uint32_t now_ms, uint32_t then_ms) {
+  const int32_t age = (int32_t)(now_ms - then_ms);
+  return age > 0 ? (uint32_t)age : 0U;
+}
+
+const motor_protocol_model_profile_t *motor_control_effective_profile(
+    const motor_control_entry_t *entry,
+    motor_protocol_model_profile_t *scratch);
+bool motor_control_entry_motion_feedback_fresh(
+    const motor_control_entry_t *entry, uint32_t now_ms);
+bool motor_control_entry_target_eligible(const motor_control_entry_t *entry);
+bool motor_control_entry_may_move(const motor_control_context_t *ctx,
+    const motor_control_entry_t *entry, uint32_t now_ms);
+bool motor_control_snapshot_contains(
+    const motor_control_command_snapshot_t *snapshot,
+    uint16_t motor_id, const motor_control_snapshot_target_t **out);
+bool motor_control_entry_push_enable_hold(motor_control_context_t *ctx,
+    motor_control_entry_t *entry, size_t index, uint32_t now_ms);
+void motor_control_entry_interpolated_state(const motor_control_entry_t *entry,
+    uint32_t now_ms, float *pos_out, float *vel_out);
+bool motor_control_entry_push_mit(motor_control_context_t *ctx,
+    motor_control_entry_t *entry, size_t index,
+    uint32_t now_ms, bool supersede_p0);
+void motor_control_entry_emit_target(motor_control_context_t *ctx,
+    motor_control_entry_t *entry, size_t index,
+    const motor_control_command_snapshot_t *snapshot,
+    uint32_t now_ms, bool supersede_p0);
 
 #ifdef __cplusplus
 }

@@ -13,7 +13,7 @@
 
 #include <yaml-cpp/yaml.h>
 
-#include "can_bridge_msgs/msg/motor_command_target.hpp"
+#include "firmware_msgs/msg/motor_command_target.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "pluginlib/class_list_macros.hpp"
 #include "rclcpp/executors.hpp"
@@ -25,8 +25,16 @@ constexpr std::size_t kMotorMax = 48;
 constexpr uint16_t kIdMax = 64;
 constexpr auto kMotionFresh = std::chrono::milliseconds(100);
 constexpr auto kControlFresh = std::chrono::milliseconds(300);
+constexpr auto kNeckFresh = std::chrono::milliseconds(300);
 constexpr auto kClockFutureTolerance = std::chrono::milliseconds(20);
+constexpr double kNeckRawCenter = 2048.0;
+constexpr double kNeckCurrentToNm = 0.0065;
 using Clock = std::chrono::steady_clock;
+
+inline double neck_raw_per_rad() {
+  static const double kScale = 4096.0 / (2.0 * std::acos(-1.0));
+  return kScale;
+}
 
 bool newer(uint32_t sequence, uint32_t previous) {
   return static_cast<int32_t>(sequence - previous) > 0;
@@ -83,16 +91,16 @@ double normalize_boundary_roundoff(double value, const std::optional<double> &lo
 }
 
 bool healthy_motion_source(uint8_t source) {
-  return source == can_bridge_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_NONE ||
-         source == can_bridge_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
+  return source == firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_NONE ||
+         source == firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
 }
 
 bool healthy_execution(uint8_t state) {
-  return state == can_bridge_msgs::msg::MotorControlState::EXECUTION_IDLE ||
-         state == can_bridge_msgs::msg::MotorControlState::EXECUTION_HOLDING ||
-         state == can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND ||
-         state == can_bridge_msgs::msg::MotorControlState::EXECUTION_SOFT_STOP ||
-         state == can_bridge_msgs::msg::MotorControlState::EXECUTION_ENABLING;
+  return state == firmware_msgs::msg::MotorState::EXECUTION_IDLE ||
+         state == firmware_msgs::msg::MotorState::EXECUTION_HOLDING ||
+         state == firmware_msgs::msg::MotorState::EXECUTION_COMMAND ||
+         state == firmware_msgs::msg::MotorState::EXECUTION_SOFT_STOP ||
+         state == firmware_msgs::msg::MotorState::EXECUTION_ENABLING;
 }
 
 std::string joined(const std::vector<std::string> &names) {
@@ -113,6 +121,7 @@ bool MicroRosSystem::load_model(const std::string &path, std::string &error) {
     return false;
   }
   gravity_excluded_motor_ids_.clear();
+  motor_id_to_neck_servo_.fill(0U);
   try {
     const auto transmissions = info_.hardware_parameters.find("transmissions_file");
     model_ = std::make_unique<robot_transmission::Model>(robot_transmission::Model::load(
@@ -140,6 +149,35 @@ bool MicroRosSystem::load_model(const std::string &path, std::string &error) {
           return false;
         }
         gravity_excluded_motor_ids_.insert(static_cast<uint16_t>(parsed));
+      }
+    }
+    const auto motors = hardware["motors"];
+    std::set<uint8_t> seen_neck_servos;
+    if (motors && motors.IsMap()) {
+      for (const auto &entry : motors) {
+        const auto servo_node = entry.second["neck_servo_id"];
+        if (!servo_node || servo_node.IsNull()) {
+          continue;
+        }
+        if (!servo_node.IsScalar()) {
+          error = "neck_servo_id must be integer 1..8";
+          return false;
+        }
+        const std::string raw = servo_node.Scalar();
+        char *end = nullptr;
+        errno = 0;
+        const long servo_id = std::strtol(raw.c_str(), &end, 10);
+        if (raw.empty() || errno != 0 || end != raw.c_str() + raw.size() ||
+            servo_id < 1 || servo_id > 8) {
+          error = "neck_servo_id out of range 1..8: " + raw;
+          return false;
+        }
+        const int motor_id = entry.second["id"].as<int>();
+        if (!seen_neck_servos.insert(static_cast<uint8_t>(servo_id)).second) {
+          error = "duplicate neck_servo_id: " + raw;
+          return false;
+        }
+        motor_id_to_neck_servo_[motor_id] = static_cast<uint8_t>(servo_id);
       }
     }
     return true;
@@ -178,7 +216,16 @@ bool MicroRosSystem::build_interface_mapping(std::string &error) {
     return false;
   }
   const auto &ids = model_->actuator_ids();
-  for (const auto &name : actuators) {
+  motor_id_to_actuator_idx_.fill(-1);
+  neck_servo_to_actuator_idx_.fill(-1);
+  expected_ids_.clear();
+  expected_can_ids_.clear();
+  expected_neck_mask_ = 0U;
+  has_neck_actuators_ = false;
+  actuator_idx_to_motor_id_.clear();
+  actuator_idx_to_motor_id_.reserve(actuators.size());
+  for (std::size_t ai = 0; ai < actuators.size(); ++ai) {
+    const auto &name = actuators[ai];
     const auto id = static_cast<uint16_t>(ids.at(name));
     if (id == 0U || id > kIdMax) {
       error = "configured actuator id outside 1..64: " + name;
@@ -187,6 +234,16 @@ bool MicroRosSystem::build_interface_mapping(std::string &error) {
     if (!id_to_actuator_.emplace(id, name).second || !expected_ids_.insert(id).second) {
       error = "configured actuator motor_id is duplicated: " + std::to_string(id);
       return false;
+    }
+    motor_id_to_actuator_idx_[id] = static_cast<int>(ai);
+    actuator_idx_to_motor_id_.push_back(id);
+    const uint8_t servo_id = motor_id_to_neck_servo_[id];
+    if (servo_id != 0U) {
+      neck_servo_to_actuator_idx_[servo_id - 1U] = static_cast<int>(ai);
+      expected_neck_mask_ |= static_cast<uint8_t>(1U << (servo_id - 1U));
+      has_neck_actuators_ = true;
+    } else {
+      expected_can_ids_.insert(id);
     }
   }
 
@@ -314,6 +371,40 @@ bool MicroRosSystem::build_interface_mapping(std::string &error) {
       }
     }
   }
+  model_joint_to_hw_idx_.resize(model_joints.size());
+  hw_joint_to_model_idx_.resize(info_.joints.size());
+  for (std::size_t mi = 0; mi < model_joints.size(); ++mi) {
+    const auto hw_idx = joint_indices_.at(model_joints[mi]);
+    model_joint_to_hw_idx_[mi] = hw_idx;
+    hw_joint_to_model_idx_[hw_idx] = mi;
+  }
+  group_is_neck_.assign(model_->group_count(), 0U);
+  for (std::size_t gi = 0; gi < model_->group_count(); ++gi) {
+    bool any_neck = false;
+    bool any_can = false;
+    for (const std::size_t ai : model_->group_actuator_indices(gi)) {
+      const uint16_t mid = actuator_idx_to_motor_id_[ai];
+      if (motor_id_to_neck_servo_[mid] != 0U) {
+        any_neck = true;
+      } else {
+        any_can = true;
+      }
+    }
+    if (any_neck && any_can) {
+      error = "transmission group mixes CAN and neck servo actuators: " + model_->groups()[gi].name;
+      return false;
+    }
+    group_is_neck_[gi] = any_neck ? 1U : 0U;
+  }
+  rt_actuators_in_.resize(actuators.size());
+  rt_actuators_out_.resize(actuators.size());
+  rt_actuator_present_.assign(actuators.size(), 0U);
+  rt_motor_enabled_.assign(actuators.size(), 0U);
+  rt_joints_in_.resize(model_joints.size());
+  rt_joints_out_.resize(model_joints.size());
+  rt_measured_positions_.resize(model_joints.size());
+  rt_effort_claimed_.assign(info_.joints.size(), 0U);
+  rt_command_msg_.targets.reserve(actuators.size());
   return true;
 }
 
@@ -390,12 +481,20 @@ MicroRosSystem::on_init(const hardware_interface::HardwareInfo &info) {
         recovery_max_.assign(info_.joints.size(), invalid);
         return result;
       });
-    command_pub_ = node_->create_publisher<Command>("/motor/command",
-      rclcpp::QoS(1).reliable());
-    motion_sub_ = node_->create_subscription<Motion>("/motor/motion",
-      rclcpp::QoS(1).best_effort(), [this](Motion::SharedPtr message) { on_motion(message); });
-    control_sub_ = node_->create_subscription<Control>("/motor/state",
-      rclcpp::QoS(1).best_effort(), [this](Control::SharedPtr message) { on_control(message); });
+    if (!expected_can_ids_.empty()) {
+      command_pub_ = node_->create_publisher<Command>("/motor/command",
+        rclcpp::QoS(1).reliable());
+      motion_sub_ = node_->create_subscription<Motion>("/motor/motion",
+        rclcpp::QoS(1).best_effort(), [this](Motion::SharedPtr message) { on_motion(message); });
+      control_sub_ = node_->create_subscription<Control>("/motor/state",
+        rclcpp::QoS(1).best_effort(), [this](Control::SharedPtr message) { on_control(message); });
+    }
+    if (has_neck_actuators_) {
+      neck_command_pub_ = node_->create_publisher<NeckCommand>("/neck/command",
+        rclcpp::QoS(1).best_effort());
+      neck_state_sub_ = node_->create_subscription<NeckState>("/neck/state",
+        rclcpp::QoS(1).best_effort(), [this](NeckState::SharedPtr message) { on_neck_state(message); });
+    }
     stop_sub_ = node_->create_subscription<std_msgs::msg::Empty>("/control/stop",
       rclcpp::QoS(1).reliable(), [this](std_msgs::msg::Empty::SharedPtr) { close_writer(); });
   } catch (const std::exception &exception) {
@@ -411,7 +510,12 @@ MicroRosSystem::on_init(const hardware_interface::HardwareInfo &info) {
   command_effort_.assign(info_.joints.size(), 0.0);
   recovery_min_.assign(info_.joints.size(), unlimited);
   recovery_max_.assign(info_.joints.size(), unlimited);
+  neck_servo_valid_.fill(0U);
+  prev_neck_valid_.fill(false);
+  prev_neck_pos_.fill(0.0);
+  prev_neck_stamp_ns_.fill(0ULL);
   last_mapped_motion_seq_ = 0U;
+  last_mapped_neck_seq_ = 0U;
   last_mapping_complete_ = false;
   return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -495,6 +599,7 @@ bool MicroRosSystem::fail(std::string error) {
   faulted_ = true;
   armed_ = false;
   last_mapped_motion_seq_ = 0U;
+  last_mapped_neck_seq_ = 0U;
   last_mapping_complete_ = false;
   // 广播器可能继续发布，不能把故障前的测量重新标成新反馈。
   const auto invalid = std::numeric_limits<double>::quiet_NaN();
@@ -509,6 +614,9 @@ bool MicroRosSystem::fail(std::string error) {
 }
 
 void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
+  if (expected_can_ids_.empty()) {
+    return;
+  }
   motion_valid_ = false;
   latest_motion_.reset();
   if (!message || message->seq == 0U || message->states.size() > kIdMax) {
@@ -528,7 +636,7 @@ void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
       fail("invalid or duplicate motion motor id");
       return;
     }
-    if (!expected_ids_.count(state.motor_id)) {
+    if (!expected_can_ids_.count(state.motor_id)) {
       continue;
     }
     if (!healthy_motion_source(state.target_source)) {
@@ -544,7 +652,7 @@ void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
       return;
     }
   }
-  if (!std::includes(seen.begin(), seen.end(), expected_ids_.begin(), expected_ids_.end())) {
+  if (!std::includes(seen.begin(), seen.end(), expected_can_ids_.begin(), expected_can_ids_.end())) {
     fail("motion snapshot misses configured actuator");
     return;
   }
@@ -562,7 +670,7 @@ void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
   // 桥已累计部分源延迟；保守再次计入以覆盖桥到本回调的排队时间。
   const uint64_t source_delay_ms = (delay_ns + 999999U) / 1000000U;
   for (const auto &state : message->states) {
-    if (expected_ids_.count(state.motor_id) &&
+    if (expected_can_ids_.count(state.motor_id) &&
         static_cast<uint64_t>(state.state_age_ms) + source_delay_ms > kMotionFresh.count()) {
       if (active_ && writer_enabled_) {
         fail("motion snapshot is stale (motor_id=" + std::to_string(state.motor_id) +
@@ -580,7 +688,7 @@ void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
   latest_motion_ = *message;
   auto &states = latest_motion_->states;
   states.erase(std::remove_if(states.begin(), states.end(), [this](const auto &state) {
-    return !expected_ids_.count(state.motor_id);
+    return !expected_can_ids_.count(state.motor_id);
   }), states.end());
   motion_received_ = now;
   motion_source_delay_ms_ = source_delay_ms;
@@ -588,31 +696,34 @@ void MicroRosSystem::on_motion(const Motion::SharedPtr message) {
 }
 
 void MicroRosSystem::on_control(const Control::SharedPtr message) {
+  if (expected_can_ids_.empty()) {
+    return;
+  }
   control_valid_ = false;
   latest_control_.reset();
   const uint64_t control_stamp_ns = message ? stamp_to_ns(message->header.stamp) : 0U;
   if (!message || message->schema_version != Control::SCHEMA_VERSION ||
       message->session_id == 0U || message->sequence == 0U || control_stamp_ns == 0U ||
-      message->control_states.size() > kIdMax) {
+      message->motors.size() > kIdMax) {
     fail("invalid control snapshot header/coverage");
     return;
   }
   std::set<uint16_t> seen;
-  for (const auto &state : message->control_states) {
+  for (const auto &state : message->motors) {
     if (state.motor_id == 0U || state.motor_id > kIdMax ||
         !seen.insert(state.motor_id).second) {
       fail("invalid or duplicate control motor id");
       return;
     }
-    if (expected_ids_.count(state.motor_id) &&
+    if (expected_can_ids_.count(state.motor_id) &&
         (state.unified_fault_code != 0U || state.vendor_fault_code != 0U ||
          state.control_lifecycle ==
-           can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ERROR_PROCESSING)) {
+           firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ERROR_PROCESSING)) {
       fail("configured motor reports a current fault");
       return;
     }
   }
-  if (!std::includes(seen.begin(), seen.end(), expected_ids_.begin(), expected_ids_.end())) {
+  if (!std::includes(seen.begin(), seen.end(), expected_can_ids_.begin(), expected_can_ids_.end())) {
     fail("control snapshot misses configured actuator");
     return;
   }
@@ -640,15 +751,99 @@ void MicroRosSystem::on_control(const Control::SharedPtr message) {
   }
   control_seq_ = message->sequence;
   latest_control_ = *message;
-  auto &states = latest_control_->control_states;
+  auto &states = latest_control_->motors;
   states.erase(std::remove_if(states.begin(), states.end(), [this](const auto &state) {
-    return !expected_ids_.count(state.motor_id);
+    return !expected_can_ids_.count(state.motor_id);
   }), states.end());
   control_received_ = now;
   control_valid_ = true;
 }
 
+void MicroRosSystem::on_neck_state(const NeckState::SharedPtr message) {
+  if (!has_neck_actuators_ || !message || message->sequence == 0U) {
+    return;
+  }
+  const uint64_t neck_stamp_ns = stamp_to_ns(message->header.stamp);
+  const auto now = Clock::now();
+  if (!source_stamp_ok(neck_stamp_ns, now, kNeckFresh, now)) {
+    return;
+  }
+  if (control_session_ != 0U && message->session_id != 0U &&
+      message->session_id != control_session_) {
+    return;
+  }
+  if (expected_can_ids_.empty() && control_session_ == 0U && message->session_id != 0U) {
+    control_session_ = message->session_id;
+    session_time_floor_ns_ = neck_stamp_ns;
+  }
+  if (message->session_id != last_neck_session_) {
+    last_neck_session_ = message->session_id;
+    neck_seq_ = 0U;
+    prev_neck_valid_.fill(false);
+  } else if (neck_seq_ != 0U && !newer(message->sequence, neck_seq_)) {
+    return;
+  }
+  neck_seq_ = message->sequence;
+  const double raw_per_rad = neck_raw_per_rad();
+  for (std::size_t k = 0U; k < 8U; ++k) {
+    const bool valid = (((message->position_valid_mask >> k) & 1U) != 0U) &&
+      message->position_age_ms[k] <= 300U;
+    if (!valid) {
+      neck_servo_valid_[k] = 0U;
+      continue;
+    }
+    const double pos_rad =
+      (static_cast<double>(message->position_raw[k]) - kNeckRawCenter) / raw_per_rad;
+    double vel_rad_s = neck_actuators_cache_[k].velocity;
+    if (prev_neck_valid_[k] && neck_stamp_ns > prev_neck_stamp_ns_[k]) {
+      const double dt_s =
+        static_cast<double>(neck_stamp_ns - prev_neck_stamp_ns_[k]) * 1e-9;
+      if (dt_s >= 0.005 && dt_s <= 0.25) {
+        vel_rad_s = (pos_rad - prev_neck_pos_[k]) / dt_s;
+        prev_neck_pos_[k] = pos_rad;
+        prev_neck_stamp_ns_[k] = neck_stamp_ns;
+      } else if (dt_s > 0.25) {
+        vel_rad_s = 0.0;
+        prev_neck_pos_[k] = pos_rad;
+        prev_neck_stamp_ns_[k] = neck_stamp_ns;
+      }
+    } else {
+      vel_rad_s = 0.0;
+      prev_neck_pos_[k] = pos_rad;
+      prev_neck_stamp_ns_[k] = neck_stamp_ns;
+      prev_neck_valid_[k] = true;
+    }
+    const double eff_nm = (((message->current_valid_mask >> k) & 1U) != 0U)
+      ? (static_cast<double>(message->current_raw[k]) * kNeckCurrentToNm)
+      : 0.0;
+    neck_actuators_cache_[k] = robot_transmission::Axis(pos_rad, vel_rad_s, eff_nm);
+    neck_servo_valid_[k] = 1U;
+  }
+  latest_neck_state_ = *message;
+  neck_received_ = now;
+  neck_valid_ = true;
+}
+
+bool MicroRosSystem::neck_current(const TimePoint &now) const {
+  if (!has_neck_actuators_ || !neck_valid_ || !latest_neck_state_) {
+    return false;
+  }
+  if (control_session_ != 0U && latest_neck_state_->session_id != 0U &&
+      latest_neck_state_->session_id != control_session_) {
+    return false;
+  }
+  const uint64_t neck_stamp_ns = stamp_to_ns(latest_neck_state_->header.stamp);
+  return source_stamp_ok(neck_stamp_ns, neck_received_, kNeckFresh, now);
+}
+
 bool MicroRosSystem::motion_current(const TimePoint &now, bool latch, std::string &error) {
+  if (expected_can_ids_.empty()) {
+    if (!neck_current(now)) {
+      error = "fresh neck telemetry is unavailable";
+      return latch ? fail(error) : false;
+    }
+    return true;
+  }
   if (!motion_valid_ || !latest_motion_) {
     error = "fresh complete motion feedback is unavailable";
     return latch ? fail(error) : false;
@@ -676,6 +871,13 @@ bool MicroRosSystem::motion_current(const TimePoint &now, bool latch, std::strin
 }
 
 bool MicroRosSystem::control_current(const TimePoint &now, bool latch, std::string &error) {
+  if (expected_can_ids_.empty()) {
+    if (!neck_current(now)) {
+      error = "fresh neck state is unavailable";
+      return latch ? fail(error) : false;
+    }
+    return true;
+  }
   if (!control_valid_ || !latest_control_) {
     error = "control stream snapshot is unavailable";
     return latch ? fail(error) : false;
@@ -692,34 +894,40 @@ bool MicroRosSystem::control_current(const TimePoint &now, bool latch, std::stri
 }
 
 bool MicroRosSystem::controls_armed(const TimePoint &now, std::string &error) const {
-  static_cast<void>(now);
-  if (!latest_control_) {
-    return false;
-  }
-  bool enabled = false;
-  for (const auto &state : latest_control_->control_states) {
-    if (!state.policy_enabled) {
-      continue;
-    }
-    enabled = true;
-    if (!state.online ||
-        state.control_lifecycle != can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE ||
-        !healthy_execution(state.execution_state) ||
-        state.unified_fault_code != 0U || state.vendor_fault_code != 0U) {
-      error = "enabled motor lacks ACTIVE, healthy policy (motor_id=" +
-              std::to_string(state.motor_id) +
-              ", online=" + std::to_string(state.online ? 1 : 0) +
-              ", lifecycle=" + std::to_string(state.control_lifecycle) +
-              ", exec=" + std::to_string(state.execution_state) +
-              ", ufault=" + std::to_string(state.unified_fault_code) +
-              ", vfault=" + std::to_string(state.vendor_fault_code) + ")";
+  bool can_enabled = false;
+  if (!expected_can_ids_.empty()) {
+    if (!latest_control_) {
       return false;
     }
+    for (const auto &state : latest_control_->motors) {
+      if (!state.policy_enabled) {
+        continue;
+      }
+      can_enabled = true;
+      if (!state.online ||
+          state.control_lifecycle != firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE ||
+          !healthy_execution(state.execution_state) ||
+          state.unified_fault_code != 0U || state.vendor_fault_code != 0U) {
+        error = "enabled motor lacks ACTIVE, healthy policy (motor_id=" +
+                std::to_string(state.motor_id) +
+                ", online=" + std::to_string(state.online ? 1 : 0) +
+                ", lifecycle=" + std::to_string(state.control_lifecycle) +
+                ", exec=" + std::to_string(state.execution_state) +
+                ", ufault=" + std::to_string(state.unified_fault_code) +
+                ", vfault=" + std::to_string(state.vendor_fault_code) + ")";
+        return false;
+      }
+    }
   }
-  if (!enabled) {
+  const bool neck_armed = has_neck_actuators_ && neck_current(now) &&
+    latest_neck_state_->startup_state == NeckState::STARTUP_READY &&
+    !latest_neck_state_->fault_latched &&
+    (latest_neck_state_->enabled_mask & expected_neck_mask_) != 0U;
+  if (!can_enabled && !neck_armed) {
     error = "no configured motor has an enabled policy";
+    return false;
   }
-  return enabled;
+  return true;
 }
 
 bool MicroRosSystem::update_states(const TimePoint &now, bool latch, std::string &error,
@@ -727,83 +935,97 @@ bool MicroRosSystem::update_states(const TimePoint &now, bool latch, std::string
   if (!motion_current(now, latch, error)) {
     return false;
   }
-  if (last_mapped_motion_seq_ != 0U && latest_motion_->seq == last_mapped_motion_seq_ &&
+  const uint32_t cur_neck_seq = neck_current(now) ? latest_neck_state_->sequence : 0U;
+  const uint32_t cur_motion_seq = (!expected_can_ids_.empty() && latest_motion_) ? latest_motion_->seq : 0U;
+  if ((expected_can_ids_.empty() || (last_mapped_motion_seq_ != 0U && cur_motion_seq == last_mapped_motion_seq_)) &&
+      (!has_neck_actuators_ || cur_neck_seq == last_mapped_neck_seq_) &&
       (last_mapping_complete_ || allow_partial_mapping)) {
     return true;
   }
-  robot_transmission::AxisMap actuators;
-  for (const auto &[id, name] : id_to_actuator_) {
-    const auto found = std::find_if(latest_motion_->states.begin(), latest_motion_->states.end(),
-      [id](const auto &state) { return state.motor_id == id; });
-    if (found == latest_motion_->states.end()) {
-      error = "motion snapshot misses configured actuator";
-      return latch ? fail(error) : false;
+  std::fill(rt_actuator_present_.begin(), rt_actuator_present_.end(), 0U);
+  if (!expected_can_ids_.empty() && latest_motion_) {
+    for (const auto &state : latest_motion_->states) {
+      if (state.motor_id > 0U && state.motor_id <= kIdMax && expected_can_ids_.count(state.motor_id)) {
+        const int ai = motor_id_to_actuator_idx_[state.motor_id];
+        if (ai >= 0) {
+          rt_actuators_in_[static_cast<std::size_t>(ai)] =
+            robot_transmission::Axis(state.position, state.velocity, state.effort);
+          rt_actuator_present_[static_cast<std::size_t>(ai)] = 1U;
+        }
+      }
     }
-    actuators.emplace(name, robot_transmission::Axis(found->position, found->velocity, found->effort));
+    for (const uint16_t can_id : expected_can_ids_) {
+      const int ai = motor_id_to_actuator_idx_[can_id];
+      if (ai < 0 || rt_actuator_present_[static_cast<std::size_t>(ai)] == 0U) {
+        error = "motion snapshot misses configured actuator";
+        return latch ? fail(error) : false;
+      }
+    }
   }
+  const bool neck_ok_now = neck_current(now);
+  if (has_neck_actuators_ && neck_ok_now) {
+    for (std::size_t k = 0U; k < 8U; ++k) {
+      const int ai = neck_servo_to_actuator_idx_[k];
+      if (ai >= 0 && neck_servo_valid_[k] != 0U) {
+        rt_actuators_in_[static_cast<std::size_t>(ai)] = neck_actuators_cache_[k];
+        rt_actuator_present_[static_cast<std::size_t>(ai)] = 1U;
+      }
+    }
+  }
+
   const auto invalid = std::numeric_limits<double>::quiet_NaN();
   std::string mapping_error;
-  for (const auto &group : model_->groups()) {
-    robot_transmission::AxisMap group_actuators;
-    bool group_ok = true;
-    std::string group_error;
-    for (const auto &actuator_name : group.actuators) {
-      const auto it = actuators.find(actuator_name);
-      if (it == actuators.end()) {
-        group_ok = false;
-        group_error = "missing actuator " + actuator_name;
+  const auto &groups = model_->groups();
+  for (std::size_t group_idx = 0; group_idx < model_->group_count(); ++group_idx) {
+    const auto &group_joint_indices = model_->group_joint_indices(group_idx);
+    const auto &group_act_indices = model_->group_actuator_indices(group_idx);
+    const bool is_neck_group = group_idx < group_is_neck_.size() && group_is_neck_[group_idx] != 0U;
+    bool all_present = true;
+    for (const std::size_t ai : group_act_indices) {
+      if (rt_actuator_present_[ai] == 0U) {
+        all_present = false;
         break;
       }
-      group_actuators.emplace(actuator_name, it->second);
     }
-    robot_transmission::AxisMap group_joints;
+    const char *rt_err = nullptr;
+    const bool group_ok = all_present && model_->actuator_to_joint_group_rt(
+      group_idx,
+      rt_actuators_in_.data(), rt_actuators_in_.size(),
+      rt_joints_out_.data(), rt_joints_out_.size(),
+      &rt_err);
     if (group_ok) {
-      try {
-        group_joints = model_->actuator_to_joint(group_actuators);
-      } catch (const std::exception &exception) {
-        group_ok = false;
-        group_error = exception.what();
+      for (const std::size_t mi : group_joint_indices) {
+        const std::size_t hw_idx = model_joint_to_hw_idx_[mi];
+        const auto &axis = rt_joints_out_[mi];
+        position_[hw_idx] = axis.position;
+        velocity_[hw_idx] = axis.velocity;
+        effort_[hw_idx] = axis.effort;
       }
-    }
-    if (group_ok && group_joints.size() != group.joints.size()) {
-      group_ok = false;
-      group_error = "incomplete joint group output";
-    }
-    if (group_ok) {
-      for (const auto &joint_name : group.joints) {
-        const auto jt = group_joints.find(joint_name);
-        if (jt == group_joints.end() || joint_indices_.count(joint_name) == 0U ||
-            !std::isfinite(jt->second.position) || !std::isfinite(jt->second.velocity) ||
-            !std::isfinite(jt->second.effort)) {
-          group_ok = false;
-          group_error = "invalid or nonfinite joint output";
-          break;
+    } else if (is_neck_group && !expected_can_ids_.empty()) {
+      // 颈部故障/未上电隔离：保持现有或零位有限关节角，绝不拖垮 CAN 全身控制环。
+      for (const std::size_t mi : group_joint_indices) {
+        const std::size_t hw_idx = model_joint_to_hw_idx_[mi];
+        if (!std::isfinite(position_[hw_idx])) {
+          position_[hw_idx] = 0.0;
         }
-      }
-    }
-    if (group_ok) {
-      for (const auto &joint_name : group.joints) {
-        const auto index = joint_indices_.at(joint_name);
-        const auto &axis = group_joints.at(joint_name);
-        position_[index] = axis.position;
-        velocity_[index] = axis.velocity;
-        effort_[index] = axis.effort;
+        velocity_[hw_idx] = 0.0;
+        effort_[hw_idx] = 0.0;
       }
     } else {
-      for (const auto &joint_name : group.joints) {
-        const auto index_it = joint_indices_.find(joint_name);
-        if (index_it != joint_indices_.end()) {
-          position_[index_it->second] = invalid;
-          velocity_[index_it->second] = invalid;
-          effort_[index_it->second] = invalid;
-        }
+      for (const std::size_t mi : group_joint_indices) {
+        const std::size_t hw_idx = model_joint_to_hw_idx_[mi];
+        position_[hw_idx] = invalid;
+        velocity_[hw_idx] = invalid;
+        effort_[hw_idx] = invalid;
       }
       if (mapping_error.empty()) {
-        mapping_error = "transmission feedback mapping failed (" + group.name + "): " + group_error;
+        const char *reason = all_present ? (rt_err ? rt_err : "failed") : "missing neck telemetry";
+        mapping_error = "transmission feedback mapping failed (" + groups[group_idx].name + "): " + reason;
       }
     }
   }
-  last_mapped_motion_seq_ = latest_motion_->seq;
+  last_mapped_motion_seq_ = cur_motion_seq;
+  last_mapped_neck_seq_ = cur_neck_seq;
   if (mapping_error.empty()) {
     last_mapping_complete_ = true;
     return true;
@@ -875,6 +1097,10 @@ hardware_interface::return_type MicroRosSystem::perform_command_mode_switch(
     }
   }
   claimed_command_interfaces_ = std::move(next);
+  for (std::size_t index = 0; index < info_.joints.size(); ++index) {
+    rt_effort_claimed_[index] =
+      claimed_command_interfaces_.count(info_.joints[index].name + "/effort") ? 1U : 0U;
+  }
   return hardware_interface::return_type::OK;
 }
 
@@ -962,7 +1188,7 @@ bool MicroRosSystem::command_valid(std::string &error) {
         return false;
       }
     }
-    if (claimed_command_interfaces_.count(info_.joints[index].name + "/effort")) {
+    if (rt_effort_claimed_[index] != 0U) {
       const double effort = command_effort_[index];
       if (!std::isfinite(effort) || !within(effort_limits_[index].min, effort, false) ||
           !within(effort_limits_[index].max, effort, true)) {
@@ -975,69 +1201,102 @@ bool MicroRosSystem::command_valid(std::string &error) {
 }
 
 bool MicroRosSystem::publish(bool commanded, std::string &error) {
-  Command message;
-  message.header.stamp = ns_to_stamp(now_ns());
-  message.session_id = control_session_;
-  if (latest_control_ && latest_control_->lease_id != 0U) {
-    message.lease_id = latest_control_->lease_id;
-  }
-  if (++command_seq_ == 0U) {
-    ++command_seq_;
-  }
-  message.sequence = command_seq_;
+  const auto stamp = ns_to_stamp(now_ns());
   if (commanded) {
-    robot_transmission::AxisMap joints;
-    std::map<std::string,double> efforts, measured_positions;
     for (std::size_t index = 0; index < info_.joints.size(); ++index) {
-      const auto &name=info_.joints[index].name;
-      joints.emplace(name, robot_transmission::Axis(command_position_[index], command_velocity_[index]));
-      efforts.emplace(name,claimed_command_interfaces_.count(name + "/effort") ? command_effort_[index] : 0.0);
-      measured_positions.emplace(name,position_[index]);
+      const std::size_t mi = hw_joint_to_model_idx_[index];
+      const double effort = rt_effort_claimed_[index] != 0U ? command_effort_[index] : 0.0;
+      rt_joints_in_[mi] = robot_transmission::Axis(
+        command_position_[index], command_velocity_[index], effort);
+      rt_measured_positions_[mi] = position_[index];
     }
-    robot_transmission::AxisMap actuators;
-    try {
-      actuators = model_->joint_to_actuator(joints);
-      // 位置/速度取目标，力矩雅可比只取本次已校验的实测姿态。
-      const auto motor_efforts=model_->joint_effort_to_actuator(efforts,measured_positions);
-      for(auto &[name,axis]:actuators) axis.effort=motor_efforts.at(name);
-    } catch (const std::exception &exception) {
-      error = "transmission command mapping failed: " + std::string(exception.what());
+    const char *rt_err = nullptr;
+    if (!model_->joint_to_actuator_rt(
+          rt_joints_in_.data(), rt_measured_positions_.data(), rt_joints_in_.size(),
+          rt_actuators_out_.data(), rt_actuators_out_.size(), &rt_err)) {
+      error = "transmission command mapping failed: " + std::string(rt_err ? rt_err : "failed");
       return false;
     }
-    std::set<uint16_t> seen;
-    for (const auto &name : model_->actuator_names()) {
-      const auto motor_id = static_cast<uint16_t>(model_->actuator_ids().at(name));
-      const auto control = std::find_if(
-        latest_control_->control_states.begin(), latest_control_->control_states.end(),
-        [motor_id](const auto &state) { return state.motor_id == motor_id; });
-      if (control == latest_control_->control_states.end() || !control->policy_enabled) {
-        continue;
+  }
+
+  if (!expected_can_ids_.empty() && command_pub_) {
+    rt_command_msg_.targets.clear();
+    rt_command_msg_.header.stamp = stamp;
+    rt_command_msg_.session_id = control_session_;
+    rt_command_msg_.lease_id = (latest_control_ && latest_control_->lease_id != 0U)
+      ? latest_control_->lease_id : 0U;
+    if (++command_seq_ == 0U) {
+      ++command_seq_;
+    }
+    rt_command_msg_.sequence = command_seq_;
+    if (commanded && latest_control_) {
+      std::fill(rt_motor_enabled_.begin(), rt_motor_enabled_.end(), 0U);
+      for (const auto &state : latest_control_->motors) {
+        if (state.motor_id > 0U && state.motor_id <= kIdMax &&
+            expected_can_ids_.count(state.motor_id) && state.policy_enabled) {
+          const int ai = motor_id_to_actuator_idx_[state.motor_id];
+          if (ai >= 0) {
+            rt_motor_enabled_[static_cast<std::size_t>(ai)] = 1U;
+          }
+        }
       }
-      const auto axis = actuators.find(name);
-      if (axis == actuators.end() || !std::isfinite(axis->second.position) ||
-          !std::isfinite(axis->second.velocity) || !std::isfinite(axis->second.effort)) {
-        error = "transmission command group is incomplete or nonfinite";
-        return false;
+      for (std::size_t ai = 0; ai < actuator_idx_to_motor_id_.size(); ++ai) {
+        const uint16_t mid = actuator_idx_to_motor_id_[ai];
+        if (rt_motor_enabled_[ai] == 0U || motor_id_to_neck_servo_[mid] != 0U) {
+          continue;
+        }
+        const auto &axis = rt_actuators_out_[ai];
+        firmware_msgs::msg::MotorCommandTarget target;
+        target.motor_id = mid;
+        target.position = static_cast<float>(axis.position);
+        target.velocity = static_cast<float>(axis.velocity);
+        target.effort = static_cast<float>(axis.effort);
+        if (!std::isfinite(target.position) || !std::isfinite(target.velocity) ||
+            !std::isfinite(target.effort)) {
+          error = "actuator command exceeds wire float range";
+          return false;
+        }
+        rt_command_msg_.targets.push_back(target);
       }
-      can_bridge_msgs::msg::MotorCommandTarget target;
-      target.motor_id = motor_id;
-      target.position = static_cast<float>(axis->second.position);
-      target.velocity = static_cast<float>(axis->second.velocity);
-      target.effort = static_cast<float>(axis->second.effort);
-      if (!std::isfinite(target.position) || !std::isfinite(target.velocity) ||
-          !std::isfinite(target.effort)) {
-        error = "actuator command exceeds wire float range";
-        return false;
+    }
+    command_pub_->publish(rt_command_msg_);
+  }
+
+  if (has_neck_actuators_ && commanded && neck_command_pub_ && neck_current(Clock::now()) &&
+      latest_neck_state_->startup_state == NeckState::STARTUP_READY &&
+      !latest_neck_state_->fault_latched) {
+    const uint8_t active_mask =
+      static_cast<uint8_t>(latest_neck_state_->enabled_mask & expected_neck_mask_);
+    if (active_mask != 0U) {
+      NeckCommand neck_msg;
+      neck_msg.header.stamp = stamp;
+      neck_msg.session_id = control_session_;
+      if (++neck_command_seq_ == 0U) {
+        ++neck_command_seq_;
       }
-      if (!seen.insert(target.motor_id).second) {
-        error = "duplicate actuator id in command snapshot";
-        return false;
+      neck_msg.sequence = neck_command_seq_;
+      neck_msg.axis_mask = active_mask;
+      const double raw_per_rad = neck_raw_per_rad();
+      for (std::size_t k = 0U; k < 8U; ++k) {
+        if ((active_mask & (1U << k)) == 0U) {
+          continue;
+        }
+        const int ai = neck_servo_to_actuator_idx_[k];
+        if (ai < 0) {
+          continue;
+        }
+        const double raw_f =
+          kNeckRawCenter + rt_actuators_out_[static_cast<std::size_t>(ai)].position * raw_per_rad;
+        if (!std::isfinite(raw_f)) {
+          error = "neck actuator command is nonfinite";
+          return false;
+        }
+        const long long raw_i = std::clamp(std::llround(raw_f), 0LL, 4095LL);
+        neck_msg.position_raw[k] = static_cast<int16_t>(raw_i);
       }
-      message.targets.push_back(target);
+      neck_command_pub_->publish(neck_msg);
     }
   }
-  message.count = static_cast<uint8_t>(message.targets.size());
-  command_pub_->publish(message);
   return true;
 }
 
@@ -1051,15 +1310,23 @@ MicroRosSystem::on_activate(const rclcpp_lifecycle::State &previous_state) {
   armed_ = false;
   close_writer();
   claimed_command_interfaces_.clear();
+  std::fill(rt_effort_claimed_.begin(), rt_effort_claimed_.end(), 0U);
   faulted_ = false;
   motion_valid_ = false;
   control_valid_ = false;
+  neck_valid_ = false;
   latest_motion_.reset();
   latest_control_.reset();
+  latest_neck_state_.reset();
+  neck_servo_valid_.fill(0U);
+  prev_neck_valid_.fill(false);
   control_session_ = 0U;
+  last_neck_session_ = 0U;
   session_time_floor_ns_ = 0U;
   motion_seq_ = 0U;
+  neck_seq_ = 0U;
   last_mapped_motion_seq_ = 0U;
+  last_mapped_neck_seq_ = 0U;
   last_mapping_complete_ = false;
   control_seq_ = 0U;
   // 首次 DDS 发现可能超过 1 秒，运行期各反馈流的保护窗口保持独立。
@@ -1106,10 +1373,13 @@ MicroRosSystem::on_deactivate(const rclcpp_lifecycle::State &previous_state) {
   armed_ = false;
   close_writer();
   claimed_command_interfaces_.clear();
+  std::fill(rt_effort_claimed_.begin(), rt_effort_claimed_.end(), 0U);
   faulted_ = false;
   motion_valid_ = false;
   control_valid_ = false;
+  neck_valid_ = false;
   last_mapped_motion_seq_ = 0U;
+  last_mapped_neck_seq_ = 0U;
   last_mapping_complete_ = false;
   return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -1142,6 +1412,7 @@ MicroRosSystem::read(const rclcpp::Time &time, const rclcpp::Duration &period) {
     std::fill(velocity_.begin(), velocity_.end(), invalid);
     std::fill(effort_.begin(), effort_.end(), invalid);
     last_mapped_motion_seq_ = 0U;
+    last_mapped_neck_seq_ = 0U;
     last_mapping_complete_ = false;
     armed_ = false;
     return hardware_interface::return_type::OK;
@@ -1201,9 +1472,9 @@ MicroRosSystem::write(const rclcpp::Time &time, const rclcpp::Duration &period) 
       }
       for (const uint16_t motor_id : gravity_hold_motor_ids_[index]) {
         const auto it = std::find_if(
-          latest_control_->control_states.begin(), latest_control_->control_states.end(),
+          latest_control_->motors.begin(), latest_control_->motors.end(),
           [motor_id](const auto &state) { return state.motor_id == motor_id; });
-        if (it == latest_control_->control_states.end() || !it->policy_enabled) {
+        if (it == latest_control_->motors.end() || !it->policy_enabled) {
           return false;
         }
       }

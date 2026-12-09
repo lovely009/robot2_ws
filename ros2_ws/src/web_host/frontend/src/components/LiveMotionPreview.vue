@@ -5,11 +5,12 @@ const viewer = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toS
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { createMotionPreview } from '../panels/motion_preview';
+import { createMotionPreview } from '../renderers/motionPreview';
 import { store, MODEL } from '../core/store';
-import { ensurePublisher, getConnectionGeneration, isConnected, pub } from '../core/ros';
+import { pub } from '../core/ros';
 import { runtime } from '../runtime';
 import { useLeaseStore } from '../stores/lease';
+import { bffClient } from '../api/bff_client';
 import {
   applyControlPositionsToDisplay,
   classifyJointRegion,
@@ -90,7 +91,6 @@ const targetStatus = ref<LiveFollowTargetStatus>({
   boundsByJoint: {},
 });
 
-let connGen = -1;
 let abortController: AbortController | undefined;
 let display: { updateLiveFrame(pose: Frame): void; dispose(): void } | undefined;
 let animation = 0;
@@ -157,25 +157,13 @@ function currentMeasuredPose(): Record<string, number> {
   return pose;
 }
 
-function ensurePublishers() {
-  if (!isConnected()) return;
-  const gen = getConnectionGeneration();
-  if (gen !== connGen) {
-    ensurePublisher('jointTarget');
-    ensurePublisher('simJointTarget');
-    connGen = gen;
-  }
-}
-
 function refreshTargetStatus(now = Date.now()) {
-  ensurePublishers();
   targetStatus.value = detectLiveFollowTarget(
     store,
     MODEL,
     props.model,
     sceneControlJointNames.value,
     {
-      isBff: leaseStore.isBff,
       isOwner: leaseStore.isOwner,
       now,
     },
@@ -360,12 +348,7 @@ async function connect() {
     const requestBody: Record<string, any> = { model: props.model, viewer };
     if (ipText) requestBody.ip = ipText;
     if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) requestBody.port = portNum;
-    const response = await fetch('/api/motion/live/vdmocap', {
-      method: 'POST',
-      signal: abort.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(requestBody),
-    });
+    const response = await bffClient.openLiveVdmocapStream(requestBody, abort.signal);
     if (!response.ok) {
       const errBody = await response.json().catch(() => ({}));
       const msg = errBody.error || errBody.detail?.error || (typeof errBody.detail === 'string' ? errBody.detail : '');

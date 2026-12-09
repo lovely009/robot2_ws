@@ -43,6 +43,12 @@ uint32_t can_bsp_rx_hw_lost(uint8_t bus_index);
 // 每总线成功提交到硬件 TX FIFO 的帧数。
 uint32_t can_bsp_tx_frame_count(uint8_t bus_index);
 
+// 每总线片内 FDCAN 进入 Bus-Off 的累计次数（原子读）。
+uint32_t can_bsp_bus_off_count(uint8_t bus_index);
+
+// 1ms 任务侧限流恢复 Bus-Off（避免 ISR 跳过清 INIT 后总线永久停机）。
+void can_bsp_service_bus_off(uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

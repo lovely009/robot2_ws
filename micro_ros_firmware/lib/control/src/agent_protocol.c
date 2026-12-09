@@ -47,11 +47,11 @@ void agent_link_accept_command(agent_link_t *link, uint32_t sequence, uint32_t n
 }
 
 bool agent_link_accept_policy(agent_link_t *link, uint32_t generation, uint32_t now_ms) {
-  if (link == NULL || generation == 0U || link->stop_pending ||
+  if (link == NULL || generation == 0U || link->stop_pending || link->revoked ||
       !link->connected || !link->clock_valid || !link->have_command ||
       (uint32_t)(now_ms - link->command_tick_ms) > AGENT_COMMAND_SOFT_STOP_MS ||
       generation < link->highest_policy_generation ||
-      (!link->authorized && generation <= link->barrier_generation)) return false;
+      generation <= link->barrier_generation) return false;
   link->highest_policy_generation = generation;
   link->authorized = true;
   link->revoked = false;
@@ -79,6 +79,8 @@ uint8_t agent_link_poll(agent_link_t *link, uint32_t now_ms,
     link->stop_pending = false;
     link->soft_stopped = true;
     link->revoked = true;
+    link->have_command = false;
+    link->lease_valid = false;
     ++link->stop_generation;
     return AGENT_LINK_REVOKE;
   }

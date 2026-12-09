@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Upload, Play, Pause, RotateCcw, Download, Check, ArrowRight, Radio } from '@lucide/vue';
 import LiveMotionPreview from './LiveMotionPreview.vue';
-import { createMotionPreview } from '../panels/motion_preview';
+import { createMotionPreview } from '../renderers/motionPreview';
+import { bffClient } from '../api/bff_client';
 
 type Mapping = { mode?: undefined; torso: string; source_to_robot: number[][];
   arms: Record<string, { source: string[]; robot: string[] }> };
@@ -146,26 +147,7 @@ async function loadCatalogs() {
 }
 
 async function request(url: string, body?: unknown, timeoutMs = 15000) {
-  const localAbort = new AbortController();
-  const onParentAbort = () => localAbort.abort();
-  abort.signal.addEventListener('abort', onParentAbort, { once: true });
-  const timer = setTimeout(() => localAbort.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { signal: localAbort.signal,
-      ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
-    let result: any = {};
-    try { result = await response.json(); } catch {}
-    if (!response.ok) {
-      const message = result?.error
-        || (typeof result?.detail === 'string' ? result.detail : result?.detail?.error)
-        || '动作请求失败';
-      throw Object.assign(Error(message), { status: response.status });
-    }
-    return result;
-  } finally {
-    clearTimeout(timer);
-    abort.signal.removeEventListener('abort', onParentAbort);
-  }
+  return bffClient.requestApi(url, body, { signal: abort.signal, timeoutMs });
 }
 
 function choose(event: Event, type: 'bvh' | 'urdf') {

@@ -1,13 +1,29 @@
 import type {
+  ActionListResponse,
+  ActionSaveRequest,
+  ActionSaveResponse,
   DiagnosticsSnapshot,
   LeaseAcquireResponse,
   LeaseState,
+  ModelsResponse,
+  ModelTransmissionsResponse,
+  MotionJobConvertRequest,
+  MotionJobCreateRequest,
+  MotionJobResponse,
+  MotionSourcesResponse,
+  MotionSourcesStatusRequest,
+  MotionSourcesStatusResponse,
+  MotionTrajectoryResponse,
+  MotorSpecsResponse,
+  NeckServiceRequest,
+  NeckStateResponse,
   PublishAck,
-  RecordingInfo,
-  RecordingListResponse,
-  RecordingStatus,
+  RuntimeConfig,
   ServiceCallResponse,
   StopResponse,
+  VdmocapImportRequest,
+  VdmocapImportResponse,
+  VdmocapLiveRequest,
 } from "./bff";
 
 const CLIENT_ID_KEY = "robot2.bffClientId";
@@ -28,9 +44,22 @@ export interface BffSocketCallbacks {
   onConnect?: (hello: { client_id: string; lease: LeaseState }) => void;
   onDisconnect?: (reason: string) => void;
   onLease?: (lease: LeaseState) => void;
+  onLeaseLost?: () => void;
   onRtt?: (rttMs: number) => void;
   onTelemetry?: (channel: string, data: unknown, meta: Record<string, unknown>) => void;
   onError?: (detail: { code?: string; message: string }) => void;
+}
+
+export class BffHttpError extends Error {
+  readonly status: number;
+  readonly payload: any;
+
+  constructor(message: string, status: number, payload: any) {
+    super(message);
+    this.name = "BffHttpError";
+    this.status = status;
+    this.payload = payload;
+  }
 }
 
 function extractErrorMessage(payload: any, status: number): string {
@@ -101,12 +130,18 @@ export class BffClient {
     return out;
   }
 
-  private async requestJson<T>(
+  private async requestRaw(
     url: string,
     init: RequestInit = {},
     timeoutMs = 10000,
-  ): Promise<T> {
+  ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
+    const outerSignal = init.signal;
+    const onOuterAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) controller.abort();
+      else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const hasBody = init.body !== undefined;
@@ -118,22 +153,256 @@ export class BffClient {
           ...(init.headers as Record<string, string> | undefined),
         },
       });
-      const text = await response.text();
-      let payload: any = null;
-      if (text) {
-        try {
-          payload = JSON.parse(text);
-        } catch {
-          payload = { error: text };
-        }
-      }
-      if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, response.status));
-      }
-      return payload as T;
+      const text = typeof response.text === "function"
+        ? await response.text()
+        : typeof response.json === "function"
+          ? JSON.stringify(await response.json())
+          : "";
+      return { response, text };
     } finally {
       clearTimeout(timer);
+      outerSignal?.removeEventListener("abort", onOuterAbort);
     }
+  }
+
+  private async requestJson<T>(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = 10000,
+  ): Promise<T> {
+    const { response, text } = await this.requestRaw(url, init, timeoutMs);
+    let payload: any = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = { error: text };
+      }
+    }
+    if (!response.ok) {
+      throw new BffHttpError(
+        extractErrorMessage(payload, response.status),
+        response.status,
+        payload,
+      );
+    }
+    return payload as T;
+  }
+
+  getRuntime(signal?: AbortSignal): Promise<RuntimeConfig> {
+    return this.requestJson<RuntimeConfig>("/api/runtime", { cache: "no-store", signal });
+  }
+
+  getModels(signal?: AbortSignal): Promise<ModelsResponse> {
+    return this.requestJson<ModelsResponse>("/api/models", { cache: "no-store", signal });
+  }
+
+  getMotorSpecs(signal?: AbortSignal): Promise<MotorSpecsResponse> {
+    return this.requestJson<MotorSpecsResponse>("/api/motor-specs", { signal });
+  }
+
+  getModelTransmissions(model: string, signal?: AbortSignal): Promise<ModelTransmissionsResponse> {
+    return this.requestJson<ModelTransmissionsResponse>(
+      `/api/model-transmissions?model=${encodeURIComponent(model)}`,
+      { cache: "no-store", signal },
+    );
+  }
+
+  getNeckState(signal?: AbortSignal): Promise<NeckStateResponse> {
+    return this.requestJson<NeckStateResponse>("/api/neck/state", { cache: "no-store", signal });
+  }
+
+  callNeckService(body: NeckServiceRequest, signal?: AbortSignal): Promise<ServiceCallResponse> {
+    const timeoutMs = Math.max(8000, Math.round(((body.timeout_s ?? 8) + 2) * 1000));
+    return this.requestJson<ServiceCallResponse>(
+      "/api/neck/service",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(body),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  listActions(signal?: AbortSignal): Promise<ActionListResponse> {
+    return this.requestJson<ActionListResponse>("/api/actions", { cache: "no-store", signal });
+  }
+
+  readAction(name: string, signal?: AbortSignal): Promise<any> {
+    return this.requestJson<any>(
+      `/api/actions/${encodeURIComponent(name)}`,
+      { cache: "no-store", signal },
+    );
+  }
+
+  async readActionText(name: string, signal?: AbortSignal): Promise<string> {
+    const { response, text } = await this.requestRaw(
+      `/api/actions/${encodeURIComponent(name)}`,
+      { cache: "no-store", signal },
+    );
+    if (!response.ok) {
+      let payload: any = null;
+      try {
+        payload = text ? JSON.parse(text) : null;
+      } catch {
+        payload = { error: text };
+      }
+      throw new BffHttpError(
+        extractErrorMessage(payload, response.status),
+        response.status,
+        payload,
+      );
+    }
+    return text;
+  }
+
+  saveAction(payload: ActionSaveRequest, signal?: AbortSignal): Promise<ActionSaveResponse> {
+    return this.requestJson<ActionSaveResponse>("/api/actions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    });
+  }
+
+  getMotionSources(signal?: AbortSignal): Promise<MotionSourcesResponse> {
+    return this.requestJson<MotionSourcesResponse>("/api/motion/sources", { cache: "no-store", signal });
+  }
+
+  getMotionSourcesStatus(
+    payload: MotionSourcesStatusRequest,
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<MotionSourcesStatusResponse> {
+    return this.requestJson<MotionSourcesStatusResponse>(
+      "/api/motion/sources/status",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  createMotionJob(
+    payload: MotionJobCreateRequest,
+    signal?: AbortSignal,
+    timeoutMs = 30000,
+  ): Promise<MotionJobResponse> {
+    return this.requestJson<MotionJobResponse>(
+      "/api/motion/jobs",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  convertMotionJob(
+    jobId: string,
+    payload: MotionJobConvertRequest,
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<MotionJobResponse> {
+    return this.requestJson<MotionJobResponse>(
+      `/api/motion/jobs/${encodeURIComponent(jobId)}/convert`,
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  getMotionJob(
+    jobId: string,
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<MotionJobResponse> {
+    return this.requestJson<MotionJobResponse>(
+      `/api/motion/jobs/${encodeURIComponent(jobId)}`,
+      { cache: "no-store", signal },
+      timeoutMs,
+    );
+  }
+
+  getMotionTrajectory(
+    jobId: string,
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<MotionTrajectoryResponse> {
+    return this.requestJson<MotionTrajectoryResponse>(
+      `/api/motion/jobs/${encodeURIComponent(jobId)}/trajectory`,
+      { cache: "no-store", signal },
+      timeoutMs,
+    );
+  }
+
+  getMotionArtifact(
+    jobId: string,
+    artifact: string,
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<any> {
+    return this.requestJson<any>(
+      `/api/motion/jobs/${encodeURIComponent(jobId)}/${encodeURIComponent(artifact)}`,
+      { cache: "no-store", signal },
+      timeoutMs,
+    );
+  }
+
+  importVdmocap(
+    payload: VdmocapImportRequest,
+    signal?: AbortSignal,
+    timeoutMs = 30000,
+  ): Promise<VdmocapImportResponse> {
+    return this.requestJson<VdmocapImportResponse>(
+      "/api/motion/imports/vdmocap",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  openLiveVdmocapStream(
+    payload: VdmocapLiveRequest,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    return fetch("/api/motion/live/vdmocap", {
+      method: "POST",
+      signal,
+      headers: this.headers(true),
+      body: JSON.stringify(payload),
+    });
+  }
+
+  requestApi<T = any>(
+    path: string,
+    body?: unknown,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<T> {
+    return this.requestJson<T>(
+      path,
+      {
+        signal: options.signal,
+        ...(body === undefined
+          ? {}
+          : { method: "POST", body: JSON.stringify(body) }),
+      },
+      options.timeoutMs ?? 15000,
+    );
   }
 
   getLease(): Promise<LeaseState> {
@@ -291,7 +560,7 @@ export class BffClient {
         return (await this.requestJson<ServiceCallResponse>("/api/bench/agent-status", {}, timeoutMs)).result;
       case "/bench/get_unit_log":
         return post("/api/bench/unit-log", {
-          unit: String(request?.unit || ""),
+          unit: String(request?.unit_name ?? request?.unit ?? ""),
           lines: Number(request?.lines ?? 80),
         });
       case "/bench/start_simulation":
@@ -328,6 +597,8 @@ export class BffClient {
           parameters: request?.parameters || [],
         });
       }
+      case "/neck/service":
+        return post("/api/neck/service", request || {});
       default:
         throw new Error(`未知领域服务：${serviceName}`);
     }
@@ -335,33 +606,6 @@ export class BffClient {
 
   getDiagnostics(): Promise<DiagnosticsSnapshot> {
     return this.requestJson<DiagnosticsSnapshot>("/api/diagnostics");
-  }
-
-  listRecordings(): Promise<RecordingListResponse> {
-    return this.requestJson<RecordingListResponse>("/api/recordings");
-  }
-
-  startRecording(name = "", topics: string[] = []): Promise<RecordingStatus> {
-    return this.requestJson<RecordingStatus>("/api/recordings/start", {
-      method: "POST",
-      body: JSON.stringify({ name, topics }),
-    });
-  }
-
-  stopRecording(): Promise<RecordingInfo> {
-    return this.requestJson<RecordingInfo>("/api/recordings/stop", {
-      method: "POST",
-    });
-  }
-
-  deleteRecording(name: string): Promise<{ ok: boolean }> {
-    return this.requestJson<{ ok: boolean }>(`/api/recordings/${encodeURIComponent(name)}`, {
-      method: "DELETE",
-    });
-  }
-
-  recordingDownloadUrl(name: string): string {
-    return `/api/recordings/${encodeURIComponent(name)}/download`;
   }
 
   connect(callbacks: BffSocketCallbacks): void {
@@ -476,6 +720,7 @@ export class BffClient {
         }
         if (msg.lease_ok === false && this.token) {
           this.token = null;
+          this.callbacks.onLeaseLost?.();
         }
       } else if (msg.op === "error") {
         this.callbacks.onError?.({

@@ -111,7 +111,7 @@ def test_import_is_saved_for_normal_workbench_reopen_and_retry(tmp_path):
     jobs = MotionJobs(**opts)
     try:
         result = import_capture(jobs, request)
-        assert result['matched_targets'] == 16 and result['joint_count'] == 37
+        assert result['matched_targets'] == 15 and result['joint_count'] == 37
         assert result['preview_only'] and result['frames'] == 3
         assert import_capture(jobs, request)['result_cached']
         original = (opts['actions_dir']/request['name']).read_bytes()
@@ -187,22 +187,39 @@ def import_jobs(tmp_path):
         jobs.close()
 
 
-def test_builtin_arm_template_and_unsupported_model_preserve_shared_jobs(import_jobs):
+def test_builtin_arm_template_and_unsupported_model_preserve_shared_jobs(tmp_path):
+    from pathlib import Path
+    from web_host.motion import MotionJobs
     from web_host.vdmocap_import import ImportConflict, import_capture
 
-    jobs = import_jobs
-    req = {'name': '全身.bvh', 'model': 'full_body_robot', 'capture': capture()}
-    for _ in range(3):
-        result = import_capture(jobs, req)
-        assert result['matched_targets'] == 16 and result['joint_count'] == 37
-    previous_ids = tuple(jobs.jobs)
-    with pytest.raises(ValueError, match='缺少已确认'):
-        import_capture(jobs, {**req, 'model': 'trial_arm_7dof'})
-    assert tuple(jobs.jobs) == previous_ids
-    assert all(jobs.result(i, 'motion.npz') for i in previous_ids)
-    jobs.jobs[previous_ids[-1]]['status']['state'] = 'running'
-    with pytest.raises(ImportConflict, match='等待完成'):
-        import_capture(jobs, req)
+    models_root = tmp_path / 'models'
+    models_root.mkdir()
+    (models_root / 'full_body_robot').symlink_to(
+        Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    )
+    unsupported_urdf = models_root / 'unsupported_model/urdf/unsupported_model.urdf'
+    unsupported_urdf.parent.mkdir(parents=True)
+    unsupported_urdf.write_text(
+        '<robot name="unsupported_model"><link name="base"/><link name="arm"/>'
+        '<joint name="j1" type="revolute"><parent link="base"/><child link="arm"/>'
+        '<origin xyz="0 0 0.2"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint></robot>'
+    )
+    jobs = MotionJobs(tmp_path/'library', tmp_path/'profiles', models_root, tmp_path/'results')
+    try:
+        req = {'name': '全身.bvh', 'model': 'full_body_robot', 'capture': capture()}
+        for _ in range(3):
+            result = import_capture(jobs, req)
+            assert result['matched_targets'] == 15 and result['joint_count'] == 37
+        previous_ids = tuple(jobs.jobs)
+        with pytest.raises(ValueError, match='缺少已确认'):
+            import_capture(jobs, {**req, 'model': 'unsupported_model'})
+        assert tuple(jobs.jobs) == previous_ids
+        assert all(jobs.result(i, 'motion.npz') for i in previous_ids)
+        jobs.jobs[previous_ids[-1]]['status']['state'] = 'running'
+        with pytest.raises(ImportConflict, match='等待完成'):
+            import_capture(jobs, req)
+    finally:
+        jobs.close()
 
 
 def test_retry_with_old_mapping_uses_read_only_library_and_preserves_invalid_profile(import_jobs, monkeypatch):

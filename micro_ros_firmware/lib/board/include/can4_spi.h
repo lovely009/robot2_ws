@@ -23,8 +23,8 @@ void can4_spi_power_set(bool on);
 bool can4_ext_power_mv(uint32_t *out_mv);
 // 只有控制门禁之前的 RX 消息 RAM 读取可挂起任务。TX 提交期间保留调用方优先级。
 bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may_block);
-// 由独占 SPI3 的 motor_rt 实现。一次可挂起的 DMA 事务对应一次通知。
-void can4_spi_wait_dma(void);
+// 由独占 SPI3 的 motor_rt 实现。一次可挂起的 DMA 事务对应一次通知；timeout_ms=0 仅排空残留通知。
+bool can4_spi_wait_dma(uint32_t timeout_ms);
 void can4_spi_wake_from_isr(void);
 bool can4_irq_asserted(void);
 // 默认弱实现走 HAL_Delay，RTOS 环境下由 motor_rt_task.cpp 覆盖为 vTaskDelay。

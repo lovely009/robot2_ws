@@ -199,3 +199,50 @@ TEST_F(ModelTest, ParallelLinkageRoundTripsOutsideCadBoundsWhileRejectingUnreach
     {"right_scapula_roll", rt::Axis(1.5)},
   }), std::invalid_argument);
 }
+
+TEST_F(ModelTest, RtIndexedApiMatchesAxisMapForLinearAndNonlinearGroups) {
+  auto m = rt::Model::load(write_spatial_driver(root, {1, 1}).string());
+  ASSERT_EQ(m.actuator_count(), 2U);
+  ASSERT_EQ(m.joint_count(), 2U);
+  ASSERT_EQ(m.group_count(), 1U);
+
+  const auto &anames = m.actuator_names();
+  const auto &jnames = m.joint_names();
+  std::vector<rt::Axis> act_in(m.actuator_count()), jnt_out(m.joint_count());
+  rt::AxisMap act_map;
+  for (std::size_t i = 0; i < anames.size(); ++i) {
+    act_in[i] = rt::Axis(0.12 + 0.03 * i, 0.25 - 0.1 * i, 1.5 + 0.5 * i);
+    act_map.emplace(anames[i], act_in[i]);
+  }
+  const auto expected_j = m.actuator_to_joint(act_map);
+  const char *err = nullptr;
+  ASSERT_TRUE(m.actuator_to_joint_group_rt(0, act_in.data(), act_in.size(), jnt_out.data(), jnt_out.size(), &err))
+      << (err ? err : "");
+  for (std::size_t i = 0; i < jnames.size(); ++i) {
+    EXPECT_NEAR(jnt_out[i].position, expected_j.at(jnames[i]).position, 1e-12);
+    EXPECT_NEAR(jnt_out[i].velocity, expected_j.at(jnames[i]).velocity, 1e-12);
+    EXPECT_NEAR(jnt_out[i].effort, expected_j.at(jnames[i]).effort, 1e-12);
+  }
+
+  std::vector<rt::Axis> jnt_target(m.joint_count()), act_out(m.actuator_count());
+  std::vector<double> measured_pos(m.joint_count());
+  rt::AxisMap jnt_map;
+  std::map<std::string, double> eff_map, pose_map;
+  for (std::size_t i = 0; i < jnames.size(); ++i) {
+    jnt_target[i] = rt::Axis(0.17 - 0.05 * i, 0.3, 2.0 + 2.0 * i);
+    measured_pos[i] = 0.08 + 0.04 * i;
+    jnt_map.emplace(jnames[i], jnt_target[i]);
+    eff_map.emplace(jnames[i], jnt_target[i].effort);
+    pose_map.emplace(jnames[i], measured_pos[i]);
+  }
+  const auto expected_a = m.joint_to_actuator(jnt_map);
+  const auto expected_eff = m.joint_effort_to_actuator(eff_map, pose_map);
+  ASSERT_TRUE(m.joint_to_actuator_rt(
+      jnt_target.data(), measured_pos.data(), jnt_target.size(),
+      act_out.data(), act_out.size(), &err)) << (err ? err : "");
+  for (std::size_t i = 0; i < anames.size(); ++i) {
+    EXPECT_NEAR(act_out[i].position, expected_a.at(anames[i]).position, 1e-12);
+    EXPECT_NEAR(act_out[i].velocity, expected_a.at(anames[i]).velocity, 1e-12);
+    EXPECT_NEAR(act_out[i].effort, expected_eff.at(anames[i]), 1e-12);
+  }
+}

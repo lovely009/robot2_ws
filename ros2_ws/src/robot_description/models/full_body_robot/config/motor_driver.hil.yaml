@@ -1,6 +1,7 @@
 # 仅供隔离总线 HIL；型号取自 CAD，输入轴取自 MJCF，不用于真机。
 motor_hardware:
   motor_specs_file: ../../../config/motor.yaml
+  transmissions_file: transmissions.hil.yaml
   gravity_excluded_motor_ids:
   - 1
   - 2
@@ -107,40 +108,40 @@ motor_hardware:
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_09:
       id: 9
       joint: left_shoulder_roll
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_10:
       id: 10
       joint: left_shoulder_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_11:
       id: 11
       joint: left_elbow_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_12:
       id: 12
       joint: left_forearm_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_13:
       id: 13
       joint: left_wrist_flange_proximal
@@ -179,40 +180,40 @@ motor_hardware:
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_18:
       id: 18
       joint: right_shoulder_roll
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_19:
       id: 19
       joint: right_shoulder_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_20:
       id: 20
       joint: right_elbow_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_21:
       id: 21
       joint: right_forearm_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_22:
       id: 22
       joint: right_wrist_flange_proximal
@@ -235,112 +236,109 @@ motor_hardware:
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_25:
       id: 25
       joint: left_hip_roll
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_26:
       id: 26
       joint: left_hip_yaw
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_27:
       id: 27
       joint: left_knee_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_28:
       id: 28
       joint: left_shank_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_29:
       id: 29
       joint: left_ankle_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_30:
       id: 30
       joint: left_ankle_roll
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
+        kp: 0.004
+        kd: 0.5
     motor_31:
       id: 31
       joint: right_hip_pitch
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_32:
       id: 32
       joint: right_hip_roll
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_33:
       id: 33
       joint: right_hip_yaw
       type: cerb_r58_101
       bus: arm
       command:
-        kp: 60.0
-        kd: 2.0
+        kp: 30.0
+        kd: 1.0
     motor_34:
       id: 34
       joint: right_knee_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_35:
       id: 35
       joint: right_shank_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_36:
       id: 36
       joint: right_ankle_pitch
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 15.0
+        kd: 0.5
     motor_37:
       id: 37
       joint: right_ankle_roll
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
-  transmissions_file: transmissions.hil.yaml
-  coupled_limits_file: coupled_limits.hil.yaml
-  hil_input_fallback: true
+        kp: 0.004
+        kd: 0.5

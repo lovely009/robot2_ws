@@ -62,13 +62,6 @@ def js_files():
     return files
 
 
-def runtime_panels():
-    src = (PKG / 'frontend/src/runtime.ts').read_text(encoding='utf-8')
-    match = re.search(r'const panelIds: PanelId\[\] = \[([^\]]+)\]', src)
-    assert match, 'Vue runtime 缺少面板清单'
-    return re.findall(r'"([^"\n]+)"', match.group(1))
-
-
 def test_all_ids_unique(index):
     dupes = sorted({i for i in index.ids if index.ids.count(i) > 1})
     assert not dupes, f'index.html 里重复的 id：{dupes}'
@@ -121,26 +114,39 @@ def test_js_does_not_use_unimported_core_constants():
     assert not problems, '引用了未导入的 core 常量：\n' + '\n'.join(problems)
 
 
-def test_vue_panels_match_components(index):
-    vue_panels = set()
-    for component in (PKG / 'frontend/src/components').glob('*Panel.vue'):
-        m = re.search(r'data-workbench-panel="([^"]+)"', component.read_text(encoding='utf-8'))
+def test_vue_panels_have_unique_ids():
+    seen: list[str] = []
+    for component in sorted((PKG / 'frontend/src/components').glob('*Panel.vue')):
+        m = re.search(r'data-workbench-panel="([^"]*)"', component.read_text(encoding='utf-8'))
         if m:
-            vue_panels.add(m.group(1))
-    assert set(runtime_panels()) == vue_panels
+            assert m.group(1).strip(), f'{component.name} 的 data-workbench-panel 不能为空'
+            seen.append(m.group(1))
+    assert seen, '未找到任何 data-workbench-panel 组件'
+    dupes = sorted({p for p in seen if seen.count(p) > 1})
+    assert not dupes, f'存在重复的 data-workbench-panel：{dupes}'
 
 
-def test_panel_modules_exist():
-    missing = sorted(p for p in set(runtime_panels())
-                     if not (FRONTEND_SRC / 'panels' / f'{p}.ts').is_file())
-    assert not missing, f'缺少面板模块 frontend/src/panels/*.ts：{missing}'
-
-
-def test_panel_modules_are_referenced(index):
-    used = set(runtime_panels()) | {'jointRow', 'motion_preview'}
-    unused = sorted(f.stem for f in (FRONTEND_SRC / 'panels').glob('*.ts')
-                    if f.stem not in used)
-    assert not unused, f'面板模块没有被任何屏引用：{unused}'
+def test_legacy_imperative_panels_and_dom_patterns_removed():
+    assert not (FRONTEND_SRC / 'panels').exists(), 'frontend/src/panels/ 应当已全部迁为 Vue 组件并删除'
+    forbidden = (
+        (re.compile(r'\binnerHTML\b'), 'innerHTML'),
+        (re.compile(r'\$\(\s*[\'"]'), '$()'),
+        (re.compile(r'\blegacy-panel\b'), 'legacy-panel'),
+        (re.compile(r'\bmountPanel\b'), 'mountPanel'),
+    )
+    violations: list[str] = []
+    raw_api_fetch = re.compile(r"""fetch\(\s*['"`]/api/""")
+    for path in sorted(FRONTEND_SRC.rglob('*')):
+        if path.suffix not in ('.ts', '.vue', '.css') or path.name.endswith('.d.ts'):
+            continue
+        rel = path.relative_to(FRONTEND_SRC).as_posix()
+        text = path.read_text(encoding='utf-8')
+        for pattern, label in forbidden:
+            if pattern.search(text):
+                violations.append(f'{rel} 仍包含 {label}')
+        if rel != 'api/bff_client.ts' and raw_api_fetch.search(text):
+            violations.append(f'{rel} 直接调用裸 fetch("/api/...")，应统一走 bffClient')
+    assert not violations, '发现遗留技术债：\n' + '\n'.join(violations)
 
 
 def test_relative_imports_exist():

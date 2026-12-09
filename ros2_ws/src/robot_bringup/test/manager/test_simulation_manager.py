@@ -41,12 +41,14 @@ def _exec_start(systemd: FakeSystemd) -> list[str]:
 def _manager(systemd: FakeSystemd,
              models: tuple[str, ...] = ('full_body_robot',),
              mujoco_models: tuple[str, ...] = ('full_body_robot',),
+             viewer_models: tuple[str, ...] = (),
              ) -> SimulationProcessManager:
     return SimulationProcessManager(
         can_provider=lambda: [],
         serial_provider=lambda: [],
         model_provider=lambda: list(models),
         mujoco_model_provider=lambda: list(mujoco_models),
+        viewer_model_provider=lambda: list(viewer_models),
         systemd=SystemdUnits(runner=systemd),
     )
 
@@ -134,24 +136,24 @@ def test_standalone_mujoco_bypasses_can_and_reuses_running_unit() -> None:
         can_provider=unexpected_device_access,
         serial_provider=unexpected_device_access,
         model_provider=lambda: [],
-        mujoco_model_provider=lambda: ['trial_arm_7dof'],
+        mujoco_model_provider=lambda: ['standalone_dummy'],
         systemd=SystemdUnits(runner=systemd),
     )
     request = _request(
-        backend='mujoco', model='trial_arm_7dof', transport='socketcan')
+        backend='mujoco', model='standalone_dummy', transport='socketcan')
 
     first = manager.start(request)
     again = manager.start(request)
 
     assert _exec_start(systemd) == [
         'ros2', 'launch', 'robot_sim', 'mujoco.launch.py',
-        'model:=trial_arm_7dof',
+        'model:=standalone_dummy',
     ]
     assert first['config'] == {
         'backend': 'mujoco',
         'transport': 'socketcan',
         'controller_mode': 'external',
-        'model': 'trial_arm_7dof',
+        'model': 'standalone_dummy',
     }
     assert again == first
     assert len(_creations(systemd)) == 1
@@ -165,11 +167,11 @@ def test_standalone_mujoco_model_requires_mujoco_external(
         backend: str, mode: str) -> None:
     systemd = _systemd()
     manager = _manager(
-        systemd, models=(), mujoco_models=('trial_arm_7dof',))
+        systemd, models=(), mujoco_models=('standalone_dummy',))
 
     with pytest.raises(ValueError, match='topology'):
         manager.start(_request(
-            backend=backend, controller_mode=mode, model='trial_arm_7dof',
+            backend=backend, controller_mode=mode, model='standalone_dummy',
             transport='socketcan', physical_bus_isolated=True))
 
     assert _creations(systemd) == []

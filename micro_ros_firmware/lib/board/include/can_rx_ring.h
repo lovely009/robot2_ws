@@ -13,11 +13,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "firmware_config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include "firmware_config.h"
 #define CAN_RX_BUS_COUNT FIRMWARE_CAN_BUS_COUNT
 #define CAN_RX_RING_CAPACITY 64U // ARD §21.1：初始深度 64，仅台架数据可调
 #define CAN_RX_FRAME_BYTES 64U
@@ -54,6 +55,9 @@ uint32_t can_rx_ring_pop(can_rx_ring_t *ring, can_rx_frame_t *out, uint32_t max_
 
 // 任务侧查询在环帧数。
 uint32_t can_rx_ring_pending(const can_rx_ring_t *ring);
+
+// 跨任务安全读取累计溢出丢帧数（与 prio-4 FDCAN ISR 原子配合）。
+uint32_t can_rx_ring_overflow_count(const can_rx_ring_t *ring);
 
 #ifdef __cplusplus
 }

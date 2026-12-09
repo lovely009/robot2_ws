@@ -7,7 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-mujoco = pytest.importorskip("mujoco")
+mujoco = None
+
+
+@pytest.fixture(autouse=True)
+def _load_mujoco():
+    global mujoco
+    mujoco = pytest.importorskip("mujoco")
 
 
 def hold_module(monkeypatch):

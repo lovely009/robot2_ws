@@ -7,6 +7,7 @@ import { controlTargetsError, describeMotorState, stopPolicyIntents } from './mo
 import { isUnprotected } from './control_policy';
 import { buildBvhPlan, loadBvhMotion } from './bvh_playback';
 import { classifyJointRegion, selectActiveFollowJoints, type BodyRegion } from './live_robot_follow';
+import { bffClient } from '../api/bff_client';
 
 function playbackReadinessError(ids: number[]): string {
   const blocked: string[] = [];
@@ -307,7 +308,7 @@ export async function playAction(
   if (player.phase === 'running') return;
   if (!isConnected()) {
     player.phase = 'error';
-    player.error = '未连接 rosbridge';
+    player.error = '未连接 BFF 网关';
     announce();
     return;
   }
@@ -342,11 +343,7 @@ export async function playAction(
       player.raw = false;
       player.durationMs = player.jointPlan.durationMs;
     } else {
-      const response = await fetch(
-        `/api/actions/${encodeURIComponent(name)}`, { cache: 'no-store', signal: player.loading.signal });
-      assertPlaybackSession();
-      if (!response.ok) throw new Error(`读取动作失败：HTTP ${response.status}`);
-      const document_ = await response.json();
+      const document_ = await bffClient.readAction(name, player.loading.signal);
       assertPlaybackSession();
       const series = loadSeries(document_);
       ids = series.ids;
@@ -432,7 +429,7 @@ export async function returnToZero(options?: { regions?: ReadonlySet<BodyRegion>
   if (player.phase === 'running') return;
   if (!isConnected()) {
     player.phase = 'error';
-    player.error = '未连接 rosbridge';
+    player.error = '未连接 BFF 网关';
     announce();
     return;
   }

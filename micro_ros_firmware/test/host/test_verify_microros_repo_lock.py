@@ -44,7 +44,7 @@ class RepoLockTest(unittest.TestCase):
         make_git_repo(self.dev_repo, "https://github.com/ament/ament_cmake", "humble")
         make_git_repo(self.mcu_repo, "https://github.com/eProsima/micro-CDR", "ros2")
         # 非 git 目录必须被静默忽略（模拟复制进来的 extra_packages）
-        (mcu_src / "can_bridge_msgs").mkdir(parents=True)
+        (mcu_src / "firmware_msgs").mkdir(parents=True)
         self.lock_path = self.project / verifier.LOCK_FILENAME
 
     def tearDown(self):

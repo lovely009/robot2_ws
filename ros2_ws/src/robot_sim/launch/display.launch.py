@@ -28,7 +28,7 @@ from launch_ros.substitutions import FindPackageShare
 def _display_nodes(context):
     model = LaunchConfiguration("model").perform(context)
     model_dir = Path(get_package_share_directory("robot_description")) / "models" / model
-    standing = model == "full_body_robot"
+    standing = model in ("full_body_robot", "full_body_with_neck")
     gui = LaunchConfiguration("joint_state_gui").perform(context)
     publisher = "joint_state_publisher_gui" if gui == "true" or (gui == "auto" and not standing) \
         else "joint_state_publisher"

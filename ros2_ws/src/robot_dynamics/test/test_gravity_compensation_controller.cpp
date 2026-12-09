@@ -164,22 +164,22 @@ TEST_F(GravityControllerTest, SupportsOvercompensationOverridesAndLockedJoints) 
   // Per-joint override replaces (does not multiply) global effort_gain.
   ASSERT_TRUE(controller->get_node()->set_parameters_atomically(
     {rclcpp::Parameter("joint_effort_gains.elbow", 0.4),
-     rclcpp::Parameter("effort_gain", 2.0)}).successful);
+     rclcpp::Parameter("effort_gain", 1.8)}).successful);
   ASSERT_EQ(update(*controller), Return::OK);
-  EXPECT_NEAR(shoulder_effort_, 2.0 * shoulder, 1e-12);
+  EXPECT_NEAR(shoulder_effort_, 1.8 * shoulder, 1e-12);
   EXPECT_NEAR(elbow_effort_, 0.4 * elbow, 1e-12);
 
   // Resetting per-joint override to -1.0 restores inheritance from effort_gain.
   ASSERT_TRUE(controller->get_node()->set_parameters_atomically(
     {rclcpp::Parameter("joint_effort_gains.elbow", -1.0)}).successful);
   ASSERT_EQ(update(*controller), Return::OK);
-  EXPECT_NEAR(elbow_effort_, 2.0 * elbow, 1e-12);
+  EXPECT_NEAR(elbow_effort_, 1.8 * elbow, 1e-12);
 
   // Locking a joint zeros its effort output while still using its measured angle for coupled gravity.
   ASSERT_TRUE(controller->get_node()->set_parameters_atomically(
     {rclcpp::Parameter("locked_joints", std::vector<std::string>{"elbow"})}).successful);
   ASSERT_EQ(update(*controller), Return::OK);
-  EXPECT_NEAR(shoulder_effort_, 2.0 * shoulder, 1e-12);
+  EXPECT_NEAR(shoulder_effort_, 1.8 * shoulder, 1e-12);
   EXPECT_DOUBLE_EQ(elbow_effort_, 0.0);
 
   // Disabled still zeros even when overrides are active.
@@ -409,6 +409,23 @@ TEST_F(GravityControllerTest, AppliesStartupPerJointEffortGainsOnConfigure) {
   const double shoulder = -9.81 * (std::cos(0.4) + 0.125 * std::cos(0.2));
   EXPECT_NEAR(shoulder_effort_, 0.4 * shoulder, 1e-12);
   EXPECT_NEAR(elbow_effort_, 0.5 * elbow, 1e-12);
+}
+
+TEST_F(GravityControllerTest, ClampsEffortToUrdfLimitAndRejectsNonfiniteState) {
+  auto controller = configured(true, 2.0);
+  assign(*controller);
+  ASSERT_EQ(controller->on_activate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+  // At q=(0.4, -0.2), 2.0 * shoulder ≈ -20.47 Nm, clamped to -20.0 Nm from URDF <limit effort="20"/>.
+  ASSERT_EQ(update(*controller), Return::OK);
+  const double elbow = -9.81 * 0.5 * 0.25 * std::cos(0.2);
+  EXPECT_DOUBLE_EQ(shoulder_effort_, -20.0);
+  EXPECT_NEAR(elbow_effort_, 2.0 * elbow, 1e-12);
+
+  // Non-finite state rejects update, zeroes all outputs, and deactivates controller.
+  elbow_position_ = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(update(*controller), Return::ERROR);
+  EXPECT_DOUBLE_EQ(shoulder_effort_, 0.0);
+  EXPECT_DOUBLE_EQ(elbow_effort_, 0.0);
 }
 
 TEST_F(GravityControllerTest, PluginIsDiscoverable) {

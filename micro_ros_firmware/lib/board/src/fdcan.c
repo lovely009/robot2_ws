@@ -1,6 +1,7 @@
 // 三路 FDCAN：PLL2Q=80MHz，FD+BRS，仲裁 1Mbps / 数据 5Mbps。
 // RX FIFO0 与 TX FIFO 使用 64B 元素，每路消息 RAM 占 444 个 32 位字。
 
+#include "fatal_error.h"
 #include "board_irq.h"
 
 #include "fdcan.h"
@@ -79,6 +80,11 @@ static void fdcan_apply_init(FDCAN_HandleTypeDef *handle,
   if (HAL_FDCAN_Init(handle) != HAL_OK) {
     Error_Handler();
   }
+  // 5 Mbps BRS 数据段启用发送延迟补偿（80 MHz 下 12 tq = 150 ns 对齐主采样点）。
+  if (HAL_FDCAN_ConfigTxDelayCompensation(handle, FDCAN_DATA_SEG1_TQ, 0U) != HAL_OK ||
+      HAL_FDCAN_EnableTxDelayCompensation(handle) != HAL_OK) {
+    Error_Handler();
+  }
 }
 
 // 消息 RAM 偏移必须按路递增且不重叠（见文件头说明）。
@@ -141,10 +147,10 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *fdcanHandle) {
     gpio.Alternate = row->alternate;
     HAL_GPIO_Init(row->port, &gpio);
 
-    HAL_NVIC_SetPriority(row->it0, BOARD_ISR_SYSCALL_THRESHOLD, 0);
+    // 仅启用 IT0（全部通知路由到 Line 0）；优先级 4 < BOARD_ISR_SYSCALL_THRESHOLD(5)，
+    // 不受 taskENTER_CRITICAL() 屏蔽。回调内严禁调用 FreeRTOS FromISR API。
+    HAL_NVIC_SetPriority(row->it0, BOARD_ISR_FDCAN_PRIO, 0);
     HAL_NVIC_EnableIRQ(row->it0);
-    HAL_NVIC_SetPriority(row->it1, BOARD_ISR_SYSCALL_THRESHOLD, 0);
-    HAL_NVIC_EnableIRQ(row->it1);
     return;
   }
   // 未登记的外设实例：不初始化（由调用方负责报错）。
@@ -152,24 +158,21 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *fdcanHandle) {
 
 void HAL_FDCAN_MspDeInit(FDCAN_HandleTypeDef *fdcanHandle) {
   if (fdcanHandle->Instance == FDCAN1) {
-    HAL_RCC_FDCAN_CLK_ENABLED--;
-    if (HAL_RCC_FDCAN_CLK_ENABLED == 0) {
+    if (HAL_RCC_FDCAN_CLK_ENABLED > 0U && --HAL_RCC_FDCAN_CLK_ENABLED == 0U) {
       __HAL_RCC_FDCAN_CLK_DISABLE();
     }
     HAL_GPIO_DeInit(GPIOD, GPIO_PIN_0 | GPIO_PIN_1);
     HAL_NVIC_DisableIRQ(FDCAN1_IT0_IRQn);
     HAL_NVIC_DisableIRQ(FDCAN1_IT1_IRQn);
   } else if (fdcanHandle->Instance == FDCAN2) {
-    HAL_RCC_FDCAN_CLK_ENABLED--;
-    if (HAL_RCC_FDCAN_CLK_ENABLED == 0) {
+    if (HAL_RCC_FDCAN_CLK_ENABLED > 0U && --HAL_RCC_FDCAN_CLK_ENABLED == 0U) {
       __HAL_RCC_FDCAN_CLK_DISABLE();
     }
     HAL_GPIO_DeInit(GPIOB, GPIO_PIN_5 | GPIO_PIN_6);
     HAL_NVIC_DisableIRQ(FDCAN2_IT0_IRQn);
     HAL_NVIC_DisableIRQ(FDCAN2_IT1_IRQn);
   } else if (fdcanHandle->Instance == FDCAN3) {
-    HAL_RCC_FDCAN_CLK_ENABLED--;
-    if (HAL_RCC_FDCAN_CLK_ENABLED == 0) {
+    if (HAL_RCC_FDCAN_CLK_ENABLED > 0U && --HAL_RCC_FDCAN_CLK_ENABLED == 0U) {
       __HAL_RCC_FDCAN_CLK_DISABLE();
     }
     HAL_GPIO_DeInit(GPIOD, GPIO_PIN_12 | GPIO_PIN_13);

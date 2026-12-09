@@ -5,7 +5,11 @@
 #ifndef BOARD_IRQ_H
 #define BOARD_IRQ_H
 
-// 数值越大紧迫度越低；>= 此阈值的 ISR 不得调用 FreeRTOS FromISR API。
+// 数值越大紧迫度越低；仅 >= 此阈值的 ISR 允许调用 FreeRTOS FromISR API（< 此阈值严禁调用）。
 #define BOARD_ISR_SYSCALL_THRESHOLD 5U
+
+// 片内 FDCAN1..3 IT0 优先级高于 FreeRTOS BASEPRI（4 < 5），不受 taskENTER_CRITICAL() 屏蔽；
+// 回调内严禁调用任何 FreeRTOS FromISR API，仅允许无锁 SPSC 入环与原子计数。
+#define BOARD_ISR_FDCAN_PRIO (BOARD_ISR_SYSCALL_THRESHOLD - 1U)
 
 #endif

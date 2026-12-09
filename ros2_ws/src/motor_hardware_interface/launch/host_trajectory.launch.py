@@ -29,8 +29,8 @@ def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware
     config_file = str(Path(config_file).resolve(strict=True))
     model = Model.load(config_file)
     ids = list(model.actuator_ids.values())
-    if not 0 < len(ids) <= 37 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
-        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 37')
+    if not 0 < len(ids) <= 48 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
+        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 48')
     root = ET.parse(Path(urdf_file).resolve(strict=True)).getroot()
     if root.tag != 'robot' or any('xacro' in element.tag for element in root.iter()):
         raise ValueError('urdf_file 必须是展开后的 robot URDF')
@@ -135,7 +135,7 @@ def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_ur
         gravity_parameters['joint_effort_gains'] = validated_gains
     parameters = {
         '/host_control/controller_manager': {'ros__parameters': {
-            'update_rate': 50,
+            'update_rate': 200,
             'joint_state_broadcaster': {'type': 'joint_state_broadcaster/JointStateBroadcaster'},
             'trajectory_controller': {'type': 'joint_trajectory_controller/JointTrajectoryController'},
             'gravity_controller': {'type': 'robot_dynamics/GravityCompensationController'},

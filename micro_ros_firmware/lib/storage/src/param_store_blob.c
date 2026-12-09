@@ -1,5 +1,6 @@
 #include "param_store_blob.h"
 
+#include <math.h>
 #include <string.h>
 
 _Static_assert(sizeof(param_store_record_t) == PARAM_STORE_RECORD_SIZE,
@@ -58,9 +59,10 @@ bool param_store_blob_validate(const param_store_blob_t *blob) {
   return blob->crc32 == blob_crc(blob);
 }
 
-// 字段位或设备原值位非空即占用；motor_id 可能残留，不参与占用判定。
+// 字段位、设备原值位或型号回退名非空即占用；motor_id 可能残留，不参与占用判定。
 static bool record_occupied(const param_store_record_t *rec) {
-  return rec->present != 0U || rec->device_raw_present != 0U;
+  return rec->present != 0U || rec->device_raw_present != 0U ||
+      rec->model_name[0] != '\0';
 }
 
 // 查找记录，无则占首个空槽；表满返回 NULL。
@@ -98,11 +100,9 @@ static const param_store_record_t *find_record_const(
 // 这两个走本组 get/set 只会拿到 false，不会静默丢值。
 bool param_store_blob_set(param_store_blob_t *blob, uint16_t motor_id,
     param_field_t field, float value) {
-  if (blob == NULL || motor_id == 0U) {
-    return false;
-  }
-  if (field == PARAM_FIELD_ENABLE || field == PARAM_FIELD_LIMIT_PROTECT ||
-      field >= PARAM_FIELD_COUNT) {
+  if (blob == NULL || motor_id == 0U || !isfinite(value) ||
+      (unsigned)field < (unsigned)PARAM_FIELD_KP ||
+      (unsigned)field > (unsigned)PARAM_FIELD_TORQUE_LIMIT) {
     return false;
   }
   param_store_record_t *rec = find_or_alloc_record(blob, motor_id);
@@ -124,8 +124,9 @@ bool param_store_blob_set(param_store_blob_t *blob, uint16_t motor_id,
 
 bool param_store_blob_get(const param_store_blob_t *blob, uint16_t motor_id,
     param_field_t field, float *value) {
-  if (blob == NULL || value == NULL || field == PARAM_FIELD_ENABLE ||
-      field == PARAM_FIELD_LIMIT_PROTECT || field >= PARAM_FIELD_COUNT) {
+  if (blob == NULL || value == NULL || motor_id == 0U ||
+      (unsigned)field < (unsigned)PARAM_FIELD_KP ||
+      (unsigned)field > (unsigned)PARAM_FIELD_TORQUE_LIMIT) {
     return false;
   }
   const param_store_record_t *rec = find_record_const(blob, motor_id);
@@ -154,7 +155,7 @@ void param_store_blob_finalize(param_store_blob_t *blob, uint32_t seq) {
 
 bool param_store_blob_set_device_raw(param_store_blob_t *blob, uint16_t motor_id,
     param_device_slot_t slot, uint32_t raw) {
-  if (blob == NULL || motor_id == 0U || slot >= PARAM_DEVICE_SLOT_COUNT) {
+  if (blob == NULL || motor_id == 0U || (unsigned)slot >= PARAM_DEVICE_SLOT_COUNT) {
     return false;
   }
   param_store_record_t *rec = find_or_alloc_record(blob, motor_id);
@@ -173,7 +174,8 @@ bool param_store_blob_set_device_raw(param_store_blob_t *blob, uint16_t motor_id
 bool param_store_blob_get_device_raw(const param_store_blob_t *blob,
     uint16_t motor_id, param_device_slot_t slot,
     uint32_t *raw) {
-  if (blob == NULL || raw == NULL || slot >= PARAM_DEVICE_SLOT_COUNT) {
+  if (blob == NULL || raw == NULL || motor_id == 0U ||
+      (unsigned)slot >= PARAM_DEVICE_SLOT_COUNT) {
     return false;
   }
   const param_store_record_t *rec = find_record_const(blob, motor_id);
@@ -233,7 +235,9 @@ param_store_blob_t *param_store_blob_migrate_v1(void *legacy_src, size_t src_siz
     void *out, size_t out_size) {
   if (legacy_src == NULL || out == NULL ||
       src_size < PARAM_STORE_LEGACY_BLOB_SIZE ||
-      out_size < PARAM_STORE_BLOB_SIZE) {
+      out_size < PARAM_STORE_BLOB_SIZE ||
+      ((const uint8_t *)legacy_src < (const uint8_t *)out + out_size &&
+       (const uint8_t *)out < (const uint8_t *)legacy_src + src_size)) {
     return NULL;
   }
   const param_store_blob_v1_t *src = (const param_store_blob_v1_t *)legacy_src;
@@ -307,7 +311,9 @@ static uint32_t blob_v2_crc(const param_store_blob_v2_t *blob) {
 param_store_blob_t *param_store_blob_migrate_v2(void *v2_src, size_t src_size,
     void *out, size_t out_size) {
   if (v2_src == NULL || out == NULL || src_size < PARAM_STORE_BLOB_SIZE_V2 ||
-      out_size < PARAM_STORE_BLOB_SIZE) {
+      out_size < PARAM_STORE_BLOB_SIZE ||
+      ((const uint8_t *)v2_src < (const uint8_t *)out + out_size &&
+       (const uint8_t *)out < (const uint8_t *)v2_src + src_size)) {
     return NULL;
   }
   const param_store_blob_v2_t *src = (const param_store_blob_v2_t *)v2_src;
@@ -346,4 +352,45 @@ param_store_blob_t *param_store_blob_migrate_v2(void *v2_src, size_t src_size,
   }
   param_store_blob_finalize(dst, src->seq); // seq 沿用，活动槽选择不受影响
   return dst;
+}
+
+bool param_store_blob_set_model_name(param_store_blob_t *blob, uint16_t motor_id,
+    const char *model_name) {
+  if (blob == NULL || motor_id == 0U || model_name == NULL ||
+      model_name[0] == '\0') {
+    return false;
+  }
+  const size_t len = strlen(model_name);
+  if (len >= sizeof(blob->records[0].model_name)) {
+    return false;
+  }
+  param_store_record_t *rec = find_or_alloc_record(blob, motor_id);
+  if (rec == NULL) {
+    return false;
+  }
+  memset(rec->model_name, 0, sizeof(rec->model_name));
+  memcpy(rec->model_name, model_name, len);
+  return true;
+}
+
+bool param_store_blob_get_model_name(const param_store_blob_t *blob,
+    uint16_t motor_id, char *out, size_t capacity) {
+  if (out != NULL && capacity > 0U) {
+    out[0] = '\0';
+  }
+  if (blob == NULL || motor_id == 0U || out == NULL || capacity == 0U) {
+    return false;
+  }
+  const param_store_record_t *rec = find_record_const(blob, motor_id);
+  if (rec == NULL || rec->model_name[0] == '\0') {
+    return false;
+  }
+  size_t len = 0U;
+  while (len + 1U < capacity && len < sizeof(rec->model_name) &&
+      rec->model_name[len] != '\0') {
+    out[len] = rec->model_name[len];
+    ++len;
+  }
+  out[len] = '\0';
+  return len > 0U;
 }

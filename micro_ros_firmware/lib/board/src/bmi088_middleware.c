@@ -1,10 +1,9 @@
 // BMI088 通信层：SPI2 阻塞收发，板级资源由 imu_spi2_transport.c 初始化。
-// GPIO 片选由本层管理，EXTI 由 sensor_task.cpp 管理；毫秒延时使用
-// FreeRTOS，微秒延时使用 delayMicroseconds。
+// GPIO 片选由本层管理，EXTI 由 sensor_task.cpp 管理；毫秒/微秒延时都由
+// 应用层注入的 bmi088_platform_delay_{ms,us} 钩子完成，本层不引入
+// Arduino/FreeRTOS 头文件（lib/board 保持与 RTOS 解耦）。
 
 #include "bmi088_middleware.h"
-#include <Arduino.h>
-#include <STM32FreeRTOS.h>
 #include "stm32h7xx_hal.h"
 #include "imu_spi2_transport.h"
 
@@ -18,6 +17,8 @@ static const uint32_t kBmi088SpiTransferTimeoutMs = 2U;
 
 void BMI088_GPIO_init(void) {
   __HAL_RCC_GPIOC_CLK_ENABLE();
+  // 先预置高电平再切输出，避免片选在上电瞬间拉低产生毛刺。
+  HAL_GPIO_WritePin(GPIOC, ACC_CS_PIN | GYRO_CS_PIN, GPIO_PIN_SET);
   GPIO_InitTypeDef gpio = {0};
   gpio.Mode = GPIO_MODE_OUTPUT_PP;
   gpio.Pull = GPIO_NOPULL;
@@ -26,20 +27,19 @@ void BMI088_GPIO_init(void) {
   gpio.Pin = ACC_CS_PIN | GYRO_CS_PIN;
   gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(ACC_CS_PORT, &gpio);
-  HAL_GPIO_WritePin(GPIOC, ACC_CS_PIN | GYRO_CS_PIN, GPIO_PIN_SET);
 
   // PA0：官方例程固定输出的保留引脚，置低
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_0, GPIO_PIN_RESET);
   GPIO_InitTypeDef pa0 = {0};
   pa0.Pin = GPIO_PIN_0;
   pa0.Mode = GPIO_MODE_OUTPUT_PP;
   pa0.Pull = GPIO_NOPULL;
   pa0.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(GPIOA, &pa0);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_0, GPIO_PIN_RESET);
 }
 
-void BMI088_com_init(void) {
+bool BMI088_com_init(void) {
   // 显式初始化 SPI2 板级资源；HAL_SPI_MspInit 仅作兜底。
   imu_spi2_board_init();
   hspi_bmi088.Instance = SPI2;
@@ -57,17 +57,20 @@ void BMI088_com_init(void) {
   hspi_bmi088.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
   hspi_bmi088.Init.NSSPolarity = SPI_NSS_POLARITY_LOW;
   hspi_bmi088.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
+  hspi_bmi088.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
   if (HAL_SPI_Init(&hspi_bmi088) != HAL_OK) {
-    Error_Handler();
+    BMI088_transport_error_latch();
+    return false;
   }
+  return true;
 }
 
 void BMI088_delay_ms(uint16_t ms) {
-  vTaskDelay(pdMS_TO_TICKS(ms));  // 让出 CPU，交给其他任务
+  bmi088_platform_delay_ms(ms);  // 应用层实现：vTaskDelay，让出 CPU
 }
 
 void BMI088_delay_us(uint16_t us) {
-  delayMicroseconds(us);  // 自旋延时，不依赖 SysTick
+  bmi088_platform_delay_us(us);  // 应用层实现：delayMicroseconds，自旋
 }
 
 void BMI088_ACCEL_NS_L(void) {

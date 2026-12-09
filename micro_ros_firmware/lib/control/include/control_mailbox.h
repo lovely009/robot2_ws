@@ -60,7 +60,9 @@ typedef enum {
   CONTROL_MAILBOX_CONFIG_SET_T_MAX = 15U,
   CONTROL_MAILBOX_CONFIG_SET_NODE_ID = 16U,
   CONTROL_MAILBOX_CONFIG_SET_KP_MAX = 17U,
-  CONTROL_MAILBOX_CONFIG_SET_KD_MAX = 18U
+  CONTROL_MAILBOX_CONFIG_SET_KD_MAX = 18U,
+  CONTROL_MAILBOX_CONFIG_SET_P_MAX = 19U,
+  CONTROL_MAILBOX_CONFIG_SET_V_MAX = 20U
 } control_mailbox_config_kind_t;
 
 typedef struct {
@@ -93,10 +95,11 @@ typedef struct {
   control_mailbox_config_kind_t kind;
   union {
     uint8_t mode;
-    bool enable;
-    // SET_ENABLE：该台保护确知为关时的显式武装确认（每次都要）。与 SET_POLICY
-    // 载荷里的同名字段同义——两条使能入口共用内核同一道门禁。
-    bool confirm_unprotected;
+    // SET_ENABLE：打包为结构体，避免与 confirm_unprotected 共享同一字节发生混叠。
+    struct {
+      bool enable;
+      bool confirm_unprotected;
+    } set_enable;
     control_mailbox_gains_t gains;
     control_mailbox_position_limits_t position_limits;
     float max_velocity_rad_s; // SET_VELOCITY_LIMIT（关节侧 rad/s）
@@ -111,6 +114,8 @@ typedef struct {
     uint16_t new_node_id;
     uint32_t kp_max_raw;
     uint32_t kd_max_raw;
+    uint32_t p_max_raw;
+    uint32_t v_max_raw;
     // SAVE_DEVICE_FLASH：待保存槽位位图（1u << MOTOR_PROTOCOL_PARAM_SLOT_*）。
     uint16_t save_slots;
     control_mailbox_policy_t policy; // SET_POLICY

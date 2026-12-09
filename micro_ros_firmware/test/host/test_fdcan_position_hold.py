@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-SCRIPT = Path(__file__).parents[3] / 'ros2_ws/src/micro_ros_agent/tools/fdcan_motor_sim.py'
+SCRIPT = Path(__file__).parents[3] / 'ros2_ws/src/robot_sim/tools/fdcan_motor_sim.py'
 
 
 def test_feedback_snapshot_is_reused_until_update_or_expiry(monkeypatch, tmp_path):

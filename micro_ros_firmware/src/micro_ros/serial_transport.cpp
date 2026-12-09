@@ -1,4 +1,5 @@
 #include "serial_transport.h"
+#include <STM32FreeRTOS.h>
 #include <micro_ros_platformio.h>
 #include <cdc_queue.h>
 #include "serial_write_budget.h"
@@ -48,11 +49,14 @@ USBD_StatusTypeDef __wrap_USBD_LL_Init(USBD_HandleTypeDef *pdev) {
   }
   return status;
 }
+// HS-in-FS 下 stm32duino 的 USBD_CDC_ClearBuffer 会重置端点发送状态导致后续 IN 包卡死，
+// 故链接期 --wrap 为空操作；会话切换时的旧字节清理改由上层 serial_transport_flush_rx() 排空 RX 队列完成。
 uint8_t __wrap_USBD_CDC_ClearBuffer(USBD_HandleTypeDef *pdev) {
   (void)pdev;
   return (uint8_t)USBD_OK;
 }
 uint8_t *__real_CDC_TransmitQueue_ReadBlock(CDC_TransmitQueue_TypeDef *queue, uint16_t *size);
+// FS 64B MPS 下把单次提交上限压到 500B（非 512/64 整数倍），避免跨越 512B 边界触发 ZLP 竞态。
 uint8_t *__wrap_CDC_TransmitQueue_ReadBlock(CDC_TransmitQueue_TypeDef *queue, uint16_t *size) {
   uint8_t *ptr = __real_CDC_TransmitQueue_ReadBlock(queue, size);
   if (size != nullptr && *size > kUsbTxChunkMaxBytes) {
@@ -64,14 +68,38 @@ uint8_t *__wrap_CDC_TransmitQueue_ReadBlock(CDC_TransmitQueue_TypeDef *queue, ui
   return ptr;
 }
 }
+#else
+#error "platformio.ini enables -Wl,--wrap=USBD_LL_Init/USBD_CDC_ClearBuffer/CDC_TransmitQueue_ReadBlock; requires USBCON + USE_USB_HS + USE_USB_HS_IN_FS"
 #endif
 static constexpr uint32_t kWriteBudgetMs = 25U;
-static constexpr size_t kMinFrameHeadroomBytes = 4096U;
+static constexpr size_t kMinFrameHeadroomBytes = 6200U;
+static constexpr size_t kMinHeadroomFloorBytes = 256U;
 static constexpr uint8_t kXrceFramingBeginFlag = 0x7EU;
 static_assert(CDC_TRANSMIT_QUEUE_BUFFER_SIZE >= kMinFrameHeadroomBytes * 2U,
     "USB CDC TX queue must have headroom for atomic whole-frame writes");
-void serial_transport_send_begin(void) {}
-void serial_transport_send_end(void) {}
+static bool g_send_budget_active = false;
+static uint32_t g_send_deadline_ms = 0U;
+static size_t g_send_headroom_bytes = kMinFrameHeadroomBytes;
+
+void serial_transport_send_begin_sized(size_t min_headroom_bytes) {
+  if (min_headroom_bytes < kMinHeadroomFloorBytes) {
+    min_headroom_bytes = kMinHeadroomFloorBytes;
+  } else if (min_headroom_bytes > kMinFrameHeadroomBytes) {
+    min_headroom_bytes = kMinFrameHeadroomBytes;
+  }
+  g_send_headroom_bytes = min_headroom_bytes;
+  g_send_deadline_ms = millis() + kWriteBudgetMs;
+  g_send_budget_active = true;
+}
+
+void serial_transport_send_begin(void) {
+  serial_transport_send_begin_sized(kMinFrameHeadroomBytes);
+}
+
+void serial_transport_send_end(void) {
+  g_send_budget_active = false;
+  g_send_headroom_bytes = kMinFrameHeadroomBytes;
+}
 
 static size_t bounded_write(uxrCustomTransport *transport,
     const uint8_t *data, size_t size, uint8_t *error) {
@@ -83,11 +111,17 @@ static size_t bounded_write(uxrCustomTransport *transport,
     [](void *p, const uint8_t *bytes, size_t n) -> size_t {
       return static_cast<Stream *>(p)->write(bytes, n);
     },
-    [](void *) { delay(1U); },
+    [](void *) { vTaskDelay(pdMS_TO_TICKS(1U)); },
   };
-  const uint32_t deadline = millis() + kWriteBudgetMs;
+  if (size > 0U && data[0] == kXrceFramingBeginFlag && g_send_budget_active) {
+    g_send_deadline_ms = millis() + kWriteBudgetMs;
+  }
+  const uint32_t deadline = g_send_budget_active
+      ? g_send_deadline_ms : (millis() + kWriteBudgetMs);
+  const size_t headroom = g_send_budget_active
+      ? g_send_headroom_bytes : kMinFrameHeadroomBytes;
   if (size > 0U && data[0] == kXrceFramingBeginFlag &&
-      !serial_write_wait_space(&ports, kMinFrameHeadroomBytes, deadline)) {
+      !serial_write_wait_space(&ports, headroom, deadline)) {
     *error = 1U;
     return 0U;
   }
@@ -96,8 +130,63 @@ static size_t bounded_write(uxrCustomTransport *transport,
   return sent;
 }
 
+static size_t bounded_read(uxrCustomTransport *transport,
+    uint8_t *buf, size_t len, int timeout, uint8_t *errcode) {
+  if (errcode != nullptr) {
+    *errcode = 0U;
+  }
+  if (transport == nullptr || transport->args == nullptr || buf == nullptr || len == 0U) {
+    return 0U;
+  }
+  Stream *stream = static_cast<Stream *>(transport->args);
+  const uint32_t budget_ms = timeout > 0 ? static_cast<uint32_t>(timeout) : 0U;
+  const uint32_t deadline = millis() + budget_ms;
+  size_t received = 0U;
+  while (received < len) {
+    const int avail = stream->available();
+    if (avail > 0) {
+      const size_t want = len - received;
+      const size_t to_read = static_cast<size_t>(avail) < want
+          ? static_cast<size_t>(avail) : want;
+      const size_t n = stream->readBytes(reinterpret_cast<char *>(buf + received), to_read);
+      received += n;
+      if (n == 0U) {
+        break;
+      }
+      continue;
+    }
+    if (received > 0U) {
+      break;
+    }
+    const uint32_t remaining = deadline - millis();
+    if (remaining == 0U || remaining >= 0x80000000U) {
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1U));
+  }
+  return received;
+}
+
+static Stream *g_serial_stream = nullptr;
+
+void serial_transport_flush_rx(void) {
+  if (g_serial_stream == nullptr) return;
+  uint8_t discard[64];
+  for (uint32_t guard = 0U; guard < 128U; ++guard) {
+    const int avail = g_serial_stream->available();
+    if (avail <= 0) break;
+    const size_t n = static_cast<size_t>(avail) < sizeof(discard)
+        ? static_cast<size_t>(avail) : sizeof(discard);
+    if (g_serial_stream->readBytes(reinterpret_cast<char *>(discard), n) == 0U) {
+      break;
+    }
+  }
+}
+
 void serial_transport_setup(Stream &serial) {
+  g_serial_stream = &serial;
+  serial.setTimeout(0UL);
   rmw_uros_set_custom_transport(true, &serial,
       platformio_transport_open, platformio_transport_close,
-      bounded_write, platformio_transport_read);
+      bounded_write, bounded_read);
 }

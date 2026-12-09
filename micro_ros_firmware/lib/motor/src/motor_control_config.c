@@ -43,6 +43,7 @@ static void invalidate_zero_feedback(motor_control_context_t *ctx, motor_control
   entry->has_measured = false;
   entry->measured.has_motion_state = false;
   entry->last_motion_rx_tick_ms = 0U;
+  entry->has_motion_rx = false;
   entry->has_target = false;
   entry->has_prev_target = false;
   entry->fresh_target_pending = false;
@@ -56,8 +57,7 @@ static void apply_entry_disable(motor_control_context_t *ctx,
     motor_control_entry_t *entry, uint32_t now_ms) {
   entry->policy_enable = false;
   entry->motion_authorized = false;
-  entry->has_target = false;
-  entry->has_prev_target = false;
+  motor_control_clear_motion_intent(entry);
   if (entry->motion_enabled) {
     (void)motor_control_send_p0(ctx, entry, MOTOR_CONTROL_P0_DISABLE);
     entry->motion_enabled = false;
@@ -83,6 +83,7 @@ static void finish_identity_read(motor_control_context_t *ctx,
     uint32_t now_ms) {
   entry->tx_active = false;
   entry->tx_awaiting = false;
+  entry->tx_dwelling = false;
 
   const bool read_ok =
       result == MOTOR_PROTOCOL_CONFIG_OK && !entry->identity_read_overflow;
@@ -165,28 +166,6 @@ static motor_control_dev_init_t settle_dev_init(
   }
   return dev_params_match_record(entry) ? MOTOR_CONTROL_DEV_INIT_OK
                                         : MOTOR_CONTROL_DEV_INIT_MISMATCH;
-}
-
-// 冲突冻结入口：停止 ACTIVE/SAFE_STOP 及使能整定窗中的电机，清授权与目标。
-// 调用方负责补发对应事件。
-static void freeze_entry_as_conflict(motor_control_context_t *ctx,
-    motor_control_entry_t *entry, uint16_t fault,
-    uint32_t now_ms) {
-  if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE ||
-      entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP ||
-      (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED &&
-      entry->motion_enabled)) {
-    motor_control_soft_stop_entry(ctx, entry, now_ms);
-  }
-  entry->motion_enabled = false;
-  entry->enable_pending = false;
-  entry->has_target = false;
-  entry->has_prev_target = false;
-  entry->motion_authorized = false;
-  entry->policy_enable = false;
-  entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_CONFIG_CONFLICT;
-  entry->unified_fault_code = fault;
-  entry->last_failure_reason = fault;
 }
 
 // tx_active 复位后写入核对结论并发布事件。
@@ -273,6 +252,10 @@ static void update_record_after_write(motor_control_entry_t *entry) {
     written_mask = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX); break;
   case MOTOR_PROTOCOL_CONFIG_SET_KD_MAX:
     written_mask = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX); break;
+  case MOTOR_PROTOCOL_CONFIG_SET_P_MAX:
+    written_mask = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX); break;
+  case MOTOR_PROTOCOL_CONFIG_SET_V_MAX:
+    written_mask = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX); break;
   case MOTOR_PROTOCOL_CONFIG_SET_DIRECTION:
     written_mask = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION);
     break;
@@ -322,7 +305,10 @@ static void update_record_after_write(motor_control_entry_t *entry) {
     case MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID:
     case MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX:
     case MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX:
-      si = (float)entry->tx_write_raw[slot];
+    case MOTOR_PROTOCOL_PARAM_SLOT_P_MAX:
+    case MOTOR_PROTOCOL_PARAM_SLOT_V_MAX:
+      si = (float)entry->tx_write_raw[slot] *
+           motor_protocol_param_slot_raw_scale(slot);
       break;
     default:
       break;
@@ -379,6 +365,7 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
       entry->tx_request_id == entry->boot_norm_request_id) {
     entry->boot_norm_request_id = 0U;
     if (result == MOTOR_PROTOCOL_CONFIG_OK) {
+      entry->boot_norm_attempts = 0U;
       entry->boot_norm_stage =
           entry->boot_norm_stage == MOTOR_CONTROL_BOOT_NORM_PROTECT
               ? MOTOR_CONTROL_BOOT_NORM_DIRECTION
@@ -401,18 +388,35 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
     entry->dev_read_done = true;
     dev_init_settled = true;
   } else if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_REFRESH_PARAMS) {
-    entry->dev_read_attempts++; // 每次回读收尾都计入（成功也算一次尝试）
+    // 手动刷新（dev_read_done 已置）不计入上电自动重试次数，失败也不应把 dev_init 挂回 PENDING。
+    const bool manual_refresh = entry->dev_read_done;
+    if (!manual_refresh) {
+      entry->dev_read_attempts++; // 每次自动回读收尾都计入（成功也算一次尝试）
+    }
     // 回读成功的判据：全部槽位的原值位图到齐（每 ADVANCE 落袋一个槽，
     // 重复/缺失槽位图凑不齐 MOTOR_CONTROL_DEV_RAW_ALL）。
     if (result == MOTOR_PROTOCOL_CONFIG_OK &&
         entry->refresh_slots == MOTOR_CONTROL_DEV_RAW_ALL) {
-      // 全部阶段到齐才提交：设备端原值位图一次性换成本次读到的槽位。
+      // 全部阶段到齐才原子提交到 dev_raw / dev_si / dev_raw_present。
+      const motor_protocol_adapter_t *adapter = entry->adapter;
+      if (adapter != NULL && adapter->config_stage_info != NULL) {
+        const uint8_t stage_count = entry->refresh_count;
+        for (uint8_t s = 0U; s < stage_count; ++s) {
+          motor_protocol_config_stage_info_t sinfo = {0};
+          if (adapter->config_stage_info(s, entry->profile, &entry->tx_request, &sinfo) &&
+              sinfo.param_raw_valid &&
+              sinfo.param_slot < MOTOR_PROTOCOL_PARAM_SLOT_COUNT) {
+            entry->dev_raw[sinfo.param_slot] = entry->refresh_stages[s].raw;
+            entry->dev_si[sinfo.param_slot] = entry->refresh_stages[s].value_si;
+          }
+        }
+      }
       entry->dev_raw_present = entry->refresh_slots;
       update_shadow_from_read(entry);
       dev_state = settle_dev_init(entry);
       entry->dev_read_done = true;
       dev_init_settled = true;
-    } else {
+    } else if (!manual_refresh) {
       // 读取无副作用；退避重试用尽后报告 UNVERIFIED。
       if (entry->dev_read_attempts >= MOTOR_CONTROL_DEV_READ_MAX_ATTEMPTS) {
         dev_state = MOTOR_CONTROL_DEV_INIT_UNVERIFIED;
@@ -425,6 +429,14 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
       }
     }
   } else if (result == MOTOR_PROTOCOL_CONFIG_OK) {
+    if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_NODE_ID &&
+        entry->tx_request.new_node_id >= 1U &&
+        entry->tx_request.new_node_id <= 64U &&
+        (entry->tx_request.new_node_id == entry->motor_id ||
+         motor_control_find_entry(ctx, entry->tx_request.new_node_id) == NULL)) {
+      entry->motor_id = entry->tx_request.new_node_id;
+      entry->node = entry->tx_request.new_node_id;
+    }
     update_shadow_after_write(entry);
     update_record_after_write(entry);
     // 写后重判：刚核验过的槽位已与记录同值，其余槽位仍按上次回读结论。
@@ -437,18 +449,25 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
   // 真正完成记录落盘的上层流程清除，不能在这里一并清空。
   if ((entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_T_MAX ||
        entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KP_MAX ||
-       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KD_MAX) &&
+       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KD_MAX ||
+       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_P_MAX ||
+       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_V_MAX) &&
       result != MOTOR_PROTOCOL_CONFIG_OK) {
     const uint8_t fail_slot =
         entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_T_MAX
             ? MOTOR_PROTOCOL_PARAM_SLOT_T_MAX
             : entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KP_MAX
                 ? MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX
-                : MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX;
+                : entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KD_MAX
+                    ? MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX
+                    : entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_P_MAX
+                        ? MOTOR_PROTOCOL_PARAM_SLOT_P_MAX
+                        : MOTOR_PROTOCOL_PARAM_SLOT_V_MAX;
     entry->dev_raw_present &= (uint16_t)~(1U << fail_slot);
-    entry->profile = NULL;
-    entry->identity_read_done = false;
-    entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_IDENTIFYING;
+    entry->dev_read_done = false;
+    entry->dev_read_attempts = 0U;
+    // 标度寄存器写失败只需作废该槽位并触发重读刷新（dev_read_done=false），
+    // 不清除已绑定的 profile 与型号身份，避免无谓退回 0x1008 重新识别。
   }
   if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
     // ACK 丢失也可能已改零；旧坐标不能复用，更不能伪造位置 0。
@@ -456,14 +475,21 @@ void motor_control_finish_tx(motor_control_context_t *ctx,
   }
   entry->tx_active = false;
   entry->tx_awaiting = false;
+  entry->tx_dwelling = false;
+  entry->tx_node_override = 0U;
   // 模式事务可能停在厂家 stop 阶段；无论结果均复位使能序列，后续重新发送。
   if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_MODE) {
     entry->motion_enabled = false;
     entry->enable_pending = false;
   }
-  motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_CONFIG_RESULT,
-      entry->motor_id, entry->bus_index, result,
-      entry->tx_request_id);
+  motor_control_bump_param_revision(ctx);
+  // 内部上电归一/自动回读事务（request_id bit31=1）不外发 CONFIG_RESULT，
+  // 防止 37 电机上电时向 128 槽事件环灌入 ~111 条内部噪声并污染上层错误态。
+  if ((entry->tx_request_id & MOTOR_CONTROL_INTERNAL_REQUEST_ID_BASE) == 0U) {
+    motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_CONFIG_RESULT,
+        entry->motor_id, entry->bus_index, result,
+        entry->tx_request_id);
+  }
   if (dev_init_settled) {
     apply_dev_init_result(ctx, entry, dev_state, now_ms);
   }
@@ -479,6 +505,8 @@ void motor_control_abort_tx(motor_control_context_t *ctx,
   if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_READ_IDENTITY) {
     entry->tx_active = false;
     entry->tx_awaiting = false;
+    entry->tx_dwelling = false;
+    entry->tx_node_override = 0U;
     entry->identity_size = 0U;
     entry->identity_read_overflow = false;
     return;
@@ -509,7 +537,7 @@ static bool bus_stage_in_flight(const motor_control_context_t *ctx,
       continue;
     }
     if (other->bus_index == exclude->bus_index && other->tx_active &&
-        other->tx_awaiting) {
+        other->tx_awaiting && !other->tx_dwelling) {
       return true;
     }
   }
@@ -576,8 +604,8 @@ void motor_control_config_step(motor_control_context_t *ctx, uint32_t now_ms) {
       request.kind = MOTOR_PROTOCOL_CONFIG_SET_SAFETY_PROTECT;
       request.safety_protect_raw = 0U; // 厂家原值 0 = 保护生效
     } else {
-      const uint8_t dir_bit =
-          (uint8_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION);
+      const uint16_t dir_bit =
+          (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION);
       const uint32_t dir_raw =
           entry->record_raw[MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION];
       if ((entry->record_raw_present & dir_bit) == 0U || dir_raw > 1U) {
@@ -645,6 +673,21 @@ void motor_control_config_step(motor_control_context_t *ctx, uint32_t now_ms) {
     if ((int32_t)(now_ms - entry->tx_deadline_tick_ms) < 0) {
       continue;
     }
+    if (entry->tx_dwelling) {
+      entry->tx_awaiting = false;
+      entry->tx_dwelling = false;
+      // 写 Flash 静置期间驱动板可能暂停心跳；静置结束时刷新在线宽限起点，
+      // 避免下一拍（1ms 后）心跳尚未恢复即被误判 OFFLINE 或中止后续阶段。
+      entry->last_rx_tick_ms = now_ms;
+      entry->tx_stage++;
+      entry->tx_retries = 0U;
+      if (entry->adapter != NULL && entry->adapter->config_stage_count != NULL &&
+          entry->tx_stage >= entry->adapter->config_stage_count(entry->profile,
+              &entry->tx_request)) {
+        finish_tx_success(ctx, entry, now_ms, false);
+      }
+      continue;
+    }
     if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
       // 设零是副作用命令；丢 ACK 时不能重复执行另一个当前位置的设零。
       motor_control_finish_tx(ctx, entry, MOTOR_PROTOCOL_CONFIG_TIMEOUT, now_ms);
@@ -685,24 +728,39 @@ void motor_control_config_step(motor_control_context_t *ctx, uint32_t now_ms) {
       entry->tx_write_raw[info.param_slot] = info.param_raw;
     }
     motor_protocol_tx_frame_t frame = {0};
-    if (adapter->config_encode_stage != NULL &&
-        adapter->config_encode_stage(entry->tx_stage, entry->profile, entry->node,
-        entry->bus_index, &entry->tx_request,
-        &frame) &&
-        frame.size > 0U) {
-      frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P2;
-      if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
-        frame.tx_slot = (uint16_t)motor_control_entry_index(ctx, entry);
-        frame.valid_until_tick_ms = now_ms + info.timeout_ms;
-        if (!frame.valid_until_tick_ms) frame.valid_until_tick_ms = UINT32_MAX;
+    const uint16_t tx_node =
+        (entry->tx_stage > 0U && entry->tx_node_override != 0U)
+            ? entry->tx_node_override
+            : entry->node;
+    if (adapter->config_encode_stage != NULL) {
+      if (!adapter->config_encode_stage(entry->tx_stage, entry->profile, tx_node,
+          entry->bus_index, &entry->tx_request, &frame)) {
+        motor_control_finish_tx(ctx, entry, MOTOR_PROTOCOL_CONFIG_DEVICE_ERROR, now_ms);
+        continue;
       }
-      if (!motor_control_push_tx(ctx, &frame)) {
-        continue; // 缓冲满：下一节拍重试本阶段
+      if (frame.size > 0U) {
+        frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P2;
+        if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
+          frame.tx_slot = (uint16_t)motor_control_entry_index(ctx, entry);
+          frame.valid_until_tick_ms = now_ms + info.timeout_ms;
+          if (!frame.valid_until_tick_ms) frame.valid_until_tick_ms = UINT32_MAX;
+        }
+        if (!motor_control_push_tx(ctx, &frame)) {
+          continue; // 缓冲满：下一节拍重试本阶段
+        }
       }
     }
     entry->last_commanded_tick_ms = now_ms;
+    entry->has_commanded = true;
     if (info.waits_response) {
       entry->tx_awaiting = true;
+      entry->tx_dwelling = false;
+      entry->tx_deadline_tick_ms = now_ms + info.timeout_ms;
+      continue;
+    }
+    if (info.timeout_ms > 0U) {
+      entry->tx_awaiting = true;
+      entry->tx_dwelling = true;
       entry->tx_deadline_tick_ms = now_ms + info.timeout_ms;
       continue;
     }
@@ -720,7 +778,8 @@ void motor_control_config_step(motor_control_context_t *ctx, uint32_t now_ms) {
 bool motor_control_config_on_frame(motor_control_context_t *ctx,
     motor_control_entry_t *entry,
     const motor_protocol_raw_frame_t *frame) {
-  if (ctx == NULL || entry == NULL || !entry->tx_active || !entry->tx_awaiting) {
+  if (ctx == NULL || entry == NULL || !entry->tx_active ||
+      !entry->tx_awaiting || entry->tx_dwelling) {
     return false;
   }
   const motor_protocol_adapter_t *adapter = entry->adapter;
@@ -765,11 +824,7 @@ bool motor_control_config_on_frame(motor_control_context_t *ctx,
     if (is_refresh && info.param_raw_valid &&
         info.param_slot < MOTOR_PROTOCOL_PARAM_SLOT_COUNT &&
         entry->refresh_count > 0U) {
-      // 本阶段刚追加的载荷（按阶段顺序追加，槽位由 adapter 声明）。
-      const motor_protocol_param_stage_t *stage_payload =
-          &entry->refresh_stages[entry->refresh_count - 1U];
-      entry->dev_raw[info.param_slot] = stage_payload->raw;
-      entry->dev_si[info.param_slot] = stage_payload->value_si;
+      // 暂存至 refresh_stages，不在回读中途覆写 dev_raw/dev_si，收尾时原子提交。
       entry->refresh_slots |= (uint16_t)(1U << info.param_slot);
     } else if (info.param_raw_valid &&
         info.param_slot < MOTOR_PROTOCOL_PARAM_SLOT_COUNT) {
@@ -779,6 +834,14 @@ bool motor_control_config_on_frame(motor_control_context_t *ctx,
   }
   switch (outcome) {
   case MOTOR_PROTOCOL_STAGE_ADVANCE:
+    if (entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_NODE_ID &&
+        entry->tx_stage == 0U &&
+        adapter->sdo_response_id_base != 0U &&
+        frame->can_id ==
+            adapter->sdo_response_id_base +
+                entry->tx_request.new_node_id) {
+      entry->tx_node_override = entry->tx_request.new_node_id;
+    }
     entry->tx_stage++;
     entry->tx_retries = 0U;
     entry->tx_awaiting = false;
@@ -836,11 +899,13 @@ static bool start_tx(motor_control_context_t *ctx, motor_control_entry_t *entry,
   }
   entry->tx_active = true;
   entry->tx_awaiting = false;
+  entry->tx_dwelling = false;
   entry->tx_request_id = request->request_id;
   entry->tx_kind = request->kind;
   entry->tx_request = *request;
   entry->tx_stage = 0U;
   entry->tx_retries = 0U;
+  entry->tx_node_override = 0U;
   if (request->kind == MOTOR_PROTOCOL_CONFIG_REFRESH_PARAMS) {
     entry->refresh_count = 0U;
     entry->refresh_slots = 0U;
@@ -939,7 +1004,9 @@ static bool driver_device_config_tx(const motor_control_entry_t *entry) {
       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_T_MAX ||
       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_NODE_ID ||
       entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KP_MAX ||
-      entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KD_MAX);
+      entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_KD_MAX ||
+      entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_P_MAX ||
+      entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_V_MAX);
 }
 
 static bool reject_invalid(motor_control_context_t *ctx,
@@ -969,7 +1036,7 @@ static bool reject_busy(motor_control_context_t *ctx,
 // 仅原值已核验且等于 1 才算保护确知关闭；未知状态不触发此确认门。
 static bool motor_control_unprotected_needs_confirm(
     const motor_control_entry_t *entry) {
-  const uint8_t bit = (uint8_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_SAFETY);
+  const uint16_t bit = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_SAFETY);
   return (entry->dev_raw_present & bit) != 0U &&
          entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_SAFETY] == 1U;
 }
@@ -995,17 +1062,50 @@ static bool reject_if_unprotected_unconfirmed(
 // 代数门（防「周期重发自动复权」）：「未武装 → 武装」是一次新意图，policy_generation 必须严格前进
 // （初值 0，故首次武装至少为 1）。冻结态与显式失能都会清掉 policy_enable，故无需在那些路径额外锁存。
 // 它挡不住「每次都递增代数的周期发布者」——那与人工逐次授权在行为上不可区分，机制层面到此为止。
+static bool entry_arming_lifecycle_ok(const motor_control_entry_t *entry) {
+  return entry != NULL && entry->online && entry->profile != NULL &&
+      (entry->protection_flags &
+       (MOTOR_PROTOCOL_PROT_VENDOR_FAULT | MOTOR_PROTOCOL_PROT_OVERTEMPERATURE)) == 0U &&
+      (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED ||
+       entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE ||
+       entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP);
+}
+
 bool motor_control_apply_policy_entry(motor_control_context_t *ctx,
     motor_control_entry_t *entry,
     const motor_protocol_config_request_t *request,
     uint32_t now_ms) {
-  if (entry->profile == NULL) {
+  // 失能永远优先于 profile/增益/代数校验，确保坏增益或未绑定设备也可随时安全断电，
+  // 且绝不拉低 policy_generation 高水位。
+  if (!request->enable) {
+    apply_entry_disable(ctx, entry, now_ms);
+    if (request->policy_generation > entry->policy_generation) {
+      entry->policy_generation = request->policy_generation;
+    }
+    if (entry->profile != NULL && isfinite(request->kp) && isfinite(request->kd) &&
+        request->kp >= 0.0f && request->kd >= 0.0f) {
+      entry->kp =
+          request->kp > entry->profile->kp_max ? entry->profile->kp_max : request->kp;
+      entry->kd =
+          request->kd > entry->profile->kd_max ? entry->profile->kd_max : request->kd;
+      entry->has_kp_kd = true;
+    }
+    if (isfinite(request->max_spring_torque_nm) &&
+        request->max_spring_torque_nm >= 0.0f) {
+      entry->max_spring_torque_nm = request->max_spring_torque_nm;
+    }
+    motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_CONFIG_RESULT,
+        entry->motor_id, entry->bus_index,
+        MOTOR_PROTOCOL_CONFIG_OK, request->request_id);
+    return true;
+  }
+  if (!entry_arming_lifecycle_ok(entry)) {
     return reject_invalid(ctx, entry, request, now_ms);
   }
-  if (request->enable && driver_device_config_tx(entry)) {
+  if (driver_device_config_tx(entry)) {
     return reject_busy(ctx, entry, request, now_ms);
   }
-  if (request->enable && entry->tx_active && entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
+  if (entry->tx_active && entry->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
     return reject_busy(ctx, entry, request, now_ms);
   }
   if (!isfinite(request->kp) || !isfinite(request->kd) ||
@@ -1015,12 +1115,13 @@ bool motor_control_apply_policy_entry(motor_control_context_t *ctx,
        request->max_spring_torque_nm != MOTOR_CONTROL_SPRING_TORQUE_KEEP)) {
     return reject_invalid(ctx, entry, request, now_ms);
   }
-  if (request->enable && !entry->policy_enable &&
-      request->policy_generation <= entry->policy_generation) {
+  if (request->policy_generation < entry->policy_generation ||
+      (!entry->policy_enable &&
+       request->policy_generation <= entry->policy_generation)) {
     entry->last_failure_reason = MOTOR_CONTROL_FAULT_STALE_GENERATION;
     return reject_invalid(ctx, entry, request, now_ms);
   }
-  if (request->enable && !motor_control_dev_params_allow_motion(entry)) {
+  if (!motor_control_dev_params_allow_motion(entry)) {
     entry->last_failure_reason = MOTOR_CONTROL_FAULT_DEV_PARAM;
     return reject_invalid(ctx, entry, request, now_ms);
   }
@@ -1036,13 +1137,11 @@ bool motor_control_apply_policy_entry(motor_control_context_t *ctx,
   if (request->max_spring_torque_nm >= 0.0f) {
     entry->max_spring_torque_nm = request->max_spring_torque_nm;
   }
-  entry->policy_generation = request->policy_generation;
-  if (request->enable) {
-    entry->policy_enable = true;
-    entry->motion_authorized = true;
-  } else {
-    apply_entry_disable(ctx, entry, now_ms);
+  if (request->policy_generation > entry->policy_generation) {
+    entry->policy_generation = request->policy_generation;
   }
+  entry->policy_enable = true;
+  entry->motion_authorized = true;
   motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_CONFIG_RESULT,
       entry->motor_id, entry->bus_index,
       MOTOR_PROTOCOL_CONFIG_OK, request->request_id);
@@ -1052,12 +1151,33 @@ bool motor_control_apply_policy_entry(motor_control_context_t *ctx,
 void motor_control_disable_mask(motor_control_context_t *ctx, uint64_t motor_mask,
     uint32_t now_ms) {
   if (ctx == NULL) return;
+  bool any_disabled = false;
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
     if (entry->used && entry->motor_id > 0U && entry->motor_id <= 64U &&
         (motor_mask & (UINT64_C(1) << (entry->motor_id - 1U))) != 0U) {
-      entry->policy_enable = false;
-      motor_control_soft_stop_entry(ctx, entry, now_ms);
+      apply_entry_disable(ctx, entry, now_ms);
+      any_disabled = true;
+    }
+  }
+  if (!any_disabled) return;
+  // 若全部轴均已失能，同步清理全局授权与未使能轴残留的 motion_authorized，
+  // 避免局部 SubmitPolicy(disable) 后 SET_ZERO / ExecuteConfig 被误拒。
+  bool any_active_or_pending = false;
+  for (size_t i = 0; i < ctx->entry_count; ++i) {
+    const motor_control_entry_t *entry = &ctx->entries[i];
+    if (entry->used &&
+        (entry->policy_enable || entry->motion_enabled || entry->enable_pending)) {
+      any_active_or_pending = true;
+      break;
+    }
+  }
+  if (!any_active_or_pending) {
+    ctx->authorized = false;
+    for (size_t i = 0; i < ctx->entry_count; ++i) {
+      if (ctx->entries[i].used) {
+        ctx->entries[i].motion_authorized = false;
+      }
     }
   }
 }
@@ -1091,7 +1211,9 @@ bool motor_control_submit_config(motor_control_context_t *ctx,
   case MOTOR_PROTOCOL_CONFIG_SET_T_MAX:
   case MOTOR_PROTOCOL_CONFIG_SET_NODE_ID:
   case MOTOR_PROTOCOL_CONFIG_SET_KP_MAX:
-  case MOTOR_PROTOCOL_CONFIG_SET_KD_MAX: {
+  case MOTOR_PROTOCOL_CONFIG_SET_KD_MAX:
+  case MOTOR_PROTOCOL_CONFIG_SET_P_MAX:
+  case MOTOR_PROTOCOL_CONFIG_SET_V_MAX: {
     bool value_ok = false;
     switch (request->kind) {
     case MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS:
@@ -1118,18 +1240,30 @@ bool motor_control_submit_config(motor_control_context_t *ctx,
       value_ok = request->save_slots == MOTOR_PROTOCOL_PARAM_SAVE_SLOTS_MASK;
       break;
     case MOTOR_PROTOCOL_CONFIG_SET_T_MAX:
-      value_ok = request->t_max_raw > 0U && request->t_max_raw <= 16777215U;
+      value_ok = request->t_max_raw >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_T_MAX)->raw_min &&
+                 request->t_max_raw <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_T_MAX)->raw_max;
       break;
     case MOTOR_PROTOCOL_CONFIG_SET_NODE_ID:
-      value_ok = request->new_node_id >= 1U && request->new_node_id <= 64U &&
+      value_ok = request->new_node_id >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID)->raw_min &&
+                 request->new_node_id <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID)->raw_max &&
                  (request->new_node_id == entry->motor_id ||
                   motor_control_find_entry(ctx, request->new_node_id) == NULL);
       break;
     case MOTOR_PROTOCOL_CONFIG_SET_KP_MAX:
-      value_ok = request->kp_max_raw > 0U && request->kp_max_raw <= 16777215U;
+      value_ok = request->kp_max_raw >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX)->raw_min &&
+                 request->kp_max_raw <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX)->raw_max;
       break;
     case MOTOR_PROTOCOL_CONFIG_SET_KD_MAX:
-      value_ok = request->kd_max_raw > 0U && request->kd_max_raw <= 16777215U;
+      value_ok = request->kd_max_raw >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX)->raw_min &&
+                 request->kd_max_raw <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX)->raw_max;
+      break;
+    case MOTOR_PROTOCOL_CONFIG_SET_P_MAX:
+      value_ok = request->p_max_raw >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_P_MAX)->raw_min &&
+                 request->p_max_raw <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_P_MAX)->raw_max;
+      break;
+    case MOTOR_PROTOCOL_CONFIG_SET_V_MAX:
+      value_ok = request->v_max_raw >= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_V_MAX)->raw_min &&
+                 request->v_max_raw <= motor_protocol_param_slot_spec(MOTOR_PROTOCOL_PARAM_SLOT_V_MAX)->raw_max;
       break;
     default:
       break;
@@ -1137,13 +1271,83 @@ bool motor_control_submit_config(motor_control_context_t *ctx,
     if (!value_ok) {
       return reject_invalid(ctx, entry, request, now_ms);
     }
+    if (entry->profile != NULL &&
+        (entry->profile->capability_flags & MOTOR_PROTOCOL_CAP_LIMIT_SOFTWARE) != 0U &&
+        (request->kind == MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS ||
+         request->kind == MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT ||
+         request->kind == MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT)) {
+      if (request->kind == MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS) {
+        entry->soft_min_rad = request->position_limits.min_position_rad;
+        entry->soft_max_rad = request->position_limits.max_position_rad;
+        entry->has_soft_limits = true;
+      } else if (request->kind == MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT) {
+        float vel = request->max_velocity_rad_s;
+        if (entry->profile->rated_speed_rad_s > 0.0f &&
+            vel > entry->profile->rated_speed_rad_s) {
+          vel = entry->profile->rated_speed_rad_s;
+        }
+        entry->soft_max_velocity_rad_s = vel;
+        entry->has_soft_vel_limit = true;
+      } else {
+        float max_torque = entry->profile->peak_torque_nm;
+        const float nm_per_amp =
+            motor_protocol_profile_limit_nm_per_amp(entry->profile);
+        if (entry->profile->peak_current_amp > 0.0f && nm_per_amp > 0.0f) {
+          const float current_torque =
+              entry->profile->peak_current_amp * nm_per_amp;
+          if (!(max_torque > 0.0f) || current_torque < max_torque) {
+            max_torque = current_torque;
+          }
+        }
+        float torque = request->max_torque_nm;
+        if (max_torque > 0.0f && torque > max_torque) {
+          torque = max_torque;
+        }
+        entry->soft_max_torque_nm = torque;
+        entry->has_soft_torque_limit = true;
+      }
+      motor_control_bump_param_revision(ctx);
+      motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_CONFIG_RESULT,
+          entry->motor_id, entry->bus_index,
+          MOTOR_PROTOCOL_CONFIG_OK, request->request_id);
+      return true;
+    }
     if (entry->tx_active || bus_stage_in_flight(ctx, entry)) {
       return reject_busy(ctx, entry, request, now_ms);
     }
     if (!driver_device_config_allowed(ctx, entry)) {
       return reject_invalid(ctx, entry, request, now_ms);
     }
-    return start_tx(ctx, entry, request, now_ms);
+    motor_protocol_config_request_t effective = *request;
+    if (effective.kind == MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS &&
+        entry->adapter != NULL &&
+        entry->adapter->validate_position_limits != NULL) {
+      if (!entry->adapter->validate_position_limits(
+              effective.position_limits.min_position_rad,
+              effective.position_limits.max_position_rad)) {
+        return reject_invalid(ctx, entry, request, now_ms);
+      }
+    } else if (effective.kind == MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT) {
+      if (entry->profile->rated_speed_rad_s > 0.0f &&
+          effective.max_velocity_rad_s > entry->profile->rated_speed_rad_s) {
+        effective.max_velocity_rad_s = entry->profile->rated_speed_rad_s;
+      }
+    } else if (effective.kind == MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT) {
+      float max_torque = entry->profile->peak_torque_nm;
+      const float nm_per_amp =
+          motor_protocol_profile_limit_nm_per_amp(entry->profile);
+      if (entry->profile->peak_current_amp > 0.0f && nm_per_amp > 0.0f) {
+        const float current_torque =
+            entry->profile->peak_current_amp * nm_per_amp;
+        if (!(max_torque > 0.0f) || current_torque < max_torque) {
+          max_torque = current_torque;
+        }
+      }
+      if (max_torque > 0.0f && effective.max_torque_nm > max_torque) {
+        effective.max_torque_nm = max_torque;
+      }
+    }
+    return start_tx(ctx, entry, &effective, now_ms);
   }
   case MOTOR_PROTOCOL_CONFIG_SET_ZERO: {
     if (!entry->online || entry->profile == NULL ||
@@ -1209,6 +1413,9 @@ bool motor_control_submit_config(motor_control_context_t *ctx,
     // true = 重立运动授权（仍需新快照才能运动）；false = 立即退出运动：
     // 软停 + 失能帧 + 清授权位（ARD §36 冻结语义）。
     if (request->enable) {
+      if (!entry_arming_lifecycle_ok(entry)) {
+        return reject_invalid(ctx, entry, request, now_ms);
+      }
       if (driver_device_config_tx(entry)) {
         return reject_busy(ctx, entry, request, now_ms);
       }

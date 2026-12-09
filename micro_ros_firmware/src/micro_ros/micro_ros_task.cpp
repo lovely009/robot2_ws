@@ -3,13 +3,18 @@
 
 #include <Arduino.h>
 #include <STM32FreeRTOS.h>
+#include <atomic>
 #include <micro_ros_platformio.h>
 
 #include "ros_bridge.h"
+#include "dfu_boot.h"
+#include "neck_task.h"
 #include "serial_transport.h"
+#include "storage_boot.h"
 #include "motor_rt_task.h"
 #include "time_utils.h"
 #include "firmware_config.h"
+#include "firmware_runtime_config.h"
 #include "agent_liveness.h"
 #include <rmw_microros/time_sync.h>
 
@@ -29,9 +34,14 @@ static TaskHandle_t g_micro_ros_task_handle = nullptr;
 static micro_ros_link_state_t g_link_state = MICRO_ROS_LINK_WAIT_AGENT;
 static bool g_ever_connected = false;
 static agent_liveness_t g_liveness;
+static std::atomic<uint32_t> g_micro_ros_hb{0U};
+static constexpr size_t kAgentProbeHeadroomBytes = 512U;
 
 void micro_ros_note_agent_rx(void) {
-  agent_liveness_received(&g_liveness, millis());
+  const uint32_t now_ms = millis();
+  agent_liveness_received(&g_liveness, now_ms);
+  // 颈部独立主机心跳仅由验签通过的真实主机入站包或 Agent ping ACK 续期。
+  neck_task_note_host_heartbeat(now_ms);
 }
 
 // 链路状态由本任务写、led 任务与 ROS 桥读：进出都走短临界区。
@@ -54,11 +64,20 @@ static void micro_ros_task_fn(void *parameters) {
   TickType_t last_wake = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(1);
   TickType_t last_sync = xTaskGetTickCount();
+  uint32_t recheck_backoff_ms = 20U;
+  static const uint32_t kRecheckMinMs = 20U;
+  static const uint32_t kRecheckMaxMs = 1000U;
   agent_liveness_init(&g_liveness, millis());
   for (;;) {
+    g_micro_ros_hb.fetch_add(1U, std::memory_order_relaxed);
+    // 独立于 ROS 链路状态每拍推进在途 W25Q64 异步保存，确保断线/超时不会永久锁死 Flash 或 DFU。
+    storage_save_service();
+    dfu_boot_poll_runtime();
+    const bool dfu_pending = dfu_boot_is_reboot_pending();
     switch (link_state_get()) {
     case MICRO_ROS_LINK_WAIT_AGENT:
-      if (agent_liveness_probe_due(&g_liveness, millis())) {
+      if (!dfu_pending && agent_liveness_probe_due_period(
+          &g_liveness, millis(), firmware_runtime_agent_ping_period_ms())) {
         const bool found = RMW_RET_OK == rmw_uros_ping_agent(AGENT_PING_TIMEOUT_MS, 1);
         agent_liveness_probe_result(&g_liveness, millis(), found);
         if (found) link_state_set(MICRO_ROS_LINK_CONNECT);
@@ -73,6 +92,7 @@ static void micro_ros_task_fn(void *parameters) {
         g_link_state = MICRO_ROS_LINK_RUN;
         taskEXIT_CRITICAL();
         last_sync = xTaskGetTickCount();
+        recheck_backoff_ms = kRecheckMinMs;
         micro_ros_note_agent_rx();
       } else {
         ros_bridge_destroy();
@@ -82,35 +102,48 @@ static void micro_ros_task_fn(void *parameters) {
 
     case MICRO_ROS_LINK_RUN: {
       ros_bridge_spin();
-      bool connected = true;
-      if (agent_liveness_probe_due(&g_liveness, millis())) {
-        serial_transport_send_begin();
-        const bool found = RMW_RET_OK == rmw_uros_ping_agent(AGENT_PING_TIMEOUT_MS, 1);
-        serial_transport_send_end();
-        connected = agent_liveness_probe_result(&g_liveness, millis(), found);
-      }
-      if (!connected) {
+      if (ros_bridge_is_finalized()) {
         ros_bridge_destroy();
         link_state_set(MICRO_ROS_LINK_WAIT_AGENT);
-      } else {
-        const uint32_t sync_period = time_clock_valid() ? AGENT_SYNC_PERIOD_MS : 100U;
+        break;
+      }
+      const bool dfu_pending_run = dfu_boot_is_reboot_pending();
+      bool connected = true;
+      if (!dfu_pending_run && agent_liveness_probe_due_period(
+          &g_liveness, millis(), firmware_runtime_agent_ping_period_ms())) {
+        serial_transport_send_begin_sized(kAgentProbeHeadroomBytes);
+        const bool found = RMW_RET_OK == rmw_uros_ping_agent(AGENT_PING_TIMEOUT_MS, 1);
+        serial_transport_send_end();
+        const uint32_t probe_now_ms = millis();
+        if (found) {
+          neck_task_note_host_heartbeat(probe_now_ms);
+        }
+        connected = agent_liveness_probe_result(&g_liveness, probe_now_ms, found);
+      }
+      if (!connected) {
+        link_state_set(MICRO_ROS_LINK_LOST);
+        ros_bridge_destroy();
+        link_state_set(MICRO_ROS_LINK_WAIT_AGENT);
+      } else if (!dfu_pending_run) {
+        const bool need_recheck = time_clock_needs_recheck();
+        const uint32_t sync_period = need_recheck ? recheck_backoff_ms : AGENT_SYNC_PERIOD_MS;
         if ((TickType_t)(xTaskGetTickCount() - last_sync) >= pdMS_TO_TICKS(sync_period)) {
-          // 校时结果显式进入健康门禁；旧非零 epoch 不代表同步仍健康。
-          // 单次 USB 调度抖动超过 20ms 时立即复核两次，避免误判导致 10s 时钟失锁。
-          for (int attempt = 0; attempt < 3; ++attempt) {
-            serial_transport_send_begin();
-            const rmw_ret_t rc = rmw_uros_sync_session(AGENT_SYNC_TIMEOUT_MS);
-            serial_transport_send_end();
-            time_sync_record(rc == RMW_RET_OK,
-                rc == RMW_RET_OK ? rmw_uros_epoch_nanos() : 0);
-            if (time_clock_valid()) {
-              break;
-            }
-            if (attempt < 2) {
-              vTaskDelay(pdMS_TO_TICKS(10));
-            }
-          }
+          // 校时结果显式进入健康门禁；持续失败时指数退避（20..1000ms），避免 20ms 阻塞风暴。
+          serial_transport_send_begin_sized(kAgentProbeHeadroomBytes);
+          const rmw_ret_t rc = rmw_uros_sync_session(AGENT_SYNC_TIMEOUT_MS);
+          serial_transport_send_end();
+          const bool sync_ok = rc == RMW_RET_OK;
+          const int64_t raw_ns = rmw_uros_epoch_nanos();
+          const bool valid_sample = sync_ok && raw_ns > 0;
+          time_sync_record(valid_sample,
+              raw_ns > 0 ? static_cast<uint64_t>(raw_ns) : 0ULL);
           motor_rt_set_clock_valid(time_clock_valid());
+          if (valid_sample && !time_clock_needs_recheck()) {
+            recheck_backoff_ms = kRecheckMinMs;
+          } else if (recheck_backoff_ms < kRecheckMaxMs) {
+            recheck_backoff_ms = (recheck_backoff_ms * 2U < kRecheckMaxMs)
+                ? (recheck_backoff_ms * 2U) : kRecheckMaxMs;
+          }
           last_sync = xTaskGetTickCount();
         }
       }
@@ -155,4 +188,16 @@ bool micro_ros_task_ever_connected(void) {
   ever_connected = g_ever_connected;
   taskEXIT_CRITICAL();
   return ever_connected;
+}
+
+void micro_ros_task_get_link_snapshot(micro_ros_link_state_t *state,
+    bool *ever_connected) {
+  taskENTER_CRITICAL();
+  if (state != nullptr) *state = g_link_state;
+  if (ever_connected != nullptr) *ever_connected = g_ever_connected;
+  taskEXIT_CRITICAL();
+}
+
+uint32_t micro_ros_task_heartbeat(void) {
+  return g_micro_ros_hb.load(std::memory_order_relaxed);
 }

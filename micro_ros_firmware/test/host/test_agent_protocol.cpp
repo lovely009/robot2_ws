@@ -86,8 +86,17 @@ static void test_sparse_enable_does_not_authorize_unselected_discovery() {
     motor_control_on_raw_frame(&ctx, &frame);
     auto &entry = ctx.entries[id - 1];
     entry.profile = motor_control_profile_at(1);
-    entry.dev_raw_present |= (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
+    entry.dev_raw_present |=
+        (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
     entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000;
     entry.lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
   }
   control_command_snapshot_t command{};
@@ -225,10 +234,16 @@ static void test_real_gate_stop_bypasses_full_fifo_and_retired_policy() {
   policy.policy_generation = 901;
   ctx.entry_count = 1;
   ctx.entries[0].used = true;
+  ctx.entries[0].online = true;
   ctx.entries[0].motor_id = 1;
+  ctx.entries[0].node = 1;
+  ctx.entries[0].profile = motor_control_profile_at(0);
+  ctx.entries[0].adapter = ctx.entries[0].profile->protocol;
+  ctx.entries[0].lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
   policy.target_count = 1;
   policy.targets[0].motor_id = 1;
   policy.targets[0].enabled = true;
+  policy.targets[0].confirm_unprotected = true;
   policy.lease_id = gate.authority.lease_id;
   assert(agent_gate_submit_policy(&gate, &mailbox, &policy, 110));
   agent_gate_step(&gate, &mailbox, &ctx, 115, true);
@@ -340,8 +355,17 @@ static void test_sparse_disable_full_fifo_discards_pending_enable() {
     entry.node = (uint16_t)(i + 1U);
     entry.adapter = profile->protocol;
     entry.profile = profile;
-    entry.dev_raw_present |= (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
+    entry.dev_raw_present |=
+        (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                   (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
     entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250;
+    entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000;
     entry.lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
     entry.online = true;
     entry.policy_enable = true;
@@ -414,9 +438,10 @@ static void test_sparse_disable_full_fifo_discards_pending_enable() {
   old_policy.request_id = 601;
   old_policy.received_tick_ms = 103;
   old_policy.valid_until_tick_ms = 203;
+  // 旧队列策略（代数等于 barrier）在提交阶段即被拒，且不得复活 motor1。
   old_policy.lease_id = gate.authority.lease_id;
-  assert(agent_gate_submit_policy(&gate, &mailbox, &old_policy, 103));
-  assert(mailbox.policy.pending);
+  assert(!agent_gate_submit_policy(&gate, &mailbox, &old_policy, 103));
+  assert(!mailbox.policy.pending);
   agent_gate_step(&gate, &mailbox, &ctx, 104, true);
   assert(!ctx.entries[0].policy_enable);
   assert(ctx.entries[1].policy_enable);
@@ -538,7 +563,159 @@ static void test_policy_target_count_bounds_and_null_mailbox() {
   assert(!agent_gate_submit_command(&gate, nullptr, &cmd, 100));
 }
 
+static void test_new_lease_handoff_without_manual_take_revocation() {
+  agent_control_gate_t gate{};
+  control_mailbox_t mailbox{};
+  motor_control_context_t ctx{};
+  control_mailbox_init(&mailbox);
+  motor_control_init(&ctx, nullptr, 0);
+  agent_gate_begin_session(&gate, &mailbox, 123);
+  control_mailbox_request_agent_connected(&mailbox, true);
+  agent_gate_service(&gate, &mailbox, &ctx, 99, true);
+
+  const motor_protocol_model_profile_t *profile = motor_control_profile_at(1);
+  assert(profile != nullptr);
+  ctx.entry_count = 1;
+  ctx.entries[0].used = true;
+  ctx.entries[0].motor_id = 1;
+  ctx.entries[0].node = 1;
+  ctx.entries[0].adapter = profile->protocol;
+  ctx.entries[0].profile = profile;
+  ctx.entries[0].dev_raw_present |=
+      (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+  ctx.entries[0].dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+  ctx.entries[0].dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000;
+  ctx.entries[0].dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500;
+  ctx.entries[0].dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250;
+  ctx.entries[0].dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000;
+  ctx.entries[0].lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
+  ctx.entries[0].online = true;
+
+  const uint64_t lease1 = 123ULL * CONTROL_LEASE_SESSION_STRIDE + 1ULL;
+  const uint64_t lease2 = 123ULL * CONTROL_LEASE_SESSION_STRIDE + 2ULL;
+  assert(control_lease_submit(&gate.authority, 123, lease1, 1, 300, true, 100));
+  assert(!gate.authority.revoke_pending);
+
+  control_command_snapshot_t cmd{};
+  cmd.session_id = 123; cmd.sequence = 1;
+  cmd.received_tick_ms = 100; cmd.valid_until_tick_ms = 150;
+  cmd.lease_id = lease1;
+  assert(agent_gate_submit_command(&gate, &mailbox, &cmd, 100));
+
+  control_policy_snapshot_t pol{};
+  pol.request_id = 1; pol.policy_generation = 1;
+  pol.received_tick_ms = 100; pol.valid_until_tick_ms = 180;
+  pol.target_count = 1; pol.targets[0].motor_id = 1;
+  pol.targets[0].enabled = true; pol.targets[0].confirm_unprotected = true;
+  pol.lease_id = lease1;
+  assert(agent_gate_submit_policy(&gate, &mailbox, &pol, 100));
+  agent_gate_step(&gate, &mailbox, &ctx, 101, true);
+  assert(ctx.authorized && ctx.entries[0].policy_enable);
+
+  // Replace active lease1 with lease2 WITHOUT calling control_lease_take_revocation,
+  // and immediately submit new-lease command + policy before agent_gate_step.
+  const uint32_t stops_before = gate.link.stop_generation;
+  assert(control_lease_submit(&gate.authority, 123, lease2, 1, 350, true, 110));
+  assert(gate.authority.revoke_pending);
+  cmd.sequence = 2; cmd.received_tick_ms = 110; cmd.valid_until_tick_ms = 160;
+  cmd.lease_id = lease2;
+  assert(agent_gate_submit_command(&gate, &mailbox, &cmd, 110));
+  pol.request_id = 2; pol.policy_generation = 2;
+  pol.received_tick_ms = 110; pol.valid_until_tick_ms = 190;
+  pol.lease_id = lease2;
+  assert(agent_gate_submit_policy(&gate, &mailbox, &pol, 110));
+
+  agent_gate_step(&gate, &mailbox, &ctx, 111, true);
+  assert(gate.link.stop_generation == stops_before + 1U);
+  assert(gate.link.lease_valid);
+  assert(ctx.authorized && ctx.entries[0].policy_enable);
+  assert(ctx.entries[0].policy_generation == 2);
+}
+
+static void test_post_revoke_clears_lease_valid_and_rejects_policy() {
+  agent_link_t link{};
+  agent_link_reset(&link);
+  agent_link_poll(&link, 0, true, true);
+  agent_link_accept_command(&link, 1, 0);
+  assert(agent_link_accept_policy(&link, 1, 0));
+  assert(link.have_command && link.lease_valid);
+  assert(agent_link_poll(&link, 10, false, true) & AGENT_LINK_REVOKE);
+  assert(!link.have_command && !link.lease_valid && link.revoked);
+  agent_link_poll(&link, 11, true, true);
+  assert(!link.have_command && !link.lease_valid && link.revoked);
+  assert(!agent_link_accept_policy(&link, 2, 11));
+}
+
+static void test_set_enable_union_and_barrier_no_rollback() {
+  control_mailbox_config_request_t req{};
+  req.kind = CONTROL_MAILBOX_CONFIG_SET_ENABLE;
+  req.value.set_enable.enable = false;
+  req.value.set_enable.confirm_unprotected = true;
+  assert(!req.value.set_enable.enable);
+  assert(req.value.set_enable.confirm_unprotected);
+
+  const motor_protocol_adapter_t *adapters[] = {&motor_protocol_vaxor_adapter};
+  motor_control_context_t ctx{};
+  control_mailbox_t mailbox{};
+  agent_control_gate_t gate{};
+  control_mailbox_init(&mailbox);
+  motor_control_init(&ctx, adapters, 1);
+  agent_gate_begin_session(&gate, &mailbox, 123);
+  fixture_lease(gate);
+  control_mailbox_request_agent_connected(&mailbox, true);
+  agent_gate_service(&gate, &mailbox, &ctx, 100, true);
+
+  motor_protocol_raw_frame_t frame{};
+  frame.can_id = 0x201U;
+  frame.dlc = 12U;
+  frame.is_fd = true;
+  frame.rx_tick_ms = 100;
+  motor_control_on_raw_frame(&ctx, &frame);
+  agent_gate_service(&gate, &mailbox, &ctx, 101, true);
+
+  control_command_snapshot_t cmd{};
+  cmd.session_id = 123;
+  cmd.sequence = 1;
+  cmd.received_tick_ms = 101;
+  cmd.valid_until_tick_ms = 150;
+  cmd.lease_id = gate.authority.lease_id;
+  assert(agent_gate_submit_command(&gate, &mailbox, &cmd, 101));
+
+  control_policy_snapshot_t pol{};
+  pol.policy_generation = 3U;
+  pol.valid_until_tick_ms = 200;
+  pol.target_count = 1;
+  pol.targets[0].motor_id = 1;
+  pol.targets[0].enabled = true;
+  pol.lease_id = gate.authority.lease_id;
+  assert(agent_gate_submit_policy(&gate, &mailbox, &pol, 102));
+  agent_gate_request_stop(&gate);
+  agent_gate_step(&gate, &mailbox, &ctx, 103, true);
+  assert(gate.link.barrier_generation == 3U);
+  assert(!ctx.entries[0].policy_enable);
+
+  // Stale generation <= barrier_generation rejected without barrier rollback
+  fixture_lease(gate, 104);
+  cmd.sequence = 2;
+  cmd.received_tick_ms = 104;
+  cmd.valid_until_tick_ms = 160;
+  cmd.lease_id = gate.authority.lease_id;
+  assert(agent_gate_submit_command(&gate, &mailbox, &cmd, 104));
+  pol.policy_generation = 3U;
+  pol.lease_id = gate.authority.lease_id;
+  assert(!agent_gate_submit_policy(&gate, &mailbox, &pol, 104));
+  agent_gate_step(&gate, &mailbox, &ctx, 105, true);
+  assert(gate.link.barrier_generation == 3U);
+  assert(!ctx.entries[0].policy_enable);
+}
+
 int main() {
+  test_new_lease_handoff_without_manual_take_revocation();
+  test_post_revoke_clears_lease_valid_and_rejects_policy();
   test_policy_target_count_bounds_and_null_mailbox();
   test_snapshot_renews_only_existing_authority_atomically();
   test_authority_heartbeat_does_not_refresh_motion_deadline();
@@ -556,4 +733,90 @@ int main() {
   test_deadline_window_and_request_ttl();
   test_stop_barrier_includes_queued_policy();
   test_lease_soft_stop_then_revoke_and_clock_loss();
+  test_set_enable_union_and_barrier_no_rollback();
+
+  // Verify two-phase pop -> execute -> commit produces identical gate & kernel state
+  {
+    const motor_protocol_adapter_t *adapters[] = {&motor_protocol_cerb_adapter};
+    motor_control_context_t ctx_a{}, ctx_b{};
+    control_mailbox_t mb_a{}, mb_b{};
+    agent_control_gate_t gate_a{}, gate_b{};
+    control_mailbox_init(&mb_a); control_mailbox_init(&mb_b);
+    motor_control_init(&ctx_a, adapters, 1); motor_control_init(&ctx_b, adapters, 1);
+    agent_gate_begin_session(&gate_a, &mb_a, 777);
+    agent_gate_begin_session(&gate_b, &mb_b, 777);
+    fixture_lease(gate_a, 100); fixture_lease(gate_b, 100);
+    control_mailbox_request_agent_connected(&mb_a, true);
+    control_mailbox_request_agent_connected(&mb_b, true);
+    agent_gate_service(&gate_a, &mb_a, &ctx_a, 100, true);
+    agent_gate_service(&gate_b, &mb_b, &ctx_b, 100, true);
+
+    control_command_snapshot_t cmd{};
+    cmd.session_id = 777; cmd.sequence = 1;
+    cmd.received_tick_ms = 100; cmd.valid_until_tick_ms = 160;
+    cmd.lease_id = gate_a.authority.lease_id;
+    assert(agent_gate_submit_command(&gate_a, &mb_a, &cmd, 100));
+    cmd.lease_id = gate_b.authority.lease_id;
+    assert(agent_gate_submit_command(&gate_b, &mb_b, &cmd, 100));
+
+    control_policy_snapshot_t pol{};
+    pol.request_id = 42; pol.received_tick_ms = 100; pol.valid_until_tick_ms = 180;
+    pol.policy_generation = 1; pol.target_count = 1;
+    pol.targets[0] = {1, true, 10.0f, 1.0f, false, 0.0f};
+    pol.lease_id = gate_a.authority.lease_id;
+    assert(agent_gate_submit_policy(&gate_a, &mb_a, &pol, 100));
+    pol.lease_id = gate_b.authority.lease_id;
+    assert(agent_gate_submit_policy(&gate_b, &mb_b, &pol, 100));
+
+    agent_gate_step(&gate_a, &mb_a, &ctx_a, 101, true);
+
+    agent_gate_actions_t actions{};
+    agent_gate_feedback_t fb{};
+    agent_gate_pop_step_actions(&gate_b, &mb_b, 101, true, &actions);
+    (void)agent_gate_execute_actions(&actions, &ctx_b, 101, &fb);
+    agent_gate_commit_feedback(&gate_b, &fb);
+
+    assert(gate_a.kernel_authorized == gate_b.kernel_authorized);
+    assert(gate_a.applied_policy_generation == gate_b.applied_policy_generation);
+    assert(gate_a.link.authorized == gate_b.link.authorized);
+  }
+
+  // 回归：1) begin_session + set_connected + set_clock_valid 无 1ms 拒绝窗口；
+  // 2) 空心跳不铸造新控制租约；3) 早退拒绝计入 command_rejected_count。
+  {
+    control_mailbox_t mb{};
+    agent_control_gate_t gate{};
+    control_mailbox_init(&mb);
+    agent_gate_begin_session(&gate, &mb, 900);
+    agent_gate_set_clock_valid(&gate, true);
+    agent_gate_set_connected(&gate, &mb, true);
+
+    uint64_t lease_id = 0U;
+    uint32_t lease_seq = 0U, lease_epoch = 0U;
+    control_command_snapshot_t hb{};
+    hb.session_id = 900;
+    hb.sequence = 1;
+    hb.received_tick_ms = 100;
+    hb.valid_until_tick_ms = 160;
+    hb.target_count = 0;
+    assert(agent_gate_submit_command_with_lease(&gate, &mb, &hb, 900,
+        &lease_id, &lease_seq, &lease_epoch, 250U, false, 100U));
+    assert(lease_id == 0U && lease_seq == 0U && lease_epoch == 0U);
+    agent_gate_status_t st{};
+    agent_gate_copy_status(&gate, 100U, &st);
+    assert(!st.authority.active && st.lease_valid);
+
+    // 携带 target 但尚无租约时必须拒绝并累加 command_rejected_count。
+    control_command_snapshot_t bad_cmd{};
+    bad_cmd.session_id = 900;
+    bad_cmd.sequence = 2;
+    bad_cmd.received_tick_ms = 101;
+    bad_cmd.valid_until_tick_ms = 161;
+    bad_cmd.target_count = 1;
+    bad_cmd.targets[0].motor_id = 1;
+    const uint32_t rej_before = mb.command_rejected_count;
+    assert(!agent_gate_submit_command_with_lease(&gate, &mb, &bad_cmd, 900,
+        &lease_id, &lease_seq, &lease_epoch, 250U, true, 101U));
+    assert(mb.command_rejected_count == rej_before + 1U);
+  }
 }

@@ -10,8 +10,8 @@ static bool adc1_vbat_ready = false;
 enum { TRANSFER_TIMEOUT_US = 100 };
 
 // DMA1 不能访问 DTCM，调用方的栈也可能在可缓存内存。D2 暂存区由 MPU 设为非缓存。
-static uint8_t dma_tx[CAN4_SPI_MAX_BYTES] __attribute__((section(".dma_noinit"), aligned(4)));
-static uint8_t dma_rx[CAN4_SPI_MAX_BYTES] __attribute__((section(".dma_noinit"), aligned(4)));
+static uint8_t dma_tx[CAN4_SPI_MAX_BYTES] __attribute__((section(".dma_noinit"), aligned(32)));
+static uint8_t dma_rx[CAN4_SPI_MAX_BYTES] __attribute__((section(".dma_noinit"), aligned(32)));
 static volatile enum { IDLE, WAIT_TASK, WAIT_EVENT, WAIT_DMA_TAIL, COMPLETE, FAILED } dma_state;
 static volatile struct can4_dma_diagnostics {
   uint32_t reads, writes, timeouts, max_eot_us;
@@ -126,7 +126,17 @@ static bool transfer_polled(const uint8_t *tx, uint8_t *rx, uint16_t length) {
 // SPI3 EOT 与 TIM23 同一抢占优先级。先关两个事件源再唤醒，早到的通知也可被任务取走。
 static void finish_dma_from_isr(void) {
   bool wake_task = dma_state == WAIT_TASK;
-  if (!wake_task && dma_state != WAIT_EVENT) return;
+  if (!wake_task && dma_state != WAIT_EVENT) {
+    // 伪中断防护：状态不匹配时必须清外设中断使能与挂起位，避免无限重入形成中断风暴。
+    SPI3->IER = 0U;
+    SPI3->IFCR = SPI_CLEAR;
+    TIM23->DIER = 0U;
+    TIM23->SR = 0U;
+    TIM23->CR1 = TIM_CR1_OPM;
+    NVIC_ClearPendingIRQ(SPI3_IRQn);
+    NVIC_ClearPendingIRQ(TIM23_IRQn);
+    return;
+  }
   uint32_t status = SPI3->SR;
   uint32_t flags = DMA1->LISR;
   uint32_t elapsed = TIM23->CNT;
@@ -186,6 +196,9 @@ static bool transfer_dma(const uint8_t *tx, uint8_t *rx, uint16_t length, bool m
 
   MODIFY_REG(SPI3->CR2, SPI_CR2_TSIZE, length);
   SET_BIT(SPI3->CFG1, SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN);
+  if (may_block) {
+    (void)can4_spi_wait_dma(0U); // 武装前排空残留通知
+  }
   SPI3->IFCR = SPI_CLEAR;
   TIM23->CNT = 0U;
   TIM23->SR = 0U;
@@ -204,32 +217,50 @@ static bool transfer_dma(const uint8_t *tx, uint8_t *rx, uint16_t length, bool m
   __set_PRIMASK(primask);
 
   if (may_block) {
-    can4_spi_wait_dma();
+    const uint32_t wait_start = HAL_GetTick();
+    while (dma_state == WAIT_TASK) {
+      const uint32_t elapsed = HAL_GetTick() - wait_start;
+      if (elapsed >= 2U) {
+        break;
+      }
+      (void)can4_spi_wait_dma(2U - elapsed);
+    }
   } else {
     // TX 从调度器出队到 UINC|TXREQ 之间不让低优先级任务插入（~40 us 短等，不进 C-Sleep）。
     while (dma_state == WAIT_EVENT) __NOP();
   }
   bool ok = dma_state == COMPLETE;
   while (dma_state == WAIT_DMA_TAIL) {
-    // EOT 早于最后一次内存写时，TIM23 继续计时，覆盖任务重新获得 CPU 的时间。
+    // EOT 按时到达但末拍 RX DMA 晚观察到 TC：先判错误与双 TC，最后才判 UIF 超时。
     uint32_t flags = DMA1->LISR;
-    if (TIM23->SR & TIM_SR_UIF) {
-      ++g_can4_dma_diag.timeouts;
-      break;
-    }
     if (flags & DMA_ERRORS) break;
     if ((flags & DMA_DONE) == DMA_DONE) {
       ok = true;
       break;
     }
+    if (TIM23->SR & TIM_SR_UIF) {
+      ++g_can4_dma_diag.timeouts;
+      break;
+    }
   }
+  primask = __get_PRIMASK();
+  __disable_irq();
+  SPI3->IER = 0U;
+  TIM23->DIER = 0U;
   TIM23->CR1 = TIM_CR1_OPM;
   TIM23->SR = 0U;
   CLEAR_BIT(SPI3->CR1, SPI_CR1_SPE);
   CLEAR_BIT(SPI3->CFG1, SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN);
-  if (!stop_streams()) ok = false;
   SPI3->IFCR = SPI_CLEAR;
+  NVIC_ClearPendingIRQ(SPI3_IRQn);
+  NVIC_ClearPendingIRQ(TIM23_IRQn);
+  GPIOB->BSRR = GPIO_PIN_9; // 无论正常完成或超时中止，强制释放 nCS
   dma_state = IDLE;
+  __set_PRIMASK(primask);
+  if (may_block) {
+    (void)can4_spi_wait_dma(0U); // 恢复中断后排空关中断前夕迟到的通知
+  }
+  if (!stop_streams()) ok = false;
   __DMB();
   if (ok) {
     memcpy(rx, dma_rx, length);
@@ -257,16 +288,21 @@ void can4_spi_power_set(bool on) {
   GPIO_InitTypeDef pin = {0};
   if (!on) {
     if (spi3_initialized) {
+      const uint32_t primask = __get_PRIMASK();
+      __disable_irq();
       TIM23->CR1 = TIM_CR1_OPM;
       TIM23->DIER = 0U;
       TIM23->SR = 0U;
       SPI3->IER = 0U;
       CLEAR_BIT(SPI3->CR1, SPI_CR1_SPE);
       CLEAR_BIT(SPI3->CFG1, SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN);
-      (void)stop_streams();
       SPI3->IFCR = SPI_CLEAR;
+      NVIC_ClearPendingIRQ(SPI3_IRQn);
+      NVIC_ClearPendingIRQ(TIM23_IRQn);
       dma_state = IDLE;
       spi3_initialized = false;
+      __set_PRIMASK(primask);
+      (void)stop_streams();
     }
 
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_15, GPIO_PIN_RESET);
@@ -352,6 +388,7 @@ bool can4_ext_power_mv(uint32_t *out_mv) {
     adc1_vbat.Init.OversamplingMode = DISABLE;
     if (HAL_ADC_Init(&adc1_vbat) != HAL_OK ||
         HAL_ADCEx_Calibration_Start(&adc1_vbat, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) != HAL_OK) {
+      (void)HAL_ADC_DeInit(&adc1_vbat);
       adc1_init_backoff = true;
       adc1_fail_tick_ms = HAL_GetTick();
       return false;
@@ -365,6 +402,7 @@ bool can4_ext_power_mv(uint32_t *out_mv) {
     ch.OffsetNumber = ADC_OFFSET_NONE;
     ch.Offset = 0U;
     if (HAL_ADC_ConfigChannel(&adc1_vbat, &ch) != HAL_OK) {
+      (void)HAL_ADC_DeInit(&adc1_vbat);
       adc1_init_backoff = true;
       adc1_fail_tick_ms = HAL_GetTick();
       return false;

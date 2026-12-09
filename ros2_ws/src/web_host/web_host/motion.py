@@ -9,24 +9,45 @@ import subprocess
 import sys
 import tempfile
 import threading
-from urllib.parse import urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
 
+_GENERIC_PROFILES_CACHE: dict = {}
+_GENERIC_PROFILES_CACHE_LIMIT = 4
+
+
+def _load_generic_profiles(presets_path: Path):
+    import yaml
+    raw_bytes = presets_path.read_bytes()
+    key = (str(presets_path), hashlib.sha256(raw_bytes).digest())
+    cached = _GENERIC_PROFILES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+    profiles = (yaml.load(raw_bytes, Loader=loader) or {}).get('profiles', [])
+    _GENERIC_PROFILES_CACHE[key] = profiles
+    while len(_GENERIC_PROFILES_CACHE) > _GENERIC_PROFILES_CACHE_LIMIT:
+        _GENERIC_PROFILES_CACHE.pop(next(iter(_GENERIC_PROFILES_CACHE)))
+    return profiles
+
+
 class MotionJobs:
-    def __init__(self, actions_dir=None, profiles_dir=None, models_root=None, cache_dir=None):
+    def __init__(self, actions_dir=None, profiles_dir=None, models_root=None, cache_dir=None,
+                 popen_factory=subprocess.Popen):
         self.actions_dir = Path(actions_dir) if actions_dir is not None else None
         self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else None
         self.models_root = models_root
         from .motion_cache import ResultCache
         self.cache = ResultCache(cache_dir) if cache_dir is not None else None
+        self.popen_factory = popen_factory
         self.directory = tempfile.TemporaryDirectory(prefix='workbench-motion-')
         self.jobs = {}
         self.lock = threading.RLock()
         self.stopping = threading.Event()
         self.thread = None
         self._proc = None
+        self._robot_cache = None
 
     @staticmethod
     def _source_name(name):
@@ -67,7 +88,8 @@ class MotionJobs:
     def _generic_mapping(self, job, request, known=None):
         from bvh_broadcaster.generic_retarget import GenericRetargeter, analyze
         clip, directory = job['clip'], job['directory']
-        analysis = analyze(directory / 'robot.urdf', clip, up_axis=job['up_axis'], scale=job['scale'])
+        analysis = analyze(directory / 'robot.urdf', clip, up_axis=job['up_axis'], scale=job['scale'],
+                           robot=job.get('_parsed_robot'))
         matched_preset = None
         if known and 'arms' in known:
             pairs = {r: s for arm in known['arms'].values() for r, s in zip(arm['robot'], arm['source'])}
@@ -76,11 +98,10 @@ class MotionJobs:
                 target.update(source=pairs.get(target['target'], ''), reason='已有双臂部位对应，请核对')
         else:
             from ament_index_python.packages import get_package_share_directory
-            import yaml
             presets = Path(get_package_share_directory('bvh_broadcaster')) / 'config/generic_profiles.yaml'
             if presets.is_file():
                 digest = hashlib.sha256(request['urdf_text'].replace('\r\n', '\n').encode()).hexdigest()
-                for preset in yaml.safe_load(presets.read_text()).get('profiles', []):
+                for preset in _load_generic_profiles(presets):
                     if preset['urdf_sha256'] != digest:
                         continue
                     source_names = {j.name for j in clip.joints}
@@ -216,9 +237,17 @@ class MotionJobs:
                 up_axis, position_mode, source_basis = prepare_source(clip, up_axis)
                 if generic:
                     from bvh_broadcaster.generic_retarget import _Robot
-                    parsed_robot = _Robot(directory / 'robot.urdf')
+                    if self._robot_cache is not None:
+                        urdf_digest = hashlib.sha256(urdf_text.encode('utf-8')).digest()
+                        parsed_robot = self._robot_cache.get(urdf_digest)
+                        if parsed_robot is None:
+                            parsed_robot = _Robot(directory / 'robot.urdf')
+                            self._robot_cache[urdf_digest] = parsed_robot
+                    else:
+                        parsed_robot = _Robot(directory / 'robot.urdf')
                     model = parsed_robot.model
                 else:
+                    parsed_robot = None
                     model = pin.buildModelFromUrdf(str(directory / 'robot.urdf'))
                 if not generic and (model.nq < 1 or any(j.nq != 1 or j.nv != 1 for j in list(model.joints)[1:])
                         or not np.isfinite([model.lowerPositionLimit, model.upperPositionLimit,
@@ -243,6 +272,8 @@ class MotionJobs:
                 self.jobs[key] = {'directory': directory, 'clip': clip, 'scale': scale,
                                   'up_axis': up_axis, 'source_basis': source_basis,
                                   'status': status, 'simulation': simulation}
+                if parsed_robot is not None:
+                    self.jobs[key]['_parsed_robot'] = parsed_robot
                 if generic:
                     builtin = (automatic and not simulation and not any(parsed_robot.missing)
                                and all(j.get('type') == 'revolute' and j.find('mimic') is None
@@ -338,13 +369,37 @@ class MotionJobs:
             (directory / 'worker_input.json').write_text(
                 json.dumps(worker_input), encoding='utf-8'
             )
-            proc = subprocess.Popen(
+            proc = self.popen_factory(
                 [sys.executable, '-u', '-m', 'web_host.motion_worker', str(directory)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
             self._proc = proc
+            stderr_chunks = []
+            stderr_total = 0
+            stderr_limit = 256 * 1024
+
+            def _drain_stderr():
+                nonlocal stderr_total
+                if proc.stderr is None:
+                    return
+                try:
+                    while True:
+                        chunk = proc.stderr.read(4096)
+                        if not chunk:
+                            break
+                        if stderr_total < stderr_limit:
+                            keep = chunk[:stderr_limit - stderr_total]
+                            stderr_chunks.append(keep)
+                            stderr_total += len(keep)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(
+                target=_drain_stderr, name='motion-stderr-drain', daemon=True,
+            )
+            stderr_thread.start()
             try:
                 assert proc.stdout is not None
                 for raw_line in proc.stdout:
@@ -361,12 +416,13 @@ class MotionJobs:
                             job['status']['progress'] = pct
                 rc = proc.wait()
             finally:
+                stderr_thread.join(timeout=2.0)
                 self._proc = None
             if rc != 0:
                 err_file = directory / 'worker_error.txt'
                 err = err_file.read_text(encoding='utf-8').strip() if err_file.is_file() else ''
-                if not err and proc.stderr is not None:
-                    err = proc.stderr.read().strip()
+                if not err:
+                    err = ''.join(stderr_chunks).strip()
                 raise RuntimeError(err or '动作转换子进程失败')
             summary = json.loads((directory / 'report.json').read_text(encoding='utf-8'))
             if self.cache is not None:
@@ -398,74 +454,3 @@ class MotionJobs:
             self.thread.join(timeout=10)
         if not self.thread or not self.thread.is_alive():
             self.directory.cleanup()
-
-
-def handle_motion(handler, jobs):
-    """Shared HTTP adapter for the production server and isolated browser tests."""
-    path = urlsplit(handler.path).path
-    if not path.startswith('/api/motion/'):
-        return False
-
-    def send(status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        handler.send_response(status)
-        handler.send_header('Content-Type', 'application/json; charset=utf-8')
-        handler.send_header('Content-Length', str(len(body)))
-        handler.send_header('Cache-Control', 'no-store')
-        handler.end_headers()
-        handler.wfile.write(body)
-
-    try:
-        parts = path.strip('/').split('/')
-        if handler.command == 'POST':
-            from .bff.security import same_origin
-            origin = handler.headers.get('Origin')
-            if origin is not None and not same_origin(origin, handler.headers.get('Host', '')):
-                send(403, {'error': '只接受同源动作请求'})
-                return True
-            if handler.headers.get_content_type() != 'application/json':
-                send(415, {'error': '动作请求必须为 application/json'})
-                return True
-            length = int(handler.headers.get('Content-Length', '0'))
-            if not 0 < length <= 24 * 1024 * 1024:
-                send(413, {'error': '导入文件合计不能超过 24 MB'})
-                return True
-            request = json.loads(handler.rfile.read(length))
-            if not isinstance(request, dict):
-                raise ValueError('动作请求必须是 JSON 对象')
-            if parts == ['api', 'motion', 'jobs']:
-                send(202, jobs.create(request))
-            elif len(parts) == 5 and parts[:3] == ['api', 'motion', 'jobs'] and parts[4] == 'convert':
-                if type(request.get('remember_mapping', False)) is not bool:
-                    raise ValueError('记住映射选项必须为布尔值')
-                send(202, jobs.start(parts[3], request.get('mapping'),
-                                     remember=request.get('remember_mapping', False)))
-            else:
-                send(404, {'error': '动作接口不存在'})
-        elif handler.command == 'GET' and parts == ['api', 'motion', 'sources']:
-            send(200, {'sources': jobs.sources()})
-        elif handler.command == 'GET' and parts[:3] == ['api', 'motion', 'jobs']:
-            if len(parts) == 4:
-                send(200, jobs.status(parts[3]))
-            elif len(parts) == 5:
-                body = jobs.result(parts[3], parts[4])
-                handler.send_response(200)
-                content_types = {'motion.npz': 'application/octet-stream', 'robot.urdf': 'application/xml; charset=utf-8'}
-                handler.send_header('Content-Type', content_types.get(parts[4], 'application/json; charset=utf-8'))
-                handler.send_header('Content-Length', str(len(body)))
-                handler.send_header('Cache-Control', 'no-store')
-                if parts[4] != 'preview.json':
-                    handler.send_header('Content-Disposition', f'attachment; filename="{parts[4]}"')
-                handler.end_headers()
-                handler.wfile.write(body)
-            else:
-                send(404, {'error': '动作接口不存在'})
-        else:
-            send(404, {'error': '动作接口不存在'})
-    except FileNotFoundError as exc:
-        send(404, {'error': str(exc)})
-    except ImportError:
-        send(503, {'error': '转换组件未就绪，请构建 bvh_broadcaster 并加载 ROS 工作区环境'})
-    except Exception as exc:
-        send(400, {'error': str(exc)})
-    return True

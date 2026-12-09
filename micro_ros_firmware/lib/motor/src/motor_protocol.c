@@ -42,7 +42,7 @@ static uint32_t read_le(const uint8_t *data, size_t width) {
 
 uint32_t motor_protocol_float_to_uint(double value, double low, double high,
     unsigned bits) {
-  if (!(high > low) || bits == 0U || bits > 31U) {
+  if (!isfinite(value) || !(high > low) || bits == 0U || bits > 31U) {
     return 0U;
   }
   value = clamp_double(value, low, high);
@@ -123,7 +123,14 @@ uint32_t motor_protocol_limit_joint_nm_to_ma(double joint_nm_per_amp,
   if (!(joint_nm_per_amp > 0.0) || !(joint_nm > 0.0)) {
     return 0U;
   }
-  return (uint32_t)llround(joint_nm / joint_nm_per_amp * 1000.0);
+  const double ma = joint_nm / joint_nm_per_amp * 1000.0;
+  if (!isfinite(ma) || ma >= (double)UINT32_MAX) {
+    return UINT32_MAX;
+  }
+  if (ma <= 0.0) {
+    return 0U;
+  }
+  return (uint32_t)llround(ma);
 }
 
 double motor_protocol_cerb_motor_ma_to_joint_nm(double torque_constant,
@@ -237,7 +244,7 @@ bool motor_protocol_unpack_cerb_feedback(
       (data[11] & 0x20U) != 0U) {
     return false;
   }
-  state->position = read_be_i16(data) / 182.0 * MOTOR_PROTOCOL_PI / 180.0;
+  state->position = read_be_i16(data) * MOTOR_PROTOCOL_PI / 32768.0;
   state->velocity = read_be_i16(data + 2U) * 2.0 * MOTOR_PROTOCOL_PI / 60.0;
   state->effort = read_be_i16(data + 4U) * MOTOR_PROTOCOL_CERB_CURRENT_CODE_A;
   return true;
@@ -257,10 +264,18 @@ float motor_protocol_cerb_feedback_temperature_c(const uint8_t *data,
 // VAXOR：25/30 mm MIT 与自主状态反馈
 // ===========================================================================
 static uint16_t vaxor_velocity_to_code(double velocity_rad_s) {
-  int32_t rpm10 =
-      (int32_t)llround(velocity_rad_s * 60.0 / (2.0 * MOTOR_PROTOCOL_PI) * 10.0);
-  rpm10 = clamp_i32(rpm10, -MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT,
-      MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT);
+  const double raw =
+      velocity_rad_s * 60.0 / (2.0 * MOTOR_PROTOCOL_PI) * 10.0;
+  int32_t rpm10 = 0;
+  if (raw <= (double)(-MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT)) {
+    rpm10 = -MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT;
+  } else if (raw >= (double)MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT) {
+    rpm10 = MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT;
+  } else if (isfinite(raw)) {
+    rpm10 = (int32_t)clamp_i64(llround(raw),
+        -MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT,
+        MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT);
+  }
   return (uint16_t)(rpm10 + 0x8000);
 }
 
@@ -270,9 +285,16 @@ static double vaxor_code_to_velocity(uint16_t code) {
 }
 
 static uint32_t vaxor_position_to_code(double position_rad) {
-  int64_t ticks = llround(position_rad / (2.0 * MOTOR_PROTOCOL_PI) *
-      (double)MOTOR_PROTOCOL_VAXOR_TICKS_PER_REV);
-  ticks = clamp_i64(ticks, -MOTOR_PROTOCOL_VAXOR_POSITION_TICK_LIMIT,
+  if (!isfinite(position_rad)) {
+    return 0x80000000U;
+  }
+  const double ticks_d = position_rad / (2.0 * MOTOR_PROTOCOL_PI) *
+      (double)MOTOR_PROTOCOL_VAXOR_TICKS_PER_REV;
+  const double clamped_d = clamp_double(ticks_d,
+      -(double)MOTOR_PROTOCOL_VAXOR_POSITION_TICK_LIMIT,
+      (double)MOTOR_PROTOCOL_VAXOR_POSITION_TICK_LIMIT);
+  const int64_t ticks = clamp_i64(llround(clamped_d),
+      -MOTOR_PROTOCOL_VAXOR_POSITION_TICK_LIMIT,
       MOTOR_PROTOCOL_VAXOR_POSITION_TICK_LIMIT);
   return (uint32_t)(ticks + INT64_C(0x80000000));
 }
@@ -283,9 +305,15 @@ static double vaxor_code_to_position(uint32_t code) {
 }
 
 static uint16_t vaxor_current_to_code(double current_a) {
-  int32_t raw =
-      (int32_t)llround(current_a / MOTOR_PROTOCOL_VAXOR_CURRENT_SCALE_A);
-  raw = clamp_i32(raw, -32768, 32767);
+  const double raw_d = current_a / MOTOR_PROTOCOL_VAXOR_CURRENT_SCALE_A;
+  int32_t raw = 0;
+  if (raw_d <= -32768.0) {
+    raw = -32768;
+  } else if (raw_d >= 32767.0) {
+    raw = 32767;
+  } else if (isfinite(raw_d)) {
+    raw = (int32_t)clamp_i64(llround(raw_d), -32768, 32767);
+  }
   return (uint16_t)(raw + 0x8000);
 }
 
@@ -317,10 +345,14 @@ void motor_protocol_pack_vaxor_command(const motor_protocol_joint_command_t *com
     uint8_t out[12]) {
   uint32_t position = vaxor_position_to_code(command->position);
   uint16_t velocity = vaxor_velocity_to_code(command->velocity);
-  uint16_t kp = (uint16_t)clamp_i64(
-      llround(command->kp / MOTOR_PROTOCOL_VAXOR_KP_SCALE), 0, 0xffff);
-  uint16_t kd = (uint16_t)clamp_i64(
-      llround(command->kd / MOTOR_PROTOCOL_VAXOR_KD_SCALE), 0, 0xffff);
+  const double kp_d = isfinite(command->kp)
+      ? clamp_double(command->kp / MOTOR_PROTOCOL_VAXOR_KP_SCALE, 0.0, 65535.0)
+      : 0.0;
+  const double kd_d = isfinite(command->kd)
+      ? clamp_double(command->kd / MOTOR_PROTOCOL_VAXOR_KD_SCALE, 0.0, 65535.0)
+      : 0.0;
+  uint16_t kp = (uint16_t)clamp_i64(llround(kp_d), 0, 0xffff);
+  uint16_t kd = (uint16_t)clamp_i64(llround(kd_d), 0, 0xffff);
   uint16_t current = vaxor_current_to_code(command->feedforward);
   write_le(out, position, 4U);
   write_le(out + 4U, velocity, 2U);
@@ -392,8 +424,11 @@ void motor_protocol_pack_vaxor_status(unsigned node,
   write_le(out + 2U, vaxor_position_to_code(state->position), 4U);
   write_le(out + 6U, vaxor_velocity_to_code(state->velocity), 2U);
   write_le(out + 8U, vaxor_current_to_code(state->effort), 2U);
+  const double v_d = isfinite(voltage_v)
+      ? clamp_double(voltage_v * 10.0, -32768.0, 32767.0)
+      : 0.0;
   int32_t voltage_code =
-      clamp_i32((int32_t)llround(voltage_v * 10.0), -32768, 32767);
+      clamp_i32((int32_t)llround(v_d), -32768, 32767);
   write_le(out + 10U, (uint16_t)(int16_t)voltage_code, 2U);
   write_le(out + 12U, fault, 4U);
   out[16] = motor_state;

@@ -25,16 +25,16 @@ export function createControlStateCache(): ControlStateCache {
 export function applyControlState(cache: ControlStateCache, message: any, now = Date.now()): boolean {
   cache.seen = true;
   const invalid = () => { cache.valid = false; return false; };
-  if (!message || message.schema_version !== 6 || !uint(message.session_id, Number.MAX_SAFE_INTEGER)
-      || !message.session_id || !uint(message.sequence) || !Array.isArray(message.control_states)
-      || message.control_states.length > 37 || !Number.isFinite(now)) return invalid();
+  if (!message || message.schema_version !== 8 || !uint(message.session_id, Number.MAX_SAFE_INTEGER)
+      || !message.session_id || !uint(message.sequence) || !Array.isArray(message.motors)
+      || message.motors.length > 37 || !Number.isFinite(now)) return invalid();
   if (cache.session && message.session_id < cache.session) return false;
   if (cache.session === message.session_id) {
     const advance = (message.sequence - cache.sequence) >>> 0;
     if (!advance || advance >= 0x80000000) return false;
   }
   const byId = new Map<number, any>();
-  for (const s of message.control_states) {
+  for (const s of message.motors) {
     if (!s || !uint(s.motor_id, 65535) || byId.has(s.motor_id)
         || !Number.isInteger(s.control_lifecycle) || !(s.control_lifecycle in CONTROL_LIFECYCLE)
         || !uint(s.execution_state, 7) || typeof s.online !== 'boolean'
@@ -143,6 +143,14 @@ export function policyRequestState(state: any, ticket: any, ids: number[], enabl
         + `失败 ${receipt.failed_targets} 项 / 完成 ${receipt.completed_targets} 项`,
     };
   }
+  const rejected = ids
+    .map(id => ({ id: Number(id), policy: state.policy?.get(Number(id)) }))
+    .filter(({ policy }) => policy && policy.requestId === ticket.request_id
+      && policy.receipt != null && Number(policy.receipt) !== 0);
+  if (rejected.length) {
+    const detail = rejected.map(({ id, policy }) => `m${id}(reason=${policy.receipt})`).join('、');
+    return { confirmed: false, error: `使能被设备拒绝：${detail}` };
+  }
   return { confirmed: views.every(view => view.canCommand && view.generation === ticket.policy_generation), error: '' };
 }
 
@@ -152,7 +160,7 @@ export function beginPolicyIntent(state: any, targets: any[]) {
     ids: targets.map(target => target.motor_id), enabled: targets.some(target => target.enabled),
     ticket: null as any, error: '', confirmed: false,
   };
-  for (const id of intent.ids) state.policy.set(id, { ...state.policy.get(id), intent });
+  for (const id of intent.ids) state.policy.set(id, { ...state.policy.get(id), intent, confirmed: false });
   return intent;
 }
 
@@ -183,8 +191,12 @@ export function applyPolicySubmission(state: any, targets: any[], ticket: any) {
 
 export function confirmPolicyIntent(state: any, ids: number[], ticket: any) {
   for (const id of ids) {
-    const intent = state.policy.get(id)?.intent;
-    if (intent?.ticket === ticket && !intent.error) intent.confirmed = true;
+    const policy = state.policy.get(id);
+    const intent = policy?.intent;
+    if (intent?.ticket === ticket && !intent.error) {
+      policy.confirmed = true;
+      intent.confirmed = true;
+    }
   }
 }
 
@@ -202,14 +214,22 @@ export function applyPolicyReceipt(state: any, message: any): boolean {
 }
 
 export function policyControlError(state: any, ids: number[], now = Date.now()): string {
-  for (const id of ids) {
-    const intent = state.policy?.get(Number(id))?.intent;
-    if (!intent || intent.confirmed) continue;
+  for (const rawId of ids) {
+    const id = Number(rawId);
+    const policy = state.policy?.get(id);
+    const intent = policy?.intent;
+    if (!intent || intent.confirmed || policy?.confirmed) continue;
     if (intent.error) return intent.error;
     if (intent.ticket) {
-      const outcome = policyRequestState(state, intent.ticket, intent.ids, intent.enabled, now);
-      if (outcome.error) { intent.error = outcome.error; return outcome.error; }
-      if (outcome.confirmed) { intent.confirmed = true; continue; }
+      const outcome = policyRequestState(state, intent.ticket, [id], intent.enabled, now);
+      if (outcome.error) return outcome.error;
+      if (outcome.confirmed) {
+        if (policy) policy.confirmed = true;
+        if (intent.ids.every((memberId: number) => state.policy?.get(Number(memberId))?.confirmed)) {
+          intent.confirmed = true;
+        }
+        continue;
+      }
     }
     return '本次使能/失能尚未确认，请等待对应 MCU 回执';
   }

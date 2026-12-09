@@ -290,7 +290,11 @@ bool FrameRouter::update_cerb_mit_scale(const unsigned motor_id,
     if (motor.protocol != "cerb" || motor.id != motor_id) {
       continue;
     }
-    if (sdo_index == 0x2544U) {
+    if (sdo_index == 0x2542U) {
+      motor.mit_position_limit_rad = value;
+    } else if (sdo_index == 0x2543U) {
+      motor.mit_velocity_limit_rad_s = value;
+    } else if (sdo_index == 0x2544U) {
       motor.mit_kp_limit = value;
     } else if (sdo_index == 0x2545U) {
       motor.mit_kd_limit = value;

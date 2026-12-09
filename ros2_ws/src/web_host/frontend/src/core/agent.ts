@@ -1,7 +1,9 @@
 // 台架控制通道（bench_manager 的 /bench/* ROS 服务）+ 顶栏 Agent 控件。
 import { store, markDirty, DIRTY, applyBenchStatus } from './store';
-import { $, CONTROLLER_PORT_STORAGE_KEY, headerStampNs } from './format';
+import { CONTROLLER_PORT_STORAGE_KEY, headerStampNs } from './format';
 import { callService } from './ros';
+import { pinia } from '../stores';
+import { useWorkbenchStore, type SerialPortOption } from '../stores/workbench';
 
 const WIRE_STALE_MS = 1000;
 
@@ -13,7 +15,7 @@ export function describeAgentStatus(state: any, now = Date.now()) {
   let age = now - report.at;
   if (!Number.isFinite(age) || age < 0 || age > WIRE_STALE_MS) return { ...unknown, link: '状态陈旧' };
   const m = report.data;
-  if (m.schema_version !== 6) return { ...unknown, link: '版本不匹配' };
+  if (m.schema_version !== 8) return { ...unknown, link: '版本不匹配' };
   if (m.clock_valid === true) {
     const stampNs = headerStampNs(m);
     const sourceMs = (stampNs > 0 ? stampNs : Number(m.snapshot_stamp)) / 1e6;
@@ -152,73 +154,77 @@ function setAgentStatus(status: Record<string, any> | null) {
 }
 
 export async function refreshAgentControls(background = false) {
-  const select = $('serialPort') as HTMLSelectElement;
-  const savedPort = localStorage.getItem(CONTROLLER_PORT_STORAGE_KEY) || '';
-  if (!background) select.disabled = true;
+  const wb = useWorkbenchStore(pinia);
+  const savedPort = globalThis.localStorage?.getItem(CONTROLLER_PORT_STORAGE_KEY) || '';
+  if (!background) wb.serialPortLoading = true;
   try {
     const [options, status] = await Promise.all([
       getBenchOptions(), getAgentStatus(),
     ]);
-    const ports = Array.isArray(options.serial_ports) ? options.serial_ports : [];
-    const activeDevice = status.state === 'running' ? status.device : '';
+    const ports: SerialPortOption[] = Array.isArray(options.serial_ports) ? [...options.serial_ports] : [];
+    const activeDevice = status.state === 'running' ? String(status.device || '') : '';
     const sig = JSON.stringify({
       activeDevice,
       ports: ports.map((port) => [port.path, port.label, port.accessible !== false]),
     });
-    if (background && select.dataset?.portsSig === sig && select.options.length > 0) {
+    if (background && wb.serialPortsSignature === sig && wb.serialPorts.length > 0) {
       return;
     }
-    const currentSelection = select.value;
+    const currentSelection = wb.selectedSerialPort;
     const known = new Set(ports.map((port) => port.path));
     if (activeDevice && !known.has(activeDevice)) {
       ports.push({
         path: activeDevice,
-        label: `${activeDevice}（Agent 正在使用，设备当前未枚举）`, accessible: true,
+        label: `${activeDevice}（Agent 正在使用，设备当前未枚举）`,
+        accessible: true,
       });
+      known.add(activeDevice);
     }
 
-    select.replaceChildren();
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = ports.length ? '选择控制板串口' : '未检测到串口';
-    select.append(placeholder);
-    for (const port of ports) {
-      const option = document.createElement('option');
-      option.value = port.path;
-      option.textContent = port.label + (port.accessible === false ? '（无读写权限）' : '');
-      option.disabled = port.accessible === false && port.path !== activeDevice;
-      select.append(option);
-    }
+    const formattedPorts: SerialPortOption[] = ports.map((port) => ({
+      path: port.path,
+      label: port.label + (port.accessible === false ? '（无读写权限）' : ''),
+      accessible: port.accessible,
+      disabled: port.accessible === false && port.path !== activeDevice,
+    }));
 
-    const selected = activeDevice || (currentSelection && known.has(currentSelection) ? currentSelection : savedPort);
-    if (selected && known.has(selected)) select.value = selected;
-    else if (activeDevice) select.value = activeDevice;
+    const candidate = activeDevice || (currentSelection && known.has(currentSelection) ? currentSelection : savedPort);
+    let nextSelected = '';
+    if (candidate && known.has(candidate)) nextSelected = candidate;
+    else if (activeDevice) nextSelected = activeDevice;
     else {
       const stm32Ports = ports.filter((port) => port.accessible !== false
         && /stm32/i.test(`${port.path} ${port.label || ''}`));
-      if (stm32Ports.length === 1) select.value = stm32Ports[0].path;
+      if (stm32Ports.length === 1) nextSelected = stm32Ports[0]!.path;
     }
-    if (select.value) localStorage.setItem(CONTROLLER_PORT_STORAGE_KEY, select.value);
-    if (select.dataset) select.dataset.portsSig = sig;
-    select.title = select.selectedOptions?.[0]?.textContent || '';
+
+    wb.setSerialPortState({
+      ports: formattedPorts,
+      selected: nextSelected,
+      placeholder: ports.length ? '选择控制板串口' : '未检测到串口',
+      signature: sig,
+    });
+    if (nextSelected) {
+      globalThis.localStorage?.setItem(CONTROLLER_PORT_STORAGE_KEY, nextSelected);
+    }
   } catch (error: any) {
     if (!background) {
-      select.replaceChildren();
-      const option = document.createElement('option');
-      option.value = '';
-      option.textContent = '无法读取主机串口列表';
-      select.append(option);
-      if (select.dataset) delete select.dataset.portsSig;
-      select.title = '';
+      wb.setSerialPortState({
+        ports: [],
+        selected: '',
+        placeholder: '无法读取主机串口列表',
+        signature: '',
+      });
       setAgentStatus({ state: 'error', error: error.message, returncode: null });
     }
   } finally {
-    select.disabled = ['running', 'starting', 'stopping'].includes(store.conn.agent);
+    wb.serialPortLoading = false;
   }
 }
 
-export async function startAgent() {
-  const device = ($('serialPort') as HTMLSelectElement).value;
+export async function startAgent(explicitDevice?: string) {
+  const wb = useWorkbenchStore(pinia);
+  const device = (explicitDevice ?? wb.selectedSerialPort).trim();
   if (!device) {
     setAgentStatus({ state: 'error', error: '请先选择控制板串口', returncode: null });
     return;
@@ -228,7 +234,7 @@ export async function startAgent() {
   markDirty(DIRTY.CONN);
   try {
     await startAgentService(device);
-    localStorage.setItem(CONTROLLER_PORT_STORAGE_KEY, device);
+    globalThis.localStorage?.setItem(CONTROLLER_PORT_STORAGE_KEY, device);
     setTimeout(() => refreshAgentControls(), 700);
   } catch (error: any) {
     const last = store.bench.agent || {};

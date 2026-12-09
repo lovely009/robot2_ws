@@ -56,8 +56,8 @@ typedef struct {
   float mit_torque_limit_nm;
   uint8_t profile_version; // 型号目录版本（预留，未实现）
   uint8_t reserved_pad[3];
-  uint32_t device_raw_ext[2]; // 槽 8=kp_max (0x2544), 槽 9=kd_max (0x2545)
-  uint8_t reserved[12];    // 后续项：零点 epoch / 跨零 / 运行时长 / MIT 实测标度
+  uint32_t device_raw_ext[4]; // 槽 8=kp_max (0x2544), 槽 9=kd_max (0x2545), 槽 10=p_max (0x2542), 槽 11=v_max (0x2543)
+  uint8_t reserved[4];     // 后续项：零点 epoch / 跨零 / 运行时长
 } param_store_record_t;
 
 typedef struct {
@@ -97,6 +97,11 @@ bool param_store_blob_get_device_raw(const param_store_blob_t *blob,
 // 该电机记录里的设备端原值位图；无记录返回 0。
 uint16_t param_store_blob_device_raw_present(const param_store_blob_t *blob,
     uint16_t motor_id);
+
+bool param_store_blob_set_model_name(param_store_blob_t *blob, uint16_t motor_id,
+    const char *model_name);
+bool param_store_blob_get_model_name(const param_store_blob_t *blob,
+    uint16_t motor_id, char *out, size_t capacity);
 
 // v1（32B 记录、无设备原值）迁移至当前版本；校验头与 CRC，原值存在位保持 0。
 // 成功返回 out，失败返回 NULL。

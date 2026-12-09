@@ -7,9 +7,6 @@ import time
 from .vdmocap_record import body_connection, sdk_frame
 
 
-LIVE_PATH = '/api/motion/live/vdmocap'
-
-
 def parse_live_endpoint(request, default_ip, default_port):
     """Validate optional per-request UDP ip and port, falling back to configured defaults."""
     raw_ip = request.get('ip') if isinstance(request, dict) else None
@@ -181,61 +178,15 @@ class LiveStream:
             stop.set()
             reader.join()
 
-    def close(self):
+    def request_stop(self) -> None:
         self.shutdown.set()
-        # Wait for the request handler to close its native UDP socket.
         with self.access:
-            if self.stop:
+            if self.stop is not None:
                 self.stop.set()
             self.access.notify_all()
-            self.access.wait_for(lambda: self.stop is None)
 
-
-def serve_live(handler, live, jobs, request):
-    import json
-    from .models import enumerate_arm_models
-
-    model = request.get('model') if isinstance(request, dict) else None
-    if not isinstance(model, str) or model not in enumerate_arm_models(jobs.models_root):
-        handler._send_json(400, {'error': '请选择模型库中的目标模型'})
-        return
-    viewer = request.get('viewer')
-    if viewer is not None and (not isinstance(viewer, str) or len(viewer) != 32
-                               or any(c not in '0123456789abcdef' for c in viewer)):
-        handler._send_json(400, {'error': '实时预览会话标识无效'})
-        return
-    try:
-        target_ip, target_port = parse_live_endpoint(request, live.ip, live.port)
-    except ValueError as exc:
-        handler._send_json(400, {'error': str(exc)})
-        return
-    stop = live.acquire(viewer)
-    if stop is None:
-        handler._send_json(409, {'error': '实时接收端正在使用，请先停止原预览再重试'})
-        return
-
-    def emit(message):
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-        handler.wfile.write((data + '\n').encode('utf-8'))
-        handler.wfile.flush()
-
-    try:
-        handler.close_connection = True
-        handler.connection.settimeout(3)
-        handler.send_response(200)
-        handler.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
-        handler.send_header('Cache-Control', 'no-store')
-        handler.send_header('X-Content-Type-Options', 'nosniff')
-        handler.send_header('X-Accel-Buffering', 'no')
-        handler.send_header('Connection', 'close')
-        handler.end_headers()
-        try:
-            live.run(model, jobs, emit, stop, ip=target_ip, port=target_port)
-        except (ConnectionError, TimeoutError):
-            return
-        except Exception as exc:
-            emit({'type': 'error', 'message': str(exc) or '实时预览已中断'})
-    except (ConnectionError, TimeoutError):
-        pass  # Browser stopped the stream.
-    finally:
-        live.release()
+    def close(self, timeout: float = 2.0) -> None:
+        self.request_stop()
+        # Wait for the request handler to close its native UDP socket.
+        with self.access:
+            self.access.wait_for(lambda: self.stop is None, timeout=timeout)

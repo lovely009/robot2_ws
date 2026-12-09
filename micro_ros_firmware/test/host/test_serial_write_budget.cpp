@@ -28,8 +28,11 @@ int main() {
   p = {100, 16, 0}; ports = p.ports();
   assert(serial_write_until(&ports, data, 8, 102) == 8);
   p.now = 102;
+  assert(serial_write_until(&ports, data, 8, 102) == 8);
   assert(serial_write_until(&ports, data, 8, 102) == 0);
+  assert(p.now == 102);
   p.now = 101;
+  p.free = 8;
   assert(serial_write_until(&ports, data, 8, 102) == 8);
 
   // serial_write_wait_space: 空间充足时即使已到截止时间也立即返回 true

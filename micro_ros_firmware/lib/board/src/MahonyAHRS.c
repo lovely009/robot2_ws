@@ -1,28 +1,44 @@
 // Madgwick 的实现版 Mahony AHRS（官方 CtrBoard-H7_ALL 例程移植）。
-// sampleFreq 与 BMI088 加速度计 ODR=100Hz 对齐：ACC_INT(PE10) 每周期触发
-// sensor_task 信号量，一次信号量对应一次采样，姿态积分 dt=1/100s。
-// 注意：改 ODR 必须同步改这里的 sampleFreq，否则姿态积分尺度错误。
+// 支持显式传入 dt_s（默认标称 400 Hz = 0.0025 s，与 BMI088 ODR=400Hz 对齐）。
 
 #include "MahonyAHRS.h"
 #include <math.h>
 #include <stdint.h>
 
-#define sampleFreq 100.0f
+#define kNominalDt (1.0f / 400.0f)
+#define kMinDt 0.0005f
+#define kMaxDt 0.05f
 #define twoKpDef (2.0f * 0.5f)
 #define twoKiDef (2.0f * 0.0f)
 
 static volatile float twoKp = twoKpDef;
 static volatile float twoKi = twoKiDef;
-volatile float integralFBx = 0.0f, integralFBy = 0.0f, integralFBz = 0.0f;
+static float integralFBx = 0.0f;
+static float integralFBy = 0.0f;
+static float integralFBz = 0.0f;
 
 static float invSqrt(float x);
 
-void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax,
-    float ay, float az) {
+void MahonyAHRS_reset(void) {
+  integralFBx = 0.0f;
+  integralFBy = 0.0f;
+  integralFBz = 0.0f;
+}
+
+void MahonyAHRSupdateIMU_dt(float q[4], float gx, float gy, float gz, float ax,
+    float ay, float az, float dt_s) {
   float recipNorm;
   float halfvx, halfvy, halfvz;
   float halfex, halfey, halfez;
   float qa, qb, qc;
+
+  if (!isfinite(dt_s) || dt_s <= 0.0f) {
+    dt_s = kNominalDt;
+  } else if (dt_s < kMinDt) {
+    dt_s = kMinDt;
+  } else if (dt_s > kMaxDt) {
+    dt_s = kMaxDt;
+  }
 
   if (!isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) || !isfinite(q[3]) ||
       (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) <= 1e-12f) {
@@ -51,9 +67,9 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax,
     halfez = (ax * halfvy - ay * halfvx);
 
     if (twoKi > 0.0f) {
-      integralFBx += twoKi * halfex * (1.0f / sampleFreq);
-      integralFBy += twoKi * halfey * (1.0f / sampleFreq);
-      integralFBz += twoKi * halfez * (1.0f / sampleFreq);
+      integralFBx += twoKi * halfex * dt_s;
+      integralFBy += twoKi * halfey * dt_s;
+      integralFBz += twoKi * halfez * dt_s;
       gx += integralFBx;
       gy += integralFBy;
       gz += integralFBz;
@@ -68,9 +84,9 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax,
     gz += twoKp * halfez;
   }
 
-  gx *= (0.5f * (1.0f / sampleFreq));
-  gy *= (0.5f * (1.0f / sampleFreq));
-  gz *= (0.5f * (1.0f / sampleFreq));
+  gx *= (0.5f * dt_s);
+  gy *= (0.5f * dt_s);
+  gz *= (0.5f * dt_s);
   qa = q[0];
   qb = q[1];
   qc = q[2];
@@ -94,13 +110,16 @@ void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax,
   q[3] *= recipNorm;
 }
 
+void MahonyAHRSupdateIMU(float q[4], float gx, float gy, float gz, float ax,
+    float ay, float az) {
+  MahonyAHRSupdateIMU_dt(q, gx, gy, gz, ax, ay, az, kNominalDt);
+}
+
+// STM32H723 带单精度硬件 VSQRT.F32，直接 1/sqrtf(x) 比 Quake III 魔法数
+// 近似更快也更准；x<=0/NaN 时返回 0 由调用方守卫（调用前均判 >1e-12f）。
 static float invSqrt(float x) {
-  float halfx = 0.5f * x;
-  union {
-    float f;
-    uint32_t u;
-  } bit = {x};
-  bit.u = 0x5f3759df - (bit.u >> 1);
-  bit.f = bit.f * (1.5f - (halfx * bit.f * bit.f));
-  return bit.f;
+  if (!(x > 0.0f)) {
+    return 0.0f;
+  }
+  return 1.0f / sqrtf(x);
 }

@@ -10,6 +10,7 @@
 #include "control_mailbox.h"
 #include "motor_control.h"
 #include "control_lease.h"
+#include "heater.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,14 +22,14 @@ bool motor_rt_task_start(void);
 
 // ---- mailbox 写入口（ROS 桥/会话层调用；内部短临界区）----
 
-// 提交一份完整命令快照（latest-wins；非法快照由 mailbox 拒绝并计数）。
-bool motor_rt_submit_command(const control_command_snapshot_t *snapshot);
+bool motor_rt_submit_command_with_lease(control_command_snapshot_t *snapshot,
+    uint64_t session_id, uint64_t *lease_id_io, uint32_t *lease_seq_io,
+    uint32_t *lease_epoch_io, uint32_t lease_timeout_ms,
+    bool require_matching_lease);
 
-// 轨迹入口见 agent_trajectory.h；旧全量分段邮箱不再用于生产。
-
-// 提交一条批量策略（latest-wins；非法由 mailbox 整条拒绝并计数）。
-// 不走 config FIFO——那条队列深 16，装不下最多 FIRMWARE_MAX_MOTORS 台的策略消息。
-bool motor_rt_submit_policy(const control_policy_snapshot_t *snapshot);
+bool motor_rt_submit_policy_with_lease(control_policy_snapshot_t *snapshot,
+    uint64_t session_id, uint64_t *lease_id_io, uint32_t *lease_seq_io,
+    uint32_t *lease_epoch_io, uint32_t lease_timeout_ms);
 
 // 低频配置提交，契约见 control_mailbox 配置 FIFO。
 bool motor_rt_submit_config(const control_mailbox_config_request_t *request);
@@ -42,6 +43,7 @@ bool motor_rt_submit_control_lease(uint64_t session_id, uint64_t lease_id,
 void motor_rt_copy_control_lease(control_lease_state_t *out);
 void motor_rt_request_disable(uint64_t motor_mask);
 void motor_rt_set_clock_valid(bool valid);
+bool motor_rt_any_motor_enabled(void);
 
 typedef struct {
   uint32_t command_sequence;
@@ -75,11 +77,22 @@ size_t motor_rt_copy_topology(motor_rt_topology_entry_t *out, size_t capacity);
 // 参数视图副本（param_bridge 注册/同步与存储任务 save 快照共用；短临界区）。
 size_t motor_rt_copy_param_views(motor_control_param_view_t *out,
     size_t capacity);
+// 无锁 O(1) 参数与拓扑修订号（替代 200Hz 全量拷贝哈希）。
+uint32_t motor_rt_param_revision(void);
+void motor_rt_clear_record_dirty(void);
+void motor_rt_clear_record_dirty_matching(
+    const motor_control_param_view_t *views, size_t count);
+void motor_rt_clear_record_dirty_matching_stored(
+    const motor_control_stored_params_t *records, size_t count);
 
 // 取走内核事件环（motor_control 内，深度 MOTOR_CONTROL_MAX_EVENTS）中的事件：
 // 本任务生产、ROS 桥在轮询里消费，两侧共用临界区。满则环内丢最旧并计数
 // （ctx.event_dropped_count）。类型复用内核事件（无 ROS 依赖）。
 size_t motor_rt_drain_events(motor_control_event_t *out, size_t capacity);
+// 独立监听/查询指定配置事务 request_id 的独占完成结果（防其他事件覆盖或事件环丢旧）。
+void motor_rt_watch_config_result(uint32_t request_id);
+bool motor_rt_peek_config_result(uint32_t request_id,
+    uint16_t *reason_out, uint16_t *motor_id_out);
 
 // 诊断快照：内核计数器 + 任务层补齐的每总线 RX ring 溢出与堆余量。
 // 堆余量由本任务采集（内核不感知堆），ring 溢出由 lib/board 持有。
@@ -92,6 +105,7 @@ typedef struct {
   uint32_t rx_hw_lost[MOTOR_CONTROL_MAX_BUSES]; // 硬件 FIFO0 MESSAGE_LOST
   uint32_t tx_frame_count[MOTOR_CONTROL_MAX_BUSES]; // 已提交硬件的发送帧数
   uint32_t heap_free;
+  uint32_t rt_overrun_count;
 } motor_rt_diagnostics_t;
 void motor_rt_copy_diagnostics(motor_rt_diagnostics_t *out);
 

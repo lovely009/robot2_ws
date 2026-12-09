@@ -204,7 +204,7 @@ TEST(CerbSdoServer, ServesAndValidatesMitScaleAndSaveObjects) {
                             response));
   EXPECT_EQ(sdo_value(response), 300);
 
-  // 合法写入（0x2544 = 1000）应回 0x60 ack 并上报 SdoWriteEvent。
+  // 合法写入（0x2544 = 1000, 0x2542 = 628, 0x2543 = 500）应回 0x60 ack 并上报 SdoWriteEvent。
   core::SdoWriteEvent written{};
   ASSERT_TRUE(server.handle(
       1U, core::SdoFrame{0x23, 0x44, 0x25, 0x00, 0xE8, 0x03, 0, 0}, response,
@@ -213,13 +213,26 @@ TEST(CerbSdoServer, ServesAndValidatesMitScaleAndSaveObjects) {
   EXPECT_EQ(written.index, 0x2544U);
   EXPECT_EQ(written.subindex, 0x00U);
   EXPECT_EQ(written.value, 1000);
+  ASSERT_TRUE(server.handle(
+      1U, core::SdoFrame{0x23, 0x42, 0x25, 0x00, 0x74, 0x02, 0, 0}, response,
+      &written));
+  EXPECT_EQ(written.index, 0x2542U);
+  EXPECT_EQ(written.value, 628);
 
-  // 越界值（0 或 16777216）须中止，不能覆写原值。
+  // 越界值（0 或超上限 5001 / 501 / 1001）须中止，不能覆写原值。
   ASSERT_TRUE(server.handle(1U, core::SdoFrame{0x23, 0x44, 0x25, 0x00, 0, 0, 0, 0},
                             response));
   EXPECT_EQ(response[0], 0x80);
   ASSERT_TRUE(server.handle(
-      1U, core::SdoFrame{0x23, 0x45, 0x25, 0x00, 0x00, 0x00, 0x00, 0x01},
+      1U, core::SdoFrame{0x23, 0x44, 0x25, 0x00, 0x89, 0x13, 0, 0}, // 5001
+      response));
+  EXPECT_EQ(response[0], 0x80);
+  ASSERT_TRUE(server.handle(
+      1U, core::SdoFrame{0x23, 0x45, 0x25, 0x00, 0xF5, 0x01, 0, 0}, // 501
+      response));
+  EXPECT_EQ(response[0], 0x80);
+  ASSERT_TRUE(server.handle(
+      1U, core::SdoFrame{0x23, 0x42, 0x25, 0x00, 0xE9, 0x03, 0, 0}, // 1001
       response));
   EXPECT_EQ(response[0], 0x80);
   ASSERT_TRUE(server.handle(1U, core::SdoFrame{0x40, 0x44, 0x25, 0x00, 0, 0, 0, 0},

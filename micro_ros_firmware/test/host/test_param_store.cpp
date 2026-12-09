@@ -62,8 +62,8 @@ void test_blob_v3_layout_size() {
   assert(reinterpret_cast<uint8_t *>(&rec.mit_pos_limit_rad) - reinterpret_cast<uint8_t *>(&rec) == 84);
   assert(reinterpret_cast<uint8_t *>(&rec.profile_version) - reinterpret_cast<uint8_t *>(&rec) == 96);
   assert(sizeof(rec.device_raw) == 32U);
-  assert(sizeof(rec.device_raw_ext) == 8U);
-  assert(sizeof(rec.reserved) == 12U);
+  assert(sizeof(rec.device_raw_ext) == 16U);
+  assert(sizeof(rec.reserved) == 4U);
 }
 
 void test_blob_roundtrip_and_crc() {
@@ -137,6 +137,21 @@ void test_blob_record_capacity() {
   assert(!param_store_blob_set(blob, 1, PARAM_FIELD_LIMIT_PROTECT, 1.0f));
   assert(!param_store_blob_get(blob, 1, PARAM_FIELD_ENABLE, &v));
   assert(!param_store_blob_get(blob, 1, PARAM_FIELD_LIMIT_PROTECT, &v));
+  // 非 float 存储字段（如 DIRECTION..V_MAX）必须在分配记录前被拒绝，不占槽位。
+  static uint8_t guard_storage[PARAM_STORE_BLOB_SIZE];
+  param_store_blob_t *guard_blob =
+      param_store_blob_reset(guard_storage, sizeof(guard_storage));
+  for (uint16_t id = 1U; id <= 63U; ++id) {
+    assert(param_store_blob_set(guard_blob, id, PARAM_FIELD_KP, 1.0f));
+  }
+  assert(!param_store_blob_set(guard_blob, 99U, PARAM_FIELD_DIRECTION, 1.0f));
+  assert(!param_store_blob_set(guard_blob, 99U, PARAM_FIELD_V_MAX, 1.0f));
+  assert(param_store_blob_set(guard_blob, 64U, PARAM_FIELD_KP, 1.0f));
+  assert(!param_store_blob_set_device_raw(
+      guard_blob, 1U, static_cast<param_device_slot_t>(-1), 1U));
+  uint32_t dummy_raw = 0U;
+  assert(!param_store_blob_get_device_raw(
+      guard_blob, 1U, static_cast<param_device_slot_t>(-1), &dummy_raw));
 }
 
 // 设备端原值（v2 新增）：与 SI 字段同记录、位图独立、互不干扰。
@@ -176,7 +191,7 @@ void test_blob_device_raw_roundtrip() {
 void test_blob_device_raw_safety_slots() {
   static uint8_t storage[PARAM_STORE_BLOB_SIZE];
   param_store_blob_t *blob = param_store_blob_reset(storage, sizeof(storage));
-  assert(PARAM_DEVICE_SLOT_COUNT == 10U);
+  assert(PARAM_DEVICE_SLOT_COUNT == 12U);
   assert(PARAM_DEVICE_SLOT_COUNT == MOTOR_PROTOCOL_PARAM_SLOT_COUNT);
   assert(PARAM_DEVICE_SLOT_SAFETY == MOTOR_PROTOCOL_PARAM_SLOT_SAFETY);
   assert(PARAM_DEVICE_SLOT_DIRECTION == MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION);
@@ -464,7 +479,28 @@ static void test_param_value_ok_direction() {
 
   // direction 必须落在 param_field_t 的末位——present 位图与 device_raw 槽序是
   // 契约（追加在 COUNT 前，不重排既有字段）。不重排这件事没有类型保护，靠这条钉住。
-  assert(PARAM_FIELD_KD_MAX == PARAM_FIELD_COUNT - 1);
+  assert(PARAM_FIELD_V_MAX == PARAM_FIELD_COUNT - 1);
+  static uint8_t pv_storage[PARAM_STORE_BLOB_SIZE];
+  param_store_blob_t *pv_blob = param_store_blob_reset(pv_storage, sizeof(pv_storage));
+  assert(pv_blob != nullptr);
+  assert(param_store_blob_set_device_raw(pv_blob, 3, PARAM_DEVICE_SLOT_P_MAX, 628U));
+  assert(param_store_blob_set_device_raw(pv_blob, 3, PARAM_DEVICE_SLOT_V_MAX, 500U));
+  uint32_t pv_raw = 0U;
+  assert(param_store_blob_get_device_raw(pv_blob, 3, PARAM_DEVICE_SLOT_P_MAX, &pv_raw) && pv_raw == 628U);
+  assert(param_store_blob_get_device_raw(pv_blob, 3, PARAM_DEVICE_SLOT_V_MAX, &pv_raw) && pv_raw == 500U);
+  assert(param_value_ok(PARAM_FIELD_P_MAX, 3.14f, 0.0f, nullptr));
+  assert(!param_value_ok(PARAM_FIELD_P_MAX, 10.01f, 0.0f, nullptr));
+  assert(param_value_ok(PARAM_FIELD_KP_MAX, 5000.0f, 0.0f, nullptr));
+  assert(!param_value_ok(PARAM_FIELD_KP_MAX, 5001.0f, 0.0f, nullptr));
+  assert(!param_value_ok(PARAM_FIELD_KD_MAX, 501.0f, 0.0f, nullptr));
+  assert(!param_value_ok(PARAM_FIELD_T_MAX, 501.0f, 0.0f, nullptr));
+
+  assert(param_store_blob_set_model_name(pv_blob, 28, "cerb_r48_101"));
+  assert(!param_store_blob_set_model_name(pv_blob, 28, "too_long_model_name_16"));
+  char model_buf[16] = {};
+  assert(param_store_blob_get_model_name(pv_blob, 28, model_buf, sizeof(model_buf)));
+  assert(std::strcmp(model_buf, "cerb_r48_101") == 0);
+  assert(!param_store_blob_get_model_name(pv_blob, 29, model_buf, sizeof(model_buf)));
 }
 
 int main() {

@@ -4,7 +4,6 @@ import type { LeaseState } from "../api/bff";
 import { bffClient } from "../api/bff_client";
 
 export const useLeaseStore = defineStore("lease", () => {
-  const transport = ref<"bff" | "rosbridge">("rosbridge");
   const clientId = ref(bffClient.clientId);
   const token = ref<string | null>(null);
   const lease = ref<LeaseState | null>(null);
@@ -14,7 +13,6 @@ export const useLeaseStore = defineStore("lease", () => {
   const error = ref("");
   const manualReleased = ref(false);
 
-  const isBff = computed(() => transport.value === "bff");
   const isOwner = computed(
     () => Boolean(token.value) && lease.value?.owner_id === clientId.value,
   );
@@ -30,10 +28,8 @@ export const useLeaseStore = defineStore("lease", () => {
   const activeControllers = computed(() => lease.value?.active_controllers ?? 0);
 
   function configureTransport(cfg: {
-    transport?: string;
     pin_required?: boolean;
   } | null) {
-    transport.value = cfg?.transport === "bff" ? "bff" : "rosbridge";
     pinRequired.value = Boolean(cfg?.pin_required);
   }
 
@@ -43,6 +39,14 @@ export const useLeaseStore = defineStore("lease", () => {
     if (next.owner_id !== clientId.value && token.value) {
       token.value = null;
       bffClient.setToken(null);
+    }
+  }
+
+  function handleLeaseLost() {
+    token.value = null;
+    bffClient.setToken(null);
+    if (lease.value && lease.value.owner_id === clientId.value) {
+      lease.value = { ...lease.value, owner_id: null };
     }
   }
 
@@ -86,8 +90,7 @@ export const useLeaseStore = defineStore("lease", () => {
 
   async function tryAutoAcquire(controlMode: string) {
     if (
-      !isBff.value
-      || controlMode !== "bench"
+      controlMode !== "bench"
       || pinRequired.value
       || manualReleased.value
       || busy.value
@@ -109,7 +112,6 @@ export const useLeaseStore = defineStore("lease", () => {
   }
 
   return {
-    transport,
     clientId,
     token,
     lease,
@@ -118,7 +120,6 @@ export const useLeaseStore = defineStore("lease", () => {
     busy,
     error,
     manualReleased,
-    isBff,
     isOwner,
     hasOtherOwner,
     ownerLabel,
@@ -126,6 +127,7 @@ export const useLeaseStore = defineStore("lease", () => {
     activeControllers,
     configureTransport,
     applyLeaseState,
+    handleLeaseLost,
     setRtt,
     acquire,
     release,

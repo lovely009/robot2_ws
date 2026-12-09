@@ -53,15 +53,19 @@ static bool to_can_frame(const motor_protocol_tx_frame_t *input,
 
 static size_t load_scheduler_p1_lookahead(
     motor_tx_router_t *router, const can_tx_scheduler_t *scheduler,
-    uint8_t bus_index, uint16_t first_slot, size_t capacity) {
+    uint8_t bus_index, uint16_t start_offset, size_t capacity,
+    uint16_t *slot_offsets) {
   size_t count = 0U;
-  for (uint16_t slot = first_slot;
-      slot < CAN_TX_P1_SLOTS && count < capacity; ++slot) {
+  const uint16_t cursor = scheduler->p1.cursor % CAN_TX_P1_SLOTS;
+  for (uint16_t offset = start_offset;
+      offset < CAN_TX_P1_SLOTS && count < capacity; ++offset) {
+    const uint16_t slot = (uint16_t)((cursor + offset) % CAN_TX_P1_SLOTS);
     if (!scheduler->p1.dirty[slot]) {
       continue;
     }
     to_protocol_frame(bus_index, slot, &scheduler->p1.slots[slot],
         &router->p1_lookahead[count]);
+    slot_offsets[count] = offset;
     ++count;
   }
   return count;
@@ -80,13 +84,16 @@ static uint32_t select_p1_logical_limit(
       subtract_floor_u32(logical_capacity, p0_logical_count), p2_reserve);
   const size_t batch_capacity = motor_protocol_p1_batch_max();
 
+  uint16_t slot_offsets[MOTOR_PROTOCOL_P1_BATCH_MAX] = {0};
   uint32_t physical_count = 0U;
   uint32_t logical_count = 0U;
-  uint16_t first_slot = 0U;
+  uint16_t start_offset = 0U;
   while (physical_count < physical_p1_limit &&
-      logical_count < logical_p1_limit) {
+      logical_count < logical_p1_limit &&
+      start_offset < CAN_TX_P1_SLOTS) {
     size_t available = load_scheduler_p1_lookahead(
-        router, scheduler, bus_index, first_slot, batch_capacity);
+        router, scheduler, bus_index, start_offset, batch_capacity,
+        slot_offsets);
     if (available == 0U) {
       break;
     }
@@ -106,7 +113,7 @@ static uint32_t select_p1_logical_limit(
     }
     logical_count += (uint32_t)consumed;
     ++physical_count;
-    first_slot = (uint16_t)(router->p1_lookahead[consumed - 1U].tx_slot + 1U);
+    start_offset = (uint16_t)(slot_offsets[consumed - 1U] + 1U);
   }
   return logical_count;
 }
@@ -129,9 +136,10 @@ void motor_tx_router_init(motor_tx_router_t *router) {
   }
 }
 
-motor_tx_router_stats_t motor_tx_router_pump(
+motor_tx_router_stats_t motor_tx_router_pump_budget(
     motor_tx_router_t *router, can_tx_scheduler_t *scheduler,
-    uint8_t bus_index, motor_tx_router_submit_fn submit, void *context) {
+    uint8_t bus_index, uint32_t physical_budget,
+    motor_tx_router_submit_fn submit, void *context) {
   motor_tx_router_stats_t stats = {0};
   if (router == NULL || scheduler == NULL || submit == NULL ||
       bus_index >= CAN_TX_BUS_COUNT) {
@@ -139,9 +147,9 @@ motor_tx_router_stats_t motor_tx_router_pump(
   }
 
   const bool p0_pending = scheduler->p0.count != 0U;
-  // SPI 外设每帧需要同步读写消息 RAM；未出队的帧留给后续服务周期。
-  const uint32_t physical_budget =
-      bus_index == FIRMWARE_CAN4_INDEX ? 4U : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
+  if (physical_budget == 0U || physical_budget > MOTOR_TX_ROUTER_PHYSICAL_BUDGET) {
+    physical_budget = MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
+  }
   const uint32_t p0_logical_count =
       min_u32(scheduler->p0.count, physical_budget);
   const uint32_t logical_capacity =
@@ -182,6 +190,8 @@ motor_tx_router_stats_t motor_tx_router_pump(
   const uint32_t p1_end = p0_count + p1_count;
   const size_t batch_capacity = motor_protocol_p1_batch_max();
   uint32_t i = p1_begin;
+  bool p1_hw_rejected = false;
+  uint32_t retry_p1_from = p1_end;
   while (i < p1_end) {
     size_t available = (size_t)(p1_end - i);
     if (available > batch_capacity) {
@@ -204,8 +214,11 @@ motor_tx_router_stats_t motor_tx_router_pump(
         physical.can_id != router->logical_frames[i].can_id ||
         physical.size != router->logical_frames[i].size;
     if (aggregated && to_can_frame(&physical, &can_frame)) {
-      (void)submit_physical_frame(submit, context, bus_index, &can_frame,
-          &stats);
+      if (!submit_physical_frame(submit, context, bus_index, &can_frame, &stats)) {
+        p1_hw_rejected = true;
+        retry_p1_from = i;
+        break;
+      }
       i += (uint32_t)consumed;
       continue;
     }
@@ -217,14 +230,47 @@ motor_tx_router_stats_t motor_tx_router_pump(
       continue;
     }
 
-    (void)submit_physical_frame(submit, context, bus_index,
-        &router->logical_frames[i], &stats);
+    if (!submit_physical_frame(submit, context, bus_index,
+        &router->logical_frames[i], &stats)) {
+      p1_hw_rejected = true;
+      retry_p1_from = i;
+      break;
+    }
     ++i;
   }
 
-  for (uint32_t p2 = p1_end; p2 < count; ++p2) {
-    (void)submit_physical_frame(submit, context, bus_index,
-        &router->logical_frames[p2], &stats);
+  if (p1_hw_rejected) {
+    can_tx_scheduler_note_hw_reject(scheduler);
+    for (uint32_t k = retry_p1_from; k < p1_end; ++k) {
+      (void)can_tx_scheduler_requeue_p1(scheduler,
+          router->logical_frames[k].tx_slot, &router->logical_frames[k]);
+    }
+    can_tx_scheduler_set_p1_cursor(scheduler,
+        router->logical_frames[retry_p1_from].tx_slot);
+  }
+
+  uint32_t retry_p2_from = p1_hw_rejected ? p1_end : count;
+  if (!p1_hw_rejected) {
+    for (uint32_t p2 = p1_end; p2 < count; ++p2) {
+      if (!submit_physical_frame(submit, context, bus_index,
+          &router->logical_frames[p2], &stats)) {
+        retry_p2_from = p2;
+        break;
+      }
+    }
+  }
+
+  for (uint32_t p2 = count; p2 > retry_p2_from; --p2) {
+    const uint32_t index = p2 - 1U;
+    (void)can_tx_scheduler_requeue_p2_front(
+        scheduler, &router->logical_frames[index]);
   }
   return stats;
+}
+
+motor_tx_router_stats_t motor_tx_router_pump(
+    motor_tx_router_t *router, can_tx_scheduler_t *scheduler,
+    uint8_t bus_index, motor_tx_router_submit_fn submit, void *context) {
+  return motor_tx_router_pump_budget(router, scheduler, bus_index,
+      MOTOR_TX_ROUTER_PHYSICAL_BUDGET, submit, context);
 }

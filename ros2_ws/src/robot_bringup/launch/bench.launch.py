@@ -56,10 +56,10 @@ def generate_launch_description():
                                           '模型枚举的共同来源；可指向源码目录。'),
         DeclareLaunchArgument('auto_start_agent', default_value='true',
                               description='检测到唯一 STM32/串口控制板时默认自动启动 micro-ROS Agent。'),
-        DeclareLaunchArgument('rosbridge_port', default_value='9090',
-                              description='rosbridge WebSocket 端口。'),
         DeclareLaunchArgument('web_port', default_value='8080',
-                              description='静态页面 HTTP 端口。'),
+                              description='工作台 HTTP/WS 端口。'),
+        DeclareLaunchArgument('pin', default_value='',
+                              description='工作台控制租约可选 PIN（局域网开放时用于保护控制权获取与抢占）。'),
         DeclareLaunchArgument('firmware_model', default_value='',
                               description='固件实测 TF 的模型；空值不启动，仿真时保持为空。'),
 
@@ -67,8 +67,8 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(web_launch),
             launch_arguments={
                 'model_dir': LaunchConfiguration('model_dir'),
-                'rosbridge_port': LaunchConfiguration('rosbridge_port'),
                 'web_port': LaunchConfiguration('web_port'),
+                'pin': LaunchConfiguration('pin'),
                 'control_mode': 'bench',
             }.items(),
         ),

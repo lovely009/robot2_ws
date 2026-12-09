@@ -113,11 +113,51 @@ static void test_wraparound() {
   assert(ring.overflow_count == 0);
 }
 
+// uint32_t 序号跨越 0xFFFFFFFF -> 0 回绕时，pending / FIFO 顺序 / 满环判定保持正确。
+static void test_uint32_wraparound() {
+  can_rx_ring_t ring;
+  can_rx_ring_init(&ring);
+  ring.head = 0xFFFFFFFCU;
+  ring.tail = 0xFFFFFFFCU;
+
+  for (uint32_t i = 0; i < 8U; ++i) {
+    can_rx_frame_t f = make_frame(1, 0x400U + i, 8, i);
+    assert(can_rx_ring_push_from_isr(&ring, &f));
+  }
+  assert(ring.head == 4U);
+  assert(can_rx_ring_pending(&ring) == 8U);
+
+  can_rx_frame_t out[CAN_RX_RING_CAPACITY];
+  assert(can_rx_ring_pop(&ring, out, 5U) == 5U);
+  assert(ring.tail == 1U);
+  assert(can_rx_ring_pending(&ring) == 3U);
+  for (uint32_t i = 0; i < 5U; ++i) {
+    assert(out[i].can_id == 0x400U + i);
+  }
+
+  // 填满剩余 61 槽位至容量上限，再推入应丢新帧并计数。
+  for (uint32_t i = 8U; i < 8U + (CAN_RX_RING_CAPACITY - 3U); ++i) {
+    can_rx_frame_t f = make_frame(1, 0x400U + i, 8, i);
+    assert(can_rx_ring_push_from_isr(&ring, &f));
+  }
+  assert(can_rx_ring_pending(&ring) == CAN_RX_RING_CAPACITY);
+  can_rx_frame_t overflow = make_frame(1, 0x7FFU, 8, 999U);
+  assert(!can_rx_ring_push_from_isr(&ring, &overflow));
+  assert(ring.overflow_count == 1U);
+
+  assert(can_rx_ring_pop(&ring, out, CAN_RX_RING_CAPACITY) == CAN_RX_RING_CAPACITY);
+  assert(can_rx_ring_pending(&ring) == 0U);
+  for (uint32_t i = 0; i < CAN_RX_RING_CAPACITY; ++i) {
+    assert(out[i].can_id == 0x405U + i);
+  }
+}
+
 int main() {
   test_fifo_order_and_fields();
   test_batch_pop_order();
   test_capacity_64_and_drop_new();
   test_wraparound();
+  test_uint32_wraparound();
   printf("test_can_rx_ring: all passed\n");
   return 0;
 }

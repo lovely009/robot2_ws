@@ -327,7 +327,7 @@ static void test_vaxor_no_discovery_sync() {
   assert(!motor_protocol_vaxor_adapter.encode_discovery_sync(0, &out));
 }
 
-// 配置事务：SET_MODE 是两阶段无响应事务（stop→start）；
+// 配置事务：SET_MODE 仅下发单阶段 stop(run=0)（通电使能走 P0 武装链）；
 // SET_GAINS 是本地策略，不是事务（阶段数 0 → 内核走本地路径）。
 static void test_vaxor_config_mode_transaction_stages() {
   const motor_protocol_model_profile_t *profile = nullptr;
@@ -338,7 +338,7 @@ static void test_vaxor_config_mode_transaction_stages() {
   request.kind = MOTOR_PROTOCOL_CONFIG_SET_MODE;
   request.mode = MOTOR_PROTOCOL_MODE_MIT;
 
-  assert(motor_protocol_vaxor_adapter.config_stage_count(profile, &request) == 2);
+  assert(motor_protocol_vaxor_adapter.config_stage_count(profile, &request) == 1);
 
   motor_protocol_config_stage_info_t info = {};
   assert(motor_protocol_vaxor_adapter.config_stage_info(0, profile, &request, &info));
@@ -352,10 +352,7 @@ static void test_vaxor_config_mode_transaction_stages() {
   assert(!control.run);
   assert(control.mode == MOTOR_PROTOCOL_MODE_MIT);
 
-  assert(motor_protocol_vaxor_adapter.config_encode_stage(1, profile, 2, 0, &request, &out));
-  assert(motor_protocol_unpack_vaxor_control(out.data, out.size, &control));
-  assert(control.run);
-  assert(control.mode == MOTOR_PROTOCOL_MODE_MIT);
+  assert(!motor_protocol_vaxor_adapter.config_encode_stage(1, profile, 2, 0, &request, &out));
 
   motor_protocol_config_request_t gains = {};
   gains.kind = MOTOR_PROTOCOL_CONFIG_SET_GAINS;
@@ -394,12 +391,14 @@ static void test_cerb_decode_feedback_converts_si() {
   assert(find_profile("cerb_r58_101", &profile));
 
   motor_protocol_raw_frame_t frame = cerb_feedback(3, 1820, 120, 2000, 0x00, 700);
+  frame.data[10] = 0x06U;
   motor_protocol_measured_state_t measured = {};
   assert(motor_protocol_cerb_adapter.decode_frame(profile, 3, &frame, &measured));
 
   assert(measured.has_motion_state);
   assert(!measured.fault_active);
-  assert(fabs(measured.position_rad - 10.0 * M_PI / 180.0) < 1e-4); // 关节侧
+  assert(measured.drive_mode == 0x06U);
+  assert(fabs(measured.position_rad - 1820.0 * M_PI / 32768.0) < 1e-6); // 关节侧
   assert(fabs(measured.velocity_rad_s - (120.0 * 2.0 * M_PI / 60.0) / 101.0) < 1e-4);
   // Iq 码 2000 × 20 mA/码 = 40 A → 40 × Kt × 速比 × 效率
   assert(fabs(measured.effort_nm -
@@ -518,6 +517,7 @@ static void test_cerb_high_node_uses_multi_axis_only() {
 
   motor_protocol_config_request_t clear = {};
   clear.kind = MOTOR_PROTOCOL_CONFIG_CLEAR_FAULT;
+  assert(motor_protocol_cerb_adapter.config_stage_count(profile, &clear) == 2U);
   motor_protocol_tx_frame_t cleared = {};
   assert(motor_protocol_cerb_adapter.config_encode_stage(
       0U, profile, 16U, 0U, &clear, &cleared));
@@ -527,6 +527,15 @@ static void test_cerb_high_node_uses_multi_axis_only() {
   assert(cleared.data[56] == 16U);
   assert((cleared.data[0] & 0x20U) != 0U);
   assert((cleared.data[0] & 0x80U) == 0U);
+  motor_protocol_tx_frame_t cleared_reset = {};
+  assert(motor_protocol_cerb_adapter.config_encode_stage(
+      1U, profile, 16U, 0U, &clear, &cleared_reset));
+  assert(cleared_reset.can_id == 0x210U);
+  assert(cleared_reset.size == 64U);
+  assert(!cleared_reset.aggregate_only);
+  assert(cleared_reset.data[56] == 16U);
+  assert((cleared_reset.data[0] & 0x20U) == 0U);
+  assert(cleared_reset.data[0] == 0x0cU);
 
   // 高低节点可同帧聚合，节点表用完整 1..127。
   motor_protocol_tx_frame_t pair[2] = {};
@@ -807,7 +816,15 @@ static void test_cerb_refresh_params_transaction() {
   }
   motor_protocol_tx_frame_t frame = {};
   assert(!motor_protocol_cerb_adapter.config_encode_stage(
-      10U, profile, 4U, 0U, &req, &frame));
+      12U, profile, 4U, 0U, &req, &frame));
+
+  // Verify stages 10 & 11 read 0x2542 (P_MAX) and 0x2543 (V_MAX).
+  const uint8_t kReadPMax[8] = {0x40, 0x42, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00};
+  const uint8_t kReadVMax[8] = {0x40, 0x43, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00};
+  assert(motor_protocol_cerb_adapter.config_encode_stage(10U, profile, 4U, 0U, &req, &frame));
+  assert(memcmp(frame.data, kReadPMax, 8U) == 0);
+  assert(motor_protocol_cerb_adapter.config_encode_stage(11U, profile, 4U, 0U, &req, &frame));
+  assert(memcmp(frame.data, kReadVMax, 8U) == 0);
 
   uint8_t storage[64] = {0};
   motor_protocol_read_buffer_t read = {storage, sizeof(storage), 0U, false};
@@ -887,7 +904,8 @@ static void test_cerb_refresh_params_transaction() {
       MOTOR_PROTOCOL_PARAM_SLOT_VEL_MAX, MOTOR_PROTOCOL_PARAM_SLOT_TORQUE_MAX,
       MOTOR_PROTOCOL_PARAM_SLOT_SAFETY, MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION,
       MOTOR_PROTOCOL_PARAM_SLOT_T_MAX, MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID,
-      MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX, MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX};
+      MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX, MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX,
+      MOTOR_PROTOCOL_PARAM_SLOT_P_MAX, MOTOR_PROTOCOL_PARAM_SLOT_V_MAX};
     for (uint8_t stage = 0U; stage < MOTOR_PROTOCOL_PARAM_SLOT_COUNT; ++stage) {
       motor_protocol_config_stage_info_t info = {};
       assert(motor_protocol_cerb_adapter.config_stage_info(stage, profile, &req, &info));
@@ -992,7 +1010,7 @@ static void test_cerb_descriptor_table_bounds() {
   kinds[2].kind = MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT;
   kinds[3].kind = MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT;
   kinds[4].kind = MOTOR_PROTOCOL_CONFIG_REFRESH_PARAMS;
-  const uint8_t counts[] = {1U, 4U, 2U, 2U, 10U};
+  const uint8_t counts[] = {1U, 4U, 2U, 2U, 12U};
 
   motor_protocol_tx_frame_t frame = {};
   motor_protocol_config_stage_info_t info = {};
@@ -1181,7 +1199,8 @@ static void test_cerb_refresh_covers_safety_slots() {
   motor_protocol_config_request_t req = {};
   req.kind = MOTOR_PROTOCOL_CONFIG_REFRESH_PARAMS;
   req.motor_id = 1U;
-  assert(motor_protocol_cerb_adapter.config_stage_count(profile, &req) == 10U);
+  assert(motor_protocol_cerb_adapter.config_stage_count(profile, &req) ==
+      MOTOR_PROTOCOL_PARAM_SLOT_COUNT);
 
   const uint8_t kReadSafety[8] = {0x40, 0x50, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00};
   const uint8_t kReadDirection[8] = {0x40, 0x41, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00};
@@ -1386,9 +1405,9 @@ static void test_cerb_save_flash_transaction() {
         assert(frame.data[4] == code);
         motor_protocol_config_stage_info_t info = {};
         assert(motor_protocol_cerb_adapter.config_stage_info(stage, profile, req, &info));
-        assert(!info.waits_response); // 无应答：驱动器写 FLASH 期间不拖总线
+        assert(!info.waits_response); // 不强依赖应答：发后静置 500ms 推进
         assert(!info.param_raw_valid); // 保存码不是设备参数，不进记录/比对
-        assert(info.timeout_ms == 0U);
+        assert(info.timeout_ms == 500U);
       };
 
   motor_protocol_config_request_t pos = {};
@@ -1412,6 +1431,14 @@ static void test_cerb_save_flash_transaction() {
   expect_save(&both, 0U, 1U);
   expect_save(&both, 1U, 4U);
   expect_save(&both, 2U, 2U);
+
+  // 仅 P_MAX/V_MAX 脏 → 保存码 1（参数组）。
+  motor_protocol_config_request_t pv_only = {};
+  pv_only.kind = MOTOR_PROTOCOL_CONFIG_SAVE_DEVICE_FLASH;
+  pv_only.save_slots = (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+      (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX);
+  assert(motor_protocol_cerb_adapter.config_stage_count(profile, &pv_only) == 1U);
+  expect_save(&pv_only, 0U, 1U);
 
   // 只脏易失槽（保护开关 / 方向）：厂家没给这两个对象保存码 → **0 阶段**。
   // 内核据此只清脏位 + 落 W25，不发任何 0x2539；两者靠上电归一从记录重建。
@@ -1552,7 +1579,51 @@ static void test_cerb_feedback_ignored_during_config_sdo() {
   }
 }
 
+static void test_cerb_config_clamps_extreme_limits_without_narrowing_ub() {
+  const motor_protocol_model_profile_t *profile = nullptr;
+  assert(find_profile("cerb_r58_101", &profile));
+
+  motor_protocol_config_request_t pos_req = {};
+  pos_req.kind = MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS;
+  pos_req.position_limits.min_position_rad = -1e10f;
+  pos_req.position_limits.max_position_rad = 1e10f;
+  motor_protocol_tx_frame_t tx = {};
+  assert(motor_protocol_cerb_adapter.config_encode_stage(
+      0U, profile, 3U, 0U, &pos_req, &tx));
+  const int32_t min_cnt = (int32_t)(
+      (uint32_t)tx.data[4] | ((uint32_t)tx.data[5] << 8U) |
+      ((uint32_t)tx.data[6] << 16U) | ((uint32_t)tx.data[7] << 24U));
+  assert(min_cnt == -32767);
+  assert(motor_protocol_cerb_adapter.config_encode_stage(
+      2U, profile, 3U, 0U, &pos_req, &tx));
+  const int32_t max_cnt = (int32_t)(
+      (uint32_t)tx.data[4] | ((uint32_t)tx.data[5] << 8U) |
+      ((uint32_t)tx.data[6] << 16U) | ((uint32_t)tx.data[7] << 24U));
+  assert(max_cnt == 32768);
+
+  motor_protocol_config_request_t vel_req = {};
+  vel_req.kind = MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT;
+  vel_req.max_velocity_rad_s = 1e12f;
+  assert(motor_protocol_cerb_adapter.config_encode_stage(
+      0U, profile, 3U, 0U, &vel_req, &tx));
+  const uint32_t rpm =
+      (uint32_t)tx.data[4] | ((uint32_t)tx.data[5] << 8U) |
+      ((uint32_t)tx.data[6] << 16U) | ((uint32_t)tx.data[7] << 24U);
+  assert(rpm == UINT32_MAX);
+
+  motor_protocol_config_request_t tq_req = {};
+  tq_req.kind = MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT;
+  tq_req.max_torque_nm = 1e12f;
+  assert(motor_protocol_cerb_adapter.config_encode_stage(
+      0U, profile, 3U, 0U, &tq_req, &tx));
+  const uint32_t ma =
+      (uint32_t)tx.data[4] | ((uint32_t)tx.data[5] << 8U) |
+      ((uint32_t)tx.data[6] << 16U) | ((uint32_t)tx.data[7] << 24U);
+  assert(ma == UINT32_MAX);
+}
+
 int main() {
+  test_cerb_config_clamps_extreme_limits_without_narrowing_ub();
   test_cerb_feedback_ignored_during_config_sdo();
   test_cerb_tmax_and_node_write_readback();
   test_vaxor_match_rx_frame();

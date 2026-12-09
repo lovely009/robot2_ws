@@ -740,3 +740,63 @@ profiles:
   source_to_robot: *id006
   targets: *id008
   assembly: complete_robot_combine weighed 27.2kg model
+- urdf_sha256: b9901ee9964b1f613904c337089a3bb76918b7bed3ecde2d2e386ef764142afe
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: complete_robot_combine weighed 27.2kg model
+- urdf_sha256: e649f2cc49a60eeab0654de1d808096121ccb15459d5fd97eaf5048e7ffd61dc
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: complete_robot_combine weighed 27.2kg model
+- urdf_sha256: 49a4a9ac7c752b63e49d84a840b31560eb63bd5b501c477b2aaf2ba5901765fd
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: complete_robot_combine weighed 27.2kg model
+- urdf_sha256: 624c32872d7266a4193cf5eeeb249036aa827f2b347a96dc364db96d46a0ca24
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.urdf)
+- urdf_sha256: f8d7d79288980540ba7723ce0a04674c43bca210abef7b3c2ccbf46119fd68fb
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.standalone.urdf)
+- urdf_sha256: 624c32872d7266a4193cf5eeeb249036aa827f2b347a96dc364db96d46a0ca24
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.standing.urdf)
+- urdf_sha256: eda723ae2137d4266485d5f4f40e83c8321486eb7971488d2373d580825db0dc
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.urdf)
+- urdf_sha256: ec94e47e46da7915bd712d6fc9fbd2421181406e0404ea0f3ef42d5169dbe3f0
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.standalone.urdf)
+- urdf_sha256: eda723ae2137d4266485d5f4f40e83c8321486eb7971488d2373d580825db0dc
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 22.75kg repaired closed-loop (full_body_robot.standing.urdf)
+- urdf_sha256: c96cb0641dfb6aaa79419552230142097689f3a4ab680a68a85007caa7c59292
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 27.2kg repaired closed-loop (full_body_robot.urdf)
+- urdf_sha256: e157c5125636f32aaf088b241a0bce81d4d640fa3522f641d2d117941acd8ffc
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 27.2kg repaired closed-loop (full_body_robot.standalone.urdf)
+- urdf_sha256: c96cb0641dfb6aaa79419552230142097689f3a4ab680a68a85007caa7c59292
+  source_root: Spine3
+  source_to_robot: *id006
+  targets: *id008
+  assembly: full_body_robot 27.2kg repaired closed-loop (full_body_robot.standing.urdf)

@@ -41,11 +41,15 @@ static bool config_request_is_valid(
     // 设备对象只有 0/1 两态；越界值在 mailbox 就挡掉，别让它进总线。
     return request->value.direction_raw <= 1U;
   case CONTROL_MAILBOX_CONFIG_SET_T_MAX:
-    return request->value.t_max_raw > 0U && request->value.t_max_raw <= 16777215U;
+    return request->value.t_max_raw > 0U && request->value.t_max_raw <= 500U;
   case CONTROL_MAILBOX_CONFIG_SET_KP_MAX:
-    return request->value.kp_max_raw > 0U && request->value.kp_max_raw <= 16777215U;
+    return request->value.kp_max_raw > 0U && request->value.kp_max_raw <= 5000U;
   case CONTROL_MAILBOX_CONFIG_SET_KD_MAX:
-    return request->value.kd_max_raw > 0U && request->value.kd_max_raw <= 16777215U;
+    return request->value.kd_max_raw > 0U && request->value.kd_max_raw <= 500U;
+  case CONTROL_MAILBOX_CONFIG_SET_P_MAX:
+    return request->value.p_max_raw > 0U && request->value.p_max_raw <= 1000U;
+  case CONTROL_MAILBOX_CONFIG_SET_V_MAX:
+    return request->value.v_max_raw > 0U && request->value.v_max_raw <= 1000U;
   case CONTROL_MAILBOX_CONFIG_SET_NODE_ID:
     return request->value.new_node_id >= 1U && request->value.new_node_id <= 64U;
   case CONTROL_MAILBOX_CONFIG_SAVE_DEVICE_FLASH:

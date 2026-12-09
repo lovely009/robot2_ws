@@ -2,12 +2,48 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import signal
+import threading
+from typing import Iterator
 
 import uvicorn
+from uvicorn.server import HANDLED_SIGNALS
 
 from .app import create_app
+
+
+class _GracefulBffServer(uvicorn.Server):
+    """Uvicorn server that exits cleanly (code 0) on single or repeated SIGINT/SIGTERM."""
+
+    @contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        original_handlers = {sig: signal.getsignal(sig) for sig in HANDLED_SIGNALS}
+
+        def _handle_signal(sig: int, frame: object) -> None:
+            if self.should_exit:
+                return
+            self.should_exit = True
+            begin_shutdown = getattr(getattr(self.config.app, 'state', None), 'begin_shutdown', None)
+            if callable(begin_shutdown):
+                try:
+                    begin_shutdown()
+                except Exception:
+                    pass
+
+        for sig in HANDLED_SIGNALS:
+            signal.signal(sig, _handle_signal)
+        try:
+            yield
+        finally:
+            for sig, handler in original_handlers.items():
+                signal.signal(sig, handler)
 
 
 def _default_web_root() -> Path:
@@ -38,7 +74,20 @@ def main(argv: list[str] | None = None) -> int:
         pin=args.pin,
         broadcast_hz=args.broadcast_hz,
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level='info')
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level='info',
+        timeout_graceful_shutdown=1.5,
+    )
+    server = _GracefulBffServer(config)
+    try:
+        server.run()
+    finally:
+        gateway = getattr(app.state, 'gateway', None)
+        if gateway is not None:
+            gateway.stop()
     return 0
 
 

@@ -22,7 +22,7 @@ ros2 param get /mujoco_effort_bridge position_servo.right_ankle_roll
 ros2 param set /mujoco_effort_bridge position_servo.right_ankle_roll '[48.0, 1.2]'
 ```
 
-原 `motor_sim` 发行包已合入本包；旧命令中的包名改为 `robot_sim`，可执行文件仍为 `motor_sim_node`。节点名、话题、参数和 `motor_sim/` 头文件路径不变。CMake 消费者使用 `find_package(robot_sim REQUIRED)`，导出目标为 `robot_sim::motor_protocol`、`robot_sim::motor_transport`、`robot_sim::motor_sim_core`、`robot_sim::motor_sim_ros`。
+原 `motor_sim` 发行包已合入本包；旧命令中的包名改为 `robot_sim`，可执行文件仍为 `motor_sim_node`。节点名、话题、参数和 `motor_sim/` 头文件路径不变。**权威 CAN/HIL 协议级电机模拟器为本包的 `tools/fdcan_motor_sim.py`**；C++ `motor_sim_node` 仅保留用于兼容既有 `controller_mode:=external` 启动路径。CMake 消费者使用 `find_package(robot_sim REQUIRED)`，导出目标为 `robot_sim::motor_protocol`、`robot_sim::motor_transport`、`robot_sim::motor_sim_core`、`robot_sim::motor_sim_ros`。
 
 独立电机节点需要外部关节反馈和 effort 接收端；它通过 YAML 指定的总线端点发送协议帧。串口或物理 CAN 配置可能接入真实设备，应先确认端点与物理总线隔离。
 
@@ -48,7 +48,7 @@ ros2 launch robot_sim simulation.launch.py \
 Linux SDK 在打开设备时重复发送 `SET_CONFIGURATION(1)`，实测会使固件 V2.13 的设备握手超时，USB 仍可枚举。使用仓库中的兼容加载库保留已生效的配置（需要 `cc` 编译器，在工作区根目录执行）：
 
 ```bash
-python3 ros2_ws/src/micro_ros_agent/tools/build_usbcanfd_compat.py
+python3 ros2_ws/src/robot_sim/tools/build_usbcanfd_compat.py
 ```
 
 它在原厂库旁生成 `libcontrolcanfd_robot2.so`，后端默认优先加载；原厂库不被覆盖。自定义 SDK 路径可作为脚本参数传入，并将生成的兼容库路径传给 `ROBOT2_CONTROLCANFD_LIB` / `--usbcanfd-library`。兼容层只在查询确认当前配置与请求相同时跳过重复设置；真实配置变更仍调用原厂实现，查询失败则中止打开。它以本地动态库作用域加载，不使用全局 `LD_PRELOAD`。如果此前已经握手超时，安装兼容层后需拔掉分析仪 USB 约 5 秒再插回，清除设备异常状态；单纯重启后端不能恢复。

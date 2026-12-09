@@ -23,7 +23,7 @@ static control_lease_state_t fresh() {
 static void test_acceptance_and_strict_renewal() {
   auto s = fresh();
   assert(control_lease_submit(&s, kSession, kBase + 1, 1, 300, true, 100));
-  assert(control_lease_take_revocation(&s));
+  assert(!control_lease_take_revocation(&s));
   assert(control_lease_allows(&s, kBase + 1, 299));
   assert(!control_lease_allows(&s, kBase + 1, 300));
   assert(!control_lease_allows(&s, kBase + 2, 150));
@@ -33,6 +33,9 @@ static void test_acceptance_and_strict_renewal() {
   assert(!control_lease_take_revocation(&s));
   assert(!control_lease_submit(&s, kSession, kBase + 1, 1, 400, true, 160));
   assert(s.sequence == 2 && s.valid_until_tick_ms == 350);
+  // Replacing an active lease with a higher id MUST set revoke_pending.
+  assert(control_lease_submit(&s, kSession, kBase + 2, 1, 450, true, 170));
+  assert(control_lease_take_revocation(&s));
 }
 
 static void test_invalid_inputs_do_not_claim_generation() {
@@ -54,13 +57,13 @@ static void test_invalid_inputs_do_not_claim_generation() {
 static void test_expiry_cannot_be_renewed_or_replayed() {
   auto s = fresh();
   assert(control_lease_submit(&s, kSession, kBase + 1, 1, 200, true, 100));
-  assert(control_lease_take_revocation(&s));
+  assert(!control_lease_take_revocation(&s));
   control_lease_service(&s, 200);
   assert(!s.active && s.lease_id == kBase + 1);
   assert(control_lease_take_revocation(&s));
   assert(!control_lease_submit(&s, kSession, kBase + 1, 2, 400, true, 200));
   assert(control_lease_submit(&s, kSession, kBase + 2, 1, 400, true, 200));
-  assert(control_lease_take_revocation(&s));
+  assert(!control_lease_take_revocation(&s));
   assert(!control_lease_allows(&s, kBase + 1, 201));
   assert(!control_lease_submit(&s, kSession, kBase + 1, 3, 500, true, 250));
   assert(s.lease_id == kBase + 2 && s.valid_until_tick_ms == 400);
@@ -128,7 +131,7 @@ static void test_new_lease_requires_kernel_stop_and_expiry_revokes_motion() {
   assert(!e.has_target && !e.policy_enable && !e.motion_enabled);
   assert(motor_control_take_tx_cancellations(&kernel) != 0);
   assert(control_lease_submit(&s, kSession, kBase + 2, 1, 400, true, 201));
-  assert(control_lease_take_revocation(&s));
+  assert(!control_lease_take_revocation(&s));
   motor_control_set_authorization(&kernel, false, 201);
   motor_control_set_authorization(&kernel, true, 201);
   assert(!e.policy_enable && !e.motion_enabled && !e.has_target);

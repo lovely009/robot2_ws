@@ -2,6 +2,7 @@
 import { controlGroups, controlSessionError } from './joint_control';
 import { jointLimitSyncError } from './joint_limits';
 import { selectActiveFollowJoints, type BodyRegion } from './live_robot_follow';
+import { bffClient } from '../api/bff_client';
 
 export function bvhSelection(model: string) {
   let selection: any;
@@ -27,38 +28,27 @@ export async function loadBvhMotion(
   model: string,
   { signal, check, progress }: { signal: AbortSignal; check: () => void; progress: (detail: string) => void },
 ) {
-  async function request(path: string, body?: unknown) {
-    const response = await fetch(path, {
-      cache: 'no-store', signal,
-      ...(body === undefined ? {} : {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }),
-    });
-    check();
-    const result = await response.json();
-    check();
-    if (!response.ok) throw new Error(result.error || `动作转换失败：HTTP ${response.status}`);
-    return result;
-  }
   const selection = bvhSelection(model);
   const urdf = await bvhModelText(model, signal);
   check();
-  let job = await request('/api/motion/jobs', {
+  let job = await bffClient.createMotionJob({
     ...selection, bvh_source: name, urdf_text: urdf,
-  });
-  const base = `/api/motion/jobs/${encodeURIComponent(job.id)}`;
+  }, signal);
+  check();
   while (job.state === 'running') {
     progress(`转换 ${name} · ${job.progress || 0}%`);
     await new Promise(resolve => setTimeout(resolve, 500));
     check();
-    job = await request(base);
+    job = await bffClient.getMotionJob(job.id, signal);
+    check();
   }
   if (job.state === 'mapping') {
     throw new Error('该动作需要先在动作工作台确认人体与机器人映射，保存映射后可在这里播放');
   }
   if (job.state !== 'done') throw new Error(job.error || '动作转换未完成');
-  return request(`${base}/trajectory`);
+  const traj = await bffClient.getMotionTrajectory(job.id, signal);
+  check();
+  return traj;
 }
 
 export function buildBvhPlan(

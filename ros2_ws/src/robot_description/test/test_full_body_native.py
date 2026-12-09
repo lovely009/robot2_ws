@@ -10,6 +10,11 @@ import yaml
 MODEL = Path(__file__).parents[1] / 'models/full_body_robot'
 SOURCE = MODEL.parent / 'robot_body/urdf/cnm.urdf'
 
+pytestmark = pytest.mark.skipif(
+    not SOURCE.is_file(),
+    reason='pre-migration robot_body source directory removed',
+)
+
 
 def arm_delta(name):
     mounting = json.loads((MODEL / 'config/arm_mount_alignment.json').read_text())

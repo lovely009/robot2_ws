@@ -1,0 +1,127 @@
+"""Unified WebSocket (/ws) telemetry and control endpoint."""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from ..context import BffContext
+from ..hub import dumps_strict, parse_ws_joint_target
+from ..ros_gateway import CHANNEL_TOPICS
+from ..security import same_origin
+
+router = APIRouter()
+
+
+@router.websocket('/ws')
+async def ws_endpoint(ws: WebSocket, client_id: str | None = None) -> None:
+    ctx: BffContext = ws.app.state.ctx
+    origin = ws.headers.get('origin')
+    if origin is not None and not same_origin(origin, ws.headers.get('host', '')):
+        await ws.close(code=1008)
+        return
+
+    cid = (client_id or '').strip() or uuid.uuid4().hex[:12]
+    await ws.accept()
+    ctx.hub.add(cid, ws)
+    state = ctx.lease.set_connected_clients(ctx.hub.client_count)
+    await ws.send_text(json.dumps({
+        'op': 'hello',
+        'client_id': cid,
+        'control_mode': ctx.control_mode,
+        'lease': state.model_dump(),
+    }))
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                await ws.send_text(json.dumps({'op': 'error', 'detail': 'invalid_json'}))
+                continue
+            if not isinstance(msg, dict):
+                await ws.send_text(json.dumps({
+                    'op': 'error',
+                    'code': 'invalid_payload',
+                    'detail': 'JSON message must be an object',
+                }))
+                continue
+            op = msg.get('op')
+            if op == 'subscribe':
+                requested = [c for c in (msg.get('channels') or []) if isinstance(c, str)]
+                active = ctx.hub.subscribe(cid, requested)
+                await ws.send_text(json.dumps({'op': 'subscribed', 'channels': active}))
+                now_mono = time.monotonic()
+                for ch in requested:
+                    if ch in CHANNEL_TOPICS and ch != 'telemetry:events':
+                        snap, _cnt, rx_hz = ctx.gateway.latest_channel(ch)
+                        if snap is not None:
+                            await ws.send_text(dumps_strict({
+                                'channel': ch,
+                                'seq': snap.seq,
+                                'server_ts_ms': int(time.time() * 1000),
+                                'ros_stamp_ns': snap.ros_stamp_ns,
+                                'source_hz': round(rx_hz, 2),
+                                'age_ms': round(
+                                    max(0.0, (now_mono - snap.received_mono) * 1000.0), 3,
+                                ),
+                                'data': snap.payload,
+                            }))
+            elif op == 'unsubscribe':
+                active = ctx.hub.unsubscribe(cid, list(msg.get('channels') or []))
+                await ws.send_text(json.dumps({'op': 'subscribed', 'channels': active}))
+            elif op == 'heartbeat':
+                ok = ctx.lease.heartbeat(cid, msg.get('token'))
+                await ws.send_text(json.dumps({
+                    'op': 'pong',
+                    'client_ts_ms': msg.get('client_ts_ms'),
+                    'server_ts_ms': int(time.time() * 1000),
+                    'lease_ok': ok,
+                }))
+            elif op == 'ping':
+                await ws.send_text(json.dumps({
+                    'op': 'pong',
+                    'client_ts_ms': msg.get('client_ts_ms'),
+                    'server_ts_ms': int(time.time() * 1000),
+                }))
+            elif op in ('control:joint_target', 'sim:joint_target'):
+                if ctx.control_mode != 'bench' or not ctx.lease.is_owner(cid, msg.get('token')):
+                    await ws.send_text(json.dumps({
+                        'op': 'error',
+                        'code': 'lease_required',
+                        'detail': '未持有控制权或页面只读',
+                    }))
+                    continue
+                topic = (
+                    '/control/joint_target'
+                    if op == 'control:joint_target'
+                    else '/robot_sim/joint_position_target'
+                )
+                try:
+                    names, positions, velocities, efforts, stamp_ns, frame_id = (
+                        parse_ws_joint_target(msg)
+                    )
+                    ctx.gateway.publish_joint_target(
+                        topic,
+                        names,
+                        positions,
+                        velocities,
+                        efforts,
+                        stamp_ns,
+                        frame_id,
+                    )
+                except (TypeError, ValueError) as exc:
+                    await ws.send_text(json.dumps({
+                        'op': 'error',
+                        'code': 'invalid_payload',
+                        'detail': str(exc),
+                    }))
+                    continue
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if ctx.hub.remove(cid, ws):
+            ctx.lease.on_client_disconnected(cid)
+        ctx.lease.set_connected_clients(ctx.hub.client_count)

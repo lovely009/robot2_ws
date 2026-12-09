@@ -5,7 +5,7 @@ const api=await import('../src/core/control_policy.ts');
 const motor=await import('../src/core/motor_state.ts');
 function state(){
   const cache=motor.createControlStateCache();
-  motor.applyControlState(cache,{schema_version:6,session_id:100,sequence:1,control_states:[{
+  motor.applyControlState(cache,{schema_version:8,session_id:100,sequence:1,motors:[{
     motor_id:2,online:true,control_lifecycle:2,execution_state:1,policy_enabled:false,
     motion_enabled:false,state_age_ms:5,unified_fault_code:0,vendor_fault_code:0,last_failure_reason:0,policy_generation:1}]},1000);
   return {conn:{connected:true},policy:new Map(),motors:new Map([[2,{}]]),controlStates:cache,
@@ -103,6 +103,50 @@ it('includes custom spring torque limits and preserves gravity mode on live upda
   ]);
 });
 
+it('uses model default max_spring_torque_nm and allows explicit 0 or positive overrides',()=>{
+  const s:any = state();
+  s.modelTransmissions.policy_defaults = {2:{kp:30,kd:1,max_spring_torque_nm:4.0}};
+  s.controlStates.byId.get(2).policy_enabled = true;
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(4.0);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(4.0);
+
+  s.springTorqueLimits = new Map([[2, 0]]);
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(0);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(0);
+
+  s.springTorqueLimits = new Map([[2, 6.5]]);
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(6.5);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(6.5);
+});
+
+it('applies policyGainOverrides while preserving gravity mode kp=0 on eligible motors',()=>{
+  const s:any = state();
+  s.controlStates.byId.set(1,{motor_id:1,online:true,policy_enabled:true,unified_fault_code:0});
+  s.controlStates.byId.get(2).policy_enabled = true;
+  s.modelTransmissions.gravity_excluded_motor_ids = [1];
+  s.modelTransmissions.groups = [
+    {name:'direct_1',joints:['waist_yaw'],motors:[{id:1}],gravity_excluded:true},
+    {name:'direct_2',joints:['elbow'],motors:[{id:2}]},
+  ];
+  s.modelTransmissions.policy_defaults = {1:{kp:60,kd:2},2:{kp:30,kd:1}};
+  s.policyGainOverrides = new Map([[1,{kp:45,kd:1.5}],[2,{kp:20,kd:2.0}]]);
+
+  expect(api.jointPolicyTargets(s,'arm',true,1100).map(t=>({id:t.motor_id,kp:t.kp,kd:t.kd}))).toEqual([
+    {id:1,kp:45,kd:1.5},
+    {id:2,kp:20,kd:2.0},
+  ]);
+  expect(api.springLimitPolicyTargets(s,'arm',[1,2],1100).map(t=>({id:t.motor_id,kp:t.kp,kd:t.kd}))).toEqual([
+    {id:1,kp:45,kd:1.5},
+    {id:2,kp:20,kd:2.0},
+  ]);
+
+  s.commandStatus.data.mode = 'gravity';
+  expect(api.springLimitPolicyTargets(s,'arm',[1,2],1100).map(t=>({id:t.motor_id,kp:t.kp,kd:t.kd}))).toEqual([
+    {id:1,kp:45,kd:1.5},
+    {id:2,kp:0,kd:0.6},
+  ]);
+});
+
 it('rejects wrong model metadata and invalid motor IDs before constructing policy targets',()=>{
   const s=state();
   expect(()=>api.jointPolicyTargets(s,'other',true,1100)).toThrow();
@@ -175,4 +219,51 @@ it('keeps default high stiffness for gravity_excluded_motor_ids and coupled grou
     {id:8,kp:40,kd:1.5},
     {id:9,kp:40,kd:1.5},
   ]);
+});
+
+it('excludes neck_motor_ids from CAN policy targets and tracks neck enabled state',()=>{
+  const s:any = state();
+  const neckMotors = Array.from({length:8},(_,i)=>({id:38+i}));
+  s.modelTransmissions.neck_motor_ids = neckMotors.map(m=>m.id);
+  s.modelTransmissions.neck_servo_map = Object.fromEntries(neckMotors.map((m,i)=>[String(m.id), i+1]));
+  s.modelTransmissions.groups.push({
+    name:'neck_rbf',
+    plugin:'robot_transmission/NeckRbfTransmission',
+    joints:['neck_yaw','neck_pitch','neck_roll'],
+    motors:neckMotors,
+  });
+  for (const m of neckMotors) {
+    s.controlStates.byId.set(m.id,{motor_id:m.id,online:true,policy_enabled:true,unified_fault_code:0});
+    s.motors.set(m.id,{});
+  }
+  expect(api.jointPolicyTargets(s,'arm',true,1100).map(t=>t.motor_id)).toEqual([2]);
+  expect(api.springLimitPolicyTargets(s,'arm',[2,38,39],1100)).toEqual([]);
+
+  expect(api.isNeckAnyEnabled(s,'arm',1100)).toBe(false);
+  s.neckState = {at:1000, data:{startup_state:1, fault_latched:false, enabled_mask:0x01}};
+  expect(api.isNeckAnyEnabled(s,'arm',1100)).toBe(true);
+  s.neckState.data.fault_latched = true;
+  expect(api.isNeckAnyEnabled(s,'arm',1100)).toBe(false);
+  s.neckState.data = {startup_state:0, fault_latched:false, enabled_mask:0xff};
+  expect(api.isNeckAnyEnabled(s,'arm',1100)).toBe(false);
+  s.neckState.data = {startup_state:1, fault_latched:false, enabled_mask:0xff};
+  expect(api.isNeckAnyEnabled(s,'arm',3000)).toBe(false);
+});
+
+it('skips online motors stuck in configuring/unconfigured lifecycle when enabling, while still allowing disable',()=>{
+  const s=state();
+  s.controlStates.byId.set(8,{
+    motor_id:8,online:true,control_lifecycle:10,execution_state:1,
+    policy_enabled:false,motion_enabled:false,state_age_ms:5,
+    unified_fault_code:0,vendor_fault_code:0,last_failure_reason:3,policy_generation:0,
+  });
+  s.motors.set(8,{});
+  s.modelTransmissions.policy_defaults[8]={kp:12,kd:.5};
+  // Ready m2 is targeted, configuring m8 is skipped.
+  expect(api.jointPolicyTargets(s,'arm',true,1100).map(t=>t.motor_id)).toEqual([2]);
+  // Disable still covers all discovered motors.
+  expect(api.jointPolicyTargets(s,'arm',false,1100).map(t=>t.motor_id)).toEqual([2,8]);
+  // When only configuring/unconfigured motors are online, enable explains why none can be armed.
+  s.controlStates.byId.get(2).control_lifecycle=1;
+  expect(()=>api.jointPolicyTargets(s,'arm',true,1100)).toThrow(/型号识别\/配置/);
 });

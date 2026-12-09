@@ -1,15 +1,27 @@
 """Conversion jobs exercise real IK on a short clip, with no ROS graph or subprocess."""
-from email.message import Message
-from io import BytesIO
+import io
 import json
 from pathlib import Path
 import threading
 
+from fastapi.testclient import TestClient
 import pytest
 
 pytest.importorskip('pinocchio')
 pytest.importorskip('bvh_broadcaster')
-from web_host.motion import MotionJobs, handle_motion
+from web_host.bff.app import create_app
+from web_host.bff.ros_gateway import MockRosGateway
+from web_host.motion import MotionJobs
+
+
+def _client(tmp_path: Path, jobs: MotionJobs) -> TestClient:
+    app = create_app(
+        ros_gateway=MockRosGateway(),
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        motion_jobs=jobs,
+    )
+    return TestClient(app)
 
 
 @pytest.fixture
@@ -23,10 +35,10 @@ def payload():
     rows = (' '.join(['0', '100'] + ['0'] * 22) + '\n') * 3
     urdf_text = (
         '<robot name="demo_arm">'
-        '<link name="base_link"/><link name="Joint_link1"/><link name="Joint_link2"/>'
-        '<joint name="joint_link1" type="revolute"><parent link="base_link"/><child link="Joint_link1"/>'
+        '<link name="base_link"/><link name="RightUpperArm"/><link name="RightLowerArm"/>'
+        '<joint name="joint_link1" type="revolute"><parent link="base_link"/><child link="RightUpperArm"/>'
         '<origin xyz="0 0 0"/><axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" effort="10" velocity="3"/></joint>'
-        '<joint name="joint_link2" type="revolute"><parent link="Joint_link1"/><child link="Joint_link2"/>'
+        '<joint name="joint_link2" type="revolute"><parent link="RightUpperArm"/><child link="RightLowerArm"/>'
         '<origin xyz="0.3 0 0"/><axis xyz="0 1 0"/><limit lower="-1.5" upper="1.5" effort="10" velocity="3"/></joint>'
         '</robot>'
     )
@@ -77,35 +89,50 @@ def test_saved_mapping_precedes_builtin_and_corrupt_mapping_needs_confirmation(t
         manager.close()
 
 
-def test_conversion_failure_is_terminal(jobs, payload, monkeypatch):
-    def fail(*args):
-        raise ValueError('fixture IK failure')
-    monkeypatch.setattr('bvh_broadcaster.generic_retarget.GenericRetargeter.convert', fail)
-    job = jobs.create({**payload, 'retargeting': 'generic'})
-    jobs.start(job['id'], job['mapping'])
-    done = finish(jobs, job)
-    assert done['state'] == 'failed' and done['error'] == 'fixture IK failure'
-    with pytest.raises(ValueError, match='尚未完成'):
-        jobs.result(done['id'], 'preview.json')
-
-
-def test_only_one_conversion_can_run(jobs, payload, monkeypatch):
-    started, release = threading.Event(), threading.Event()
-    def blocked(*args):
-        started.set()
-        release.wait(timeout=5)
-        raise ValueError('released')
-    monkeypatch.setattr('bvh_broadcaster.generic_retarget.GenericRetargeter.convert', blocked)
+def test_conversion_failure_is_terminal(payload):
+    def failing_popen(cmd, **_kwargs):
+        (Path(cmd[-1]) / 'worker_error.txt').write_text('fixture IK failure', encoding='utf-8')
+        return type(
+            '_FakeProc',
+            (),
+            {'stdout': io.StringIO(''), 'stderr': io.StringIO(''), 'terminate': staticmethod(lambda: None),
+             'poll': staticmethod(lambda: 1), 'wait': staticmethod(lambda: 1)},
+        )()
+    manager = MotionJobs(popen_factory=failing_popen)
     try:
-        job = jobs.create({**payload, 'retargeting': 'generic'})
-        jobs.start(job['id'], job['mapping'])
+        job = manager.create({**payload, 'retargeting': 'generic'})
+        manager.start(job['id'], job['mapping'])
+        done = finish(manager, job)
+        assert done['state'] == 'failed' and done['error'] == 'fixture IK failure'
+        with pytest.raises(ValueError, match='尚未完成'):
+            manager.result(done['id'], 'preview.json')
+    finally:
+        manager.close()
+
+
+def test_only_one_conversion_can_run(payload):
+    started, release = threading.Event(), threading.Event()
+    def blocked_popen(_cmd, **_kwargs):
+        return type(
+            '_BlockedProc',
+            (),
+            {'stdout': io.StringIO(''), 'stderr': io.StringIO(''),
+             'terminate': staticmethod(release.set),
+             'poll': staticmethod(lambda: None if not release.is_set() else 1),
+             'wait': staticmethod(lambda: (started.set(), release.wait(timeout=5), 1)[2])},
+        )()
+    manager = MotionJobs(popen_factory=blocked_popen)
+    try:
+        job = manager.create({**payload, 'retargeting': 'generic'})
+        manager.start(job['id'], job['mapping'])
         assert started.wait(timeout=2)
         with pytest.raises(ValueError, match='已有转换'):
-            jobs.create(payload)
+            manager.create(payload)
         with pytest.raises(ValueError, match='已开始'):
-            jobs.start(job['id'], job['mapping'])
+            manager.start(job['id'], job['mapping'])
     finally:
         release.set()
+        manager.close()
 
 
 @pytest.mark.parametrize('field,value,match', [
@@ -117,35 +144,22 @@ def test_invalid_import_rejected(jobs, payload, field, value, match):
         jobs.create(payload)
 
 
-class Handler:
-    command = 'POST'
-    path = '/api/motion/jobs'
-    def __init__(self, body=b'{}', origin='http://localhost', content_type='application/json'):
-        self.headers = Message()
-        for k, v in {'Host': 'localhost', 'Origin': origin, 'Content-Type': content_type,
-                     'Content-Length': str(len(body))}.items():
-            self.headers[k] = v
-        self.rfile, self.wfile = BytesIO(body), BytesIO()
-        self.code = None
-    def send_response(self, code): self.code = code
-    def send_header(self, *args): pass
-    def end_headers(self): pass
-
-
 @pytest.mark.parametrize('origin,content_type,code', [
     ('http://other.invalid', 'application/json', 403), ('http://localhost', 'text/plain', 415)])
-def test_http_upload_boundary(jobs, origin, content_type, code):
-    handler = Handler(origin=origin, content_type=content_type)
-    assert handle_motion(handler, jobs) and handler.code == code
+def test_http_upload_boundary(tmp_path, jobs, origin, content_type, code):
+    with _client(tmp_path, jobs) as client:
+        resp = client.post(
+            '/api/motion/jobs',
+            content=b'{}',
+            headers={'Host': 'localhost', 'Origin': origin, 'Content-Type': content_type},
+        )
+    assert resp.status_code == code
 
 
-def test_http_missing_task_and_other_routes(jobs):
-    handler = Handler()
-    handler.command = 'GET'
-    handler.path = '/api/motion/jobs/missing'
-    assert handle_motion(handler, jobs) and handler.code == 404
-    handler.path = '/api/actions'
-    assert not handle_motion(handler, jobs)
+def test_http_missing_task_and_other_routes(tmp_path, jobs):
+    with _client(tmp_path, jobs) as client:
+        assert client.get('/api/motion/jobs/missing').status_code == 404
+        assert client.get('/api/actions').status_code == 200
 
 
 def test_http_lists_library_bvh_sources(tmp_path):
@@ -154,11 +168,10 @@ def test_http_lists_library_bvh_sources(tmp_path):
     (tmp_path / 'directory.bvh').mkdir()
     manager = MotionJobs(actions_dir=tmp_path)
     try:
-        handler = Handler()
-        handler.command, handler.path = 'GET', '/api/motion/sources'
-        assert handle_motion(handler, manager) and handler.code == 200
-        assert json.loads(handler.wfile.getvalue()) == {
-            'sources': ['first.bvh', 'second.BHV', 'third.BvH']}
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/sources')
+        assert resp.status_code == 200
+        assert resp.json() == {'sources': ['first.bvh', 'second.BHV', 'third.BvH']}
     finally:
         manager.close()
 
@@ -169,18 +182,21 @@ def test_http_lists_library_bvh_sources(tmp_path):
     ('http://localhost', 'text/plain', b'{}', 415),
     ('http://localhost', 'application/json', b'[]', 400),
 ])
-def test_http_saved_source_status(jobs, origin, content_type, body, code):
-    from web_host.motion_catalog import handle_motion_catalog
-    handler = Handler(body, origin=origin, content_type=content_type)
-    handler.path = '/api/motion/sources/status'
-    assert handle_motion_catalog(handler, jobs) and handler.code == code
+def test_http_saved_source_status(tmp_path, jobs, origin, content_type, body, code):
+    with _client(tmp_path, jobs) as client:
+        resp = client.post(
+            '/api/motion/sources/status',
+            content=body,
+            headers={'Host': 'localhost', 'Origin': origin, 'Content-Type': content_type},
+        )
+    assert resp.status_code == code
     if code == 200:
-        assert json.loads(handler.wfile.getvalue()) == {'sources': []}
+        assert resp.json() == {'sources': []}
 
 
 @pytest.mark.parametrize('failure', ['syntax', 'runtime', 'index'])
 def test_http_saved_status_reports_model_errors(tmp_path, payload, monkeypatch, failure):
-    from web_host.motion_catalog import _CatalogJobs, handle_motion_catalog
+    from web_host.motion_catalog import _CatalogJobs
     library = tmp_path / 'library'
     library.mkdir()
     (library / 'clip.bvh').write_text(payload['bvh_text'])
@@ -193,10 +209,10 @@ def test_http_saved_status_reports_model_errors(tmp_path, payload, monkeypatch, 
                 exception = RuntimeError if failure == 'runtime' else IndexError
                 raise exception('invalid model')
             monkeypatch.setattr(_CatalogJobs, 'create', invalid_model)
-        handler = Handler(json.dumps(payload).encode())
-        handler.path = '/api/motion/sources/status'
-        assert handle_motion_catalog(handler, manager) and handler.code == 200
-        entries = json.loads(handler.wfile.getvalue())['sources']
+        with _client(tmp_path, manager) as client:
+            resp = client.post('/api/motion/sources/status', json=payload)
+        assert resp.status_code == 200
+        entries = resp.json()['sources']
         assert len(entries) == 1
         assert entries[0]['name'] == 'clip.bvh' and entries[0]['saved'] is False
         assert entries[0]['error']
@@ -213,11 +229,24 @@ def test_http_imports_library_source_symlink(tmp_path, payload):
     (library / 'stored.BVH').symlink_to(original)
     manager = MotionJobs(actions_dir=library)
     try:
-        handler = Handler(json.dumps({**payload, 'bvh_source': 'stored.BVH'}).encode())
-        assert handle_motion(handler, manager) and handler.code == 202
-        job = json.loads(handler.wfile.getvalue())
-        assert job['bvh_name'] == 'stored.BVH'
-        assert job['automatic_mapping']
+        with _client(tmp_path, manager) as client:
+            acq = client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
+            headers = {'X-Client-Id': 'c1', 'X-Lease-Token': acq['token']}
+            resp = client.post(
+                '/api/motion/jobs',
+                json={**payload, 'bvh_source': 'stored.BVH', 'retargeting': 'generic'},
+                headers=headers,
+            )
+            assert resp.status_code == 202
+            job = resp.json()
+            assert job['bvh_name'] == 'stored.BVH'
+            assert job['state'] == 'mapping'
+            conv = client.post(
+                f"/api/motion/jobs/{job['id']}/convert",
+                json={'mapping': job['mapping']},
+                headers=headers,
+            )
+            assert conv.status_code == 202
         assert finish(manager, job)['state'] == 'done'
     finally:
         manager.close()
@@ -230,8 +259,15 @@ def test_http_rejects_invalid_library_source(tmp_path, payload, name, code):
     payload.pop('bvh_text')
     manager = MotionJobs(actions_dir=tmp_path)
     try:
-        handler = Handler(json.dumps({**payload, 'bvh_source': name}).encode())
-        assert handle_motion(handler, manager) and handler.code == code
+        with _client(tmp_path, manager) as client:
+            acq = client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
+            headers = {'X-Client-Id': 'c1', 'X-Lease-Token': acq['token']}
+            resp = client.post(
+                '/api/motion/jobs',
+                json={**payload, 'bvh_source': name},
+                headers=headers,
+            )
+        assert resp.status_code == code
         assert not manager.jobs
     finally:
         manager.close()

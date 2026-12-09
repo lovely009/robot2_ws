@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -241,6 +242,9 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
       }
     };
     std::vector<std::size_t> local_torque_indices(local_joints.size(), 0U);
+    std::vector<int> local_v_indices(local_joints.size(), -1);
+    std::vector<double> local_effort_limits(
+      local_joints.size(), std::numeric_limits<double>::infinity());
     std::vector<bool> local_joint_valid(local_joints.size(), false);
     auto local_model = std::make_unique<ArmModel>(parameters_snapshot[1].as_string());
     const auto &non_scalar_joints = local_model->non_scalar_joint_names();
@@ -272,8 +276,11 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
         }
       }
       if (joint_ok) {
+        const auto model_idx = static_cast<std::size_t>(found - model_joints.begin());
         local_joint_valid[i] = true;
-        local_torque_indices[i] = static_cast<std::size_t>(found - model_joints.begin());
+        local_torque_indices[i] = model_idx;
+        local_v_indices[i] = local_model->joint_v_index(model_idx);
+        local_effort_limits[i] = local_model->joint_effort_limit(model_idx);
         ++valid_count;
       }
     }
@@ -295,6 +302,8 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
       model_ = std::move(local_model);
       model_error_ = std::move(local_model_error);
       torque_indices_ = std::move(local_torque_indices);
+      v_indices_ = std::move(local_v_indices);
+      effort_limits_ = std::move(local_effort_limits);
       joint_valid_ = std::move(local_joint_valid);
       positions_.assign(joints_.size(), 0.0);
       current_parameters_ = std::move(parameters);
@@ -368,35 +377,50 @@ Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp:
   if (!parameters->enabled) {
     return Return::OK;
   }
-  try {
-    if (!model_error_.empty()) {
-      throw std::invalid_argument(model_error_);
-    }
-    if (parameters->joint_effort_gains.size() != joints_.size() ||
-        parameters->locked_joints.size() != joints_.size()) {
-      throw std::invalid_argument("joint_effort_gains or locked_joints size mismatch");
-    }
-    model_->update_configuration(joints_, positions_);
-    const auto torque = model_->gravity_torque();
-    for (std::size_t i = 0; i < joints_.size(); ++i) {
-      if (joint_valid_[i] && !std::isfinite(torque.at(torque_indices_[i]))) {
-        throw std::invalid_argument("nonfinite gravity torque");
-      }
-    }
-    for (std::size_t i = 0; i < joints_.size(); ++i) {
-      if (!joint_valid_[i] || parameters->locked_joints[i]) {
-        commands_[i].get().set_value(0.0);
-        continue;
-      }
-      const double scale = parameters->joint_effort_gains[i] >= 0.0
-        ? parameters->joint_effort_gains[i]
-        : parameters->effort_gain;
-      commands_[i].get().set_value(scale * torque[torque_indices_[i]]);
-    }
-  } catch (const std::exception &) {
+  if (!model_error_.empty() || !model_) {
     active_ = false;
     zero_effort();
     return Return::ERROR;
+  }
+  if (parameters->joint_effort_gains.size() != joints_.size() ||
+      parameters->locked_joints.size() != joints_.size() ||
+      v_indices_.size() != joints_.size() ||
+      effort_limits_.size() != joints_.size()) {
+    active_ = false;
+    zero_effort();
+    return Return::ERROR;
+  }
+  for (std::size_t i = 0; i < joints_.size(); ++i) {
+    if (joint_valid_[i]) {
+      model_->set_joint_position_by_index(torque_indices_[i], positions_[i]);
+    }
+  }
+  const auto &torque = model_->compute_gravity_torque_rt();
+  for (std::size_t i = 0; i < joints_.size(); ++i) {
+    if (!joint_valid_[i]) {
+      continue;
+    }
+    const int v = v_indices_[i];
+    if (v < 0 || v >= torque.size() || !std::isfinite(torque[v])) {
+      active_ = false;
+      zero_effort();
+      return Return::ERROR;
+    }
+  }
+  for (std::size_t i = 0; i < joints_.size(); ++i) {
+    if (!joint_valid_[i] || parameters->locked_joints[i]) {
+      commands_[i].get().set_value(0.0);
+      continue;
+    }
+    const double scale = parameters->joint_effort_gains[i] >= 0.0
+      ? parameters->joint_effort_gains[i]
+      : parameters->effort_gain;
+    double effort = scale * torque[v_indices_[i]];
+    const double limit = effort_limits_[i];
+    if (std::isfinite(limit) && limit > 0.0) {
+      effort = std::clamp(effort, -limit, limit);
+    }
+    commands_[i].get().set_value(effort);
   }
   return Return::OK;
 }

@@ -25,7 +25,7 @@ extern "C" {
 // 故障/限位位标志是唯一公共定义点，业务模块不得重新编号；具体位分配在
 // TBD-STATUS-01 关闭前为临时占位，跨协议语义保持稳定。
 #define MOTOR_PROTOCOL_PROT_VENDOR_FAULT (1UL << 0)    // 厂家故障字非零/故障位
-#define MOTOR_PROTOCOL_PROT_OVERTEMPERATURE (1UL << 1) // 温度来源已有（CERB），阈值判定未接
+#define MOTOR_PROTOCOL_PROT_OVERTEMPERATURE (1UL << 1) // 线圈软件过温保护（CERB 80 °C 阈值）
 #define MOTOR_PROTOCOL_PROT_OVERCURRENT (1UL << 2)     // 预留
 #define MOTOR_PROTOCOL_PROT_UNDERVOLTAGE (1UL << 3)    // 预留
 #define MOTOR_PROTOCOL_PROT_DECODE_ERROR (1UL << 4)    // 帧解码失败
@@ -129,6 +129,7 @@ typedef struct {
   float kd_max;
   // VAXOR 等电流增益协议：Kp_wire → 电流增益 kact(A/rad) 的换算系数（0 = Kp 已为关节侧 Nm/rad）。
   float kp_current_gain_scale;
+  float over_temp_c;               // 绕组软件过温阈值 °C（0 = 关闭）
   uint32_t capability_flags;       // MOTOR_PROTOCOL_CAP_*
 } motor_protocol_model_profile_t;
 
@@ -162,6 +163,9 @@ typedef struct {
   bool has_motion_state; // 本帧含位置/速度/电流运动量（12B 反馈）
   bool is_status_frame;  // vaxor 20B 状态帧
   bool fault_active;     // 厂家故障位有效（如 CERB data[11]&0x20）
+  bool has_fault_status; // 本帧携带有效厂家故障态（12B vaxor 回显为 false）
+  bool has_status_fields;// 本帧携带电压/驱动模式/校准态/电机类型等状态字段
+  bool has_temperature;  // 本帧携带有效线圈温度（vaxor 无来源为 false）
 } motor_protocol_measured_state_t;
 
 // ---------------------------------------------------------------------------
@@ -200,7 +204,9 @@ typedef enum {
   MOTOR_PROTOCOL_CONFIG_SET_T_MAX = 15U,
   MOTOR_PROTOCOL_CONFIG_SET_NODE_ID = 16U,
   MOTOR_PROTOCOL_CONFIG_SET_KP_MAX = 17U,
-  MOTOR_PROTOCOL_CONFIG_SET_KD_MAX = 18U
+  MOTOR_PROTOCOL_CONFIG_SET_KD_MAX = 18U,
+  MOTOR_PROTOCOL_CONFIG_SET_P_MAX = 19U,
+  MOTOR_PROTOCOL_CONFIG_SET_V_MAX = 20U
 } motor_protocol_config_kind_t;
 
 typedef enum {
@@ -238,6 +244,8 @@ typedef struct {
   uint16_t new_node_id;
   uint32_t kp_max_raw;
   uint32_t kd_max_raw;
+  uint32_t p_max_raw;
+  uint32_t v_max_raw;
   // SET_POLICY：代数必须严格前进才受理「从未武装到武装」的迁移（防周期重发
   // 自动复权）。其余 kind 忽略本字段。
   uint32_t policy_generation;
@@ -264,9 +272,11 @@ typedef struct {
 #define MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID 7U
 #define MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX 8U
 #define MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX 9U
-#define MOTOR_PROTOCOL_PARAM_SLOT_COUNT 10U
+#define MOTOR_PROTOCOL_PARAM_SLOT_P_MAX 10U
+#define MOTOR_PROTOCOL_PARAM_SLOT_V_MAX 11U
+#define MOTOR_PROTOCOL_PARAM_SLOT_COUNT 12U
 
-// 有厂家保存码（0x2539）的槽位：位置上下限（码 4/2）+ 速度、力矩限值与 t_max/kp_max/kd_max（码 1）。
+// 有厂家保存码（0x2539）的槽位：位置上下限（码 4/2）+ 速度、力矩限值与 p_max/v_max/t_max/kp_max/kd_max（码 1）。
 // 保护开关与方向**不在内**——易失对象，厂家没给保存码，靠上电归一从记录重建
 // （见 docs/plans/active/boot-normalize-design.md）。
 #define MOTOR_PROTOCOL_PARAM_SAVE_SLOTS_MASK \
@@ -276,7 +286,9 @@ typedef struct {
   (1U << MOTOR_PROTOCOL_PARAM_SLOT_TORQUE_MAX) |  \
   (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |  \
   (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |  \
-  (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX)))
+  (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |  \
+  (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |  \
+  (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX)))
 
 // REFRESH_PARAMS 每阶段回填载荷（读缓冲按阶段顺序追加，每阶段一个）。
 // raw = 设备端原值（cnt / 电机端 RPM / 电机端 mA），value_si = 关节侧换算值
@@ -295,7 +307,7 @@ typedef struct {
 // 不涉及设备参数的阶段（身份读、Vaxor 本地策略）必须保持 param_raw_valid=false。
 typedef struct {
   bool waits_response; // 本阶段是否等待设备响应帧
-  uint32_t timeout_ms; // 等待超时（无响应阶段忽略）
+  uint32_t timeout_ms; // 等待超时；waits_response=false 且 >0 时表示发后静置延时（如 Flash 保存）
   bool param_raw_valid; // 本阶段是否携带设备端参数（原值/槽位有意义）
   uint8_t param_slot;   // MOTOR_PROTOCOL_PARAM_SLOT_*
   uint32_t param_raw;   // 写=写入值；读=请求对象（回值由读缓冲带回）
@@ -322,6 +334,35 @@ typedef struct {
   size_t size;
   bool overflow;
 } motor_protocol_read_buffer_t;
+
+// 适配器级能力标志（消除内核中对具体 adapter 指针地址的硬编码比对）。
+#define MOTOR_PROTOCOL_ADAPTER_CAP_DISCOVERY_SYNC (1UL << 0)
+#define MOTOR_PROTOCOL_ADAPTER_CAP_DRIVER_CONFIG (1UL << 1)
+#define MOTOR_PROTOCOL_ADAPTER_CAP_SCALE_GATED_MOTION (1UL << 2)
+#define MOTOR_PROTOCOL_ADAPTER_CAP_NON_DISCOVERY_TX_REPLY (1UL << 3)
+#define MOTOR_PROTOCOL_ADAPTER_CAP_ALIGNED_ENABLE (1UL << 4)
+
+// 内置协议稳定线缆编号（对应 ROS MotorTopologyEntry.protocol，显式固定不依赖数组下标）。
+#define MOTOR_PROTOCOL_ID_VAXOR 0U
+#define MOTOR_PROTOCOL_ID_CERB 1U
+
+// 统一设备参数槽位描述符：单一真源，供 lib/motor、lib/control、param_bridge 共用。
+typedef struct {
+  uint8_t slot;
+  uint32_t raw_min;
+  uint32_t raw_max;
+  float raw_to_si_scale; // raw -> SI 线性系数（P_MAX/V_MAX 为 0.01，其余整数槽为 1.0）
+  bool inverted_bool;    // true = 设备原值 0 表示逻辑 true（如 0x2650 保护开关）
+} motor_protocol_param_slot_spec_t;
+
+// 节点号配置写上限（固件统一 1..64；厂家读回阶段由 adapter 自行接受 1..127）。
+#define MOTOR_PROTOCOL_CONFIG_NODE_ID_MIN 1U
+#define MOTOR_PROTOCOL_CONFIG_NODE_ID_MAX 64U
+#define MOTOR_PROTOCOL_CONFIG_T_MAX_RAW_MAX 500U
+#define MOTOR_PROTOCOL_CONFIG_KP_MAX_RAW_MAX 5000U
+#define MOTOR_PROTOCOL_CONFIG_KD_MAX_RAW_MAX 500U
+#define MOTOR_PROTOCOL_CONFIG_P_MAX_RAW_MAX 1000U
+#define MOTOR_PROTOCOL_CONFIG_V_MAX_RAW_MAX 1000U
 
 // adapter 接口（C 函数表）。所有 encode/decode 均为纯函数：不持静态状态，
 // 使能时序/事务状态由内核保存；字段顺序/帧长/FD 属性只出现在本库实现内
@@ -411,6 +452,12 @@ typedef struct motor_protocol_adapter {
     const motor_protocol_config_request_t *request,
     const motor_protocol_raw_frame_t *response,
     motor_protocol_read_buffer_t *read_out);
+
+  // 追加扩展能力元数据与可选钩子（置于末尾以保持位置初始化兼容）：
+  uint8_t protocol_id;           // 显式线缆协议号（MOTOR_PROTOCOL_ID_*）
+  uint32_t adapter_caps;         // MOTOR_PROTOCOL_ADAPTER_CAP_*
+  uint32_t sdo_response_id_base; // 改号读回响应基准 CAN ID（CERB=0x580，无则为 0）
+  bool (*validate_position_limits)(float min_rad, float max_rad);
 } motor_protocol_adapter_t;
 
 // 唯一内置 adapter 注册表，运行时与协议辅助逻辑共用同一列表。
@@ -418,12 +465,23 @@ typedef struct motor_protocol_adapter {
 const motor_protocol_adapter_t *const *motor_protocol_adapter_registry(
   size_t *out_count);
 
-// 仅内置 CERB 实例要求已知且非零的 T_MAX；结构副本保持非 CERB 语义。
+// 按适配器能力判运动准入（兼容旧签名 + 全 5 标度槽完整版）。
 bool motor_protocol_adapter_allows_motion(
     const motor_protocol_adapter_t *adapter, uint16_t raw_present, uint32_t t_max_raw);
-// 设备方向/保存仅允许内置 CERB 实例；运行状态门禁仍由内核检查。
+bool motor_protocol_adapter_allows_motion_slots(
+    const motor_protocol_adapter_t *adapter, uint16_t raw_present,
+    const uint32_t dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT]);
+// 按适配器能力判驱动器参数配置准入；运行状态门禁仍由内核检查。
 bool motor_protocol_adapter_allows_driver_config(
     const motor_protocol_adapter_t *adapter);
+
+// 单一设备参数槽位描述符查询（槽位越界返回 NULL）。
+const motor_protocol_param_slot_spec_t *motor_protocol_param_slot_spec(uint8_t slot);
+
+static inline float motor_protocol_param_slot_raw_scale(uint8_t slot) {
+  const motor_protocol_param_slot_spec_t *spec = motor_protocol_param_slot_spec(slot);
+  return spec != NULL ? spec->raw_to_si_scale : 1.0f;
+}
 
 // 按已注册 adapter 探测一段 P1 逻辑帧。返回 1 表示原样输出 frames[0]，
 // 返回 2..N 表示 adapter 已编码出一个聚合物理帧；参数无效返回 0。

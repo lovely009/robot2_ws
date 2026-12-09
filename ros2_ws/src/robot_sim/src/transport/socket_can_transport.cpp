@@ -3,6 +3,7 @@
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,10 +30,15 @@ std::chrono::nanoseconds realtime_nanoseconds(const timespec &stamp) {
       std::chrono::nanoseconds(stamp.tv_nsec));
 }
 
-bool write_all(const int fd, const void *data,
-               const std::size_t size) noexcept {
+}  // namespace
+
+namespace detail {
+
+bool write_all(const int fd, const void *data, const std::size_t size,
+               const std::chrono::milliseconds timeout) noexcept {
   const auto *bytes = static_cast<const uint8_t *>(data);
   std::size_t offset = 0U;
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (offset < size) {
     const auto count = ::write(fd, bytes + offset, size - offset);
     if (count > 0) {
@@ -42,12 +48,29 @@ bool write_all(const int fd, const void *data,
     if (count < 0 && errno == EINTR) {
       continue;
     }
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              deadline - std::chrono::steady_clock::now());
+      if (remaining.count() <= 0) {
+        return false;
+      }
+      pollfd descriptor{fd, POLLOUT, 0};
+      const int result =
+          ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+      if (result > 0 && (descriptor.revents & POLLOUT) != 0) {
+        continue;
+      }
+      if (result < 0 && errno == EINTR) {
+        continue;
+      }
+    }
     return false;
   }
   return true;
 }
 
-}  // namespace
+}  // namespace detail
 
 SocketCanTransport::SocketCanTransport(std::string interface_name)
     : interface_name_(std::move(interface_name)) {
@@ -128,7 +151,7 @@ bool SocketCanTransport::send(const protocol::CanFrame &frame) {
     raw.flags = frame.brs ? CANFD_BRS : 0U;
     raw.len = static_cast<uint8_t>(frame.size);
     std::memcpy(raw.data, frame.data.data(), frame.size);
-    if (write_all(fd_, &raw, CANFD_MTU)) {
+    if (detail::write_all(fd_, &raw, CANFD_MTU)) {
       return true;
     }
     mark_disconnected();
@@ -138,7 +161,7 @@ bool SocketCanTransport::send(const protocol::CanFrame &frame) {
   raw.can_id = id;
   raw.len = static_cast<uint8_t>(frame.size);
   std::memcpy(raw.data, frame.data.data(), frame.size);
-  if (write_all(fd_, &raw, CAN_MTU)) {
+  if (detail::write_all(fd_, &raw, CAN_MTU)) {
     return true;
   }
   mark_disconnected();

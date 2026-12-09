@@ -32,13 +32,14 @@ add_library(fw_adapters OBJECT
   ../../lib/motor/src/motor_protocol_batch.c
   ../../lib/motor/src/motor_control_profile.c)
 target_include_directories(fw_adapters PUBLIC
-  ../../lib/motor/include
   ../../lib/motor/include)
 target_link_libraries(fw_adapters PUBLIC fw_motor_protocol)
 
 # 电机运行时内核（白盒测试另需 -I 内核 src，见 test_motor_control）
 add_library(fw_motor_control OBJECT
   ../../lib/motor/src/motor_control.c
+  ../../lib/motor/src/motor_control_tx.c
+  ../../lib/motor/src/motor_control_query.c
   ../../lib/motor/src/motor_control_discovery.c
   ../../lib/motor/src/motor_control_config.c
   ../../lib/motor/src/motor_control_params.c)
@@ -51,7 +52,7 @@ add_library(fw_session_sync OBJECT
   ../../lib/control/src/session_sync.c)
 target_include_directories(fw_session_sync PUBLIC
   ../../lib/control/include
-  ../../lib/motor/include ../../lib/motor/include)
+  ../../lib/motor/include)
 target_link_libraries(fw_session_sync PUBLIC fw_mailbox fw_motor_control)
 
 add_library(fw_mailbox OBJECT
@@ -72,8 +73,7 @@ target_include_directories(fw_can_tx_scheduler PUBLIC ../../lib/board/include)
 add_library(fw_motor_tx_router OBJECT
   ../../lib/motor/src/motor_tx_router.c)
 target_include_directories(fw_motor_tx_router PUBLIC
-  ../../lib/motor/include ../../lib/board/include
-  ../../lib/motor/include)
+  ../../lib/motor/include ../../lib/board/include)
 target_link_libraries(fw_motor_tx_router PUBLIC
   fw_can_tx_scheduler fw_adapters fw_motor_protocol)
 
@@ -102,12 +102,20 @@ target_include_directories(fw_param_store PUBLIC
 
 add_library(fw_storage_projection OBJECT ../../lib/storage/src/storage_projection.c)
 target_include_directories(fw_storage_projection PUBLIC
-  ../../lib/storage/include ../../include ../../lib/storage/include
-  ../../lib/motor/include ../../lib/motor/include)
+  ../../lib/storage/include ../../include ../../lib/motor/include)
 target_link_libraries(fw_storage_projection PUBLIC fw_param_store)
 
 add_library(fw_control_lease OBJECT ../../lib/control/src/control_lease.c)
 target_include_directories(fw_control_lease PUBLIC ../../lib/control/include)
+
+add_library(fw_motor_bridge_schedule OBJECT
+  ../../lib/control/src/motor_bridge_schedule.c)
+target_include_directories(fw_motor_bridge_schedule PUBLIC
+  ../../lib/control/include)
+
+add_library(fw_config_transaction OBJECT
+  ../../lib/control/src/config_transaction.cpp)
+target_include_directories(fw_config_transaction PUBLIC ../../lib/control/include)
 
 # 声明一个 host 测试目标：SOURCES 测试自身源文件，OBLIBS 依赖的固件 OBJECT
 # 库，INCLUDES 额外包含目录，DEFINES 编译宏（如 led 的 HOST_TEST）。
@@ -136,13 +144,20 @@ fw_host_test(test_mcp2518fd
 add_library(fw_agent_protocol OBJECT
   ../../lib/control/src/agent_protocol.c
   ../../lib/control/src/agent_control_gate.c)
+target_compile_definitions(fw_agent_protocol PRIVATE HOST_TEST=1)
 target_include_directories(fw_agent_protocol PUBLIC ../../lib/control/include)
 target_link_libraries(fw_agent_protocol PUBLIC fw_control_lease fw_mailbox fw_motor_control fw_session_sync)
 fw_host_test(test_agent_protocol SOURCES test_agent_protocol.cpp
   OBLIBS fw_agent_protocol fw_session_sync fw_mailbox fw_motor_control fw_adapters fw_motor_protocol fw_control_lease
-  INCLUDES ../../lib/motor/src)
+  INCLUDES ../../lib/motor/src
+  DEFINES HOST_TEST=1)
 fw_host_test(test_agent_liveness SOURCES test_agent_liveness.cpp
   INCLUDES ../../lib/control/include)
+
+add_library(fw_firmware_runtime_config OBJECT ../../lib/control/src/firmware_runtime_config.c)
+target_include_directories(fw_firmware_runtime_config PUBLIC ../../lib/control/include ../../include)
+fw_host_test(test_firmware_runtime_config SOURCES test_firmware_runtime_config.cpp
+  OBLIBS fw_firmware_runtime_config)
 
 fw_host_test(test_motor_protocol
   SOURCES test_motor_protocol.cpp
@@ -212,12 +227,25 @@ fw_host_test(test_37_axis_schedule
   INCLUDES ../../lib/motor/src)
 
 
+add_library(fw_neck OBJECT
+  ../../lib/neck/src/neck_servo_protocol.c
+  ../../lib/neck/src/neck_servo_core.c)
+target_include_directories(fw_neck PUBLIC ../../lib/neck/include)
+
 add_library(fw_clock_health OBJECT ../../src/micro_ros/clock_health.c)
 fw_host_test(test_clock_health SOURCES test_clock_health.cpp OBLIBS fw_clock_health)
 
 fw_host_test(test_imu_snapshot
   SOURCES test_imu_snapshot.cpp
   OBLIBS fw_imu_snapshot)
+
+fw_host_test(test_neck_servo_protocol
+  SOURCES test_neck_servo_protocol.cpp
+  OBLIBS fw_neck)
+
+fw_host_test(test_neck_servo_core
+  SOURCES test_neck_servo_core.cpp
+  OBLIBS fw_neck)
 
 fw_host_test(test_imu_units
   SOURCES test_imu_units.cpp
@@ -229,6 +257,10 @@ fw_host_test(test_bmi088_transport_status
 
 fw_host_test(test_bmi088_register_config
   SOURCES test_bmi088_register_config.cpp
+  INCLUDES ../../lib/board/include)
+
+fw_host_test(test_bmi088_driver
+  SOURCES test_bmi088_driver.cpp ../../lib/board/src/bmi088_driver.c
   INCLUDES ../../lib/board/include)
 
 
@@ -252,21 +284,11 @@ fw_host_test(test_session_sync
   OBLIBS fw_session_sync fw_mailbox fw_motor_control fw_adapters fw_motor_protocol
   INCLUDES ../../lib/motor/src)
 
-fw_host_test(test_reliable_schedule SOURCES test_reliable_schedule.cpp)
-
-# 直接编译线上 poll，ROS 端口由测试替身提供；源码改动时自动重新提取。
-# shortcut: poll 目前位于文件末尾；布局改变时须更新提取边界。
-set(_bridge_source "${CMAKE_CURRENT_SOURCE_DIR}/../../src/motor/motor_bridge.cpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bridge_source}")
-file(READ "${_bridge_source}" _bridge_text)
-string(FIND "${_bridge_text}" "void motor_bridge_poll(void)" _poll_start)
-if(_poll_start LESS 0)
-  message(FATAL_ERROR "motor_bridge_poll entry point not found")
-endif()
-string(SUBSTRING "${_bridge_text}" ${_poll_start} -1 _poll_text)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/motor_bridge_poll.inc" "${_poll_text}")
-fw_host_test(test_motor_bridge_schedule SOURCES test_motor_bridge_schedule.cpp
-  INCLUDES "${CMAKE_CURRENT_BINARY_DIR}")
+# 电机状态桥发布调度纯策略：直接编译真实 lib/control/src/motor_bridge_schedule.c，
+# 消除对 motor_bridge.cpp 的源码切片提取。
+fw_host_test(test_motor_bridge_schedule
+  SOURCES test_motor_bridge_schedule.cpp
+  OBLIBS fw_motor_bridge_schedule)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -282,15 +304,32 @@ add_test(
   NAME verify_microros_repo_lock
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_verify_microros_repo_lock.py)
 
-add_library(fw_config_transaction OBJECT
-  ../../lib/control/src/config_transaction.cpp)
-target_include_directories(fw_config_transaction PUBLIC ../../lib/control/include)
+add_test(
+  NAME fdcan_multibus
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fdcan_multibus.py)
+
+add_test(
+  NAME fdcan_position_hold
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fdcan_position_hold.py)
+
+add_test(
+  NAME usbcanfd_compat
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_usbcanfd_compat.py)
+
 fw_host_test(test_config_transaction
   SOURCES test_config_transaction.cpp
   OBLIBS fw_config_transaction)
 
 add_library(fw_serial_write_budget OBJECT ../../src/micro_ros/serial_write_budget.c)
 fw_host_test(test_serial_write_budget SOURCES test_serial_write_budget.cpp OBLIBS fw_serial_write_budget)
+
+add_library(fw_dfu_trigger OBJECT ../../src/board/dfu_trigger.c)
+fw_host_test(test_dfu_trigger SOURCES test_dfu_trigger.cpp OBLIBS fw_dfu_trigger)
+add_library(fw_fault_record OBJECT ../../src/board/fault_record.c)
+fw_host_test(test_fault_record SOURCES test_fault_record.cpp OBLIBS fw_fault_record DEFINES HOST_TEST=1)
+add_test(
+  NAME flash_usb_dfu
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_flash_usb_dfu.py)
 
 fw_host_test(test_param_store SOURCES test_param_store.cpp OBLIBS fw_param_store
   INCLUDES ../../lib/motor/include)

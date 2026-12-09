@@ -279,6 +279,8 @@ TEST(FrameRouterMitTorque, UpdatesCerbMitScaleDynamically) {
       std::string(TEST_SOURCE_DIR) + "/test/fixtures/cerb_r58_axis.yaml";
   core::FrameRouter router(core::load_system_config(path, contract), true);
   // 写 0x2546=150（满量程减半）、0x2544=1000、0x2545=200，再发原按 300 编码的 10 Nm。
+  ASSERT_TRUE(router.update_cerb_mit_scale(3U, 0x2542U, 6.28));
+  ASSERT_TRUE(router.update_cerb_mit_scale(3U, 0x2543U, 6.28));
   ASSERT_TRUE(router.update_cerb_mit_scale(3U, 0x2546U, 150.0));
   ASSERT_TRUE(router.update_cerb_mit_scale(3U, 0x2544U, 1000.0));
   ASSERT_TRUE(router.update_cerb_mit_scale(3U, 0x2545U, 200.0));

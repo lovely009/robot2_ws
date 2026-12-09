@@ -460,7 +460,7 @@ async function startSimulation() {
   simResult.value = { text: '正在启动仿真 launch…', kind: '' };
   try {
     await bench.startSimulation(request);
-    if (request.backend === 'mujoco' && request.model === 'full_body_robot') {
+    if (request.backend === 'mujoco' && request.model) {
       runtime.setModel(request.model);
     }
     simResult.value = { text: '仿真 launch 进程已启动；就绪情况见下方日志。', kind: 'ok' };

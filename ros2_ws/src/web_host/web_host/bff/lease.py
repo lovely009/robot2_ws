@@ -194,7 +194,7 @@ class ControlLeaseManager:
                 return False
             self._clear_locked()
             state = self._snapshot_locked()
-        self._emit(active_count=0, state=state)
+        self._emit(stop_reason='client_disconnected', active_count=0, state=state)
         return True
 
     def expire_if_needed(self) -> bool:

@@ -1,3 +1,4 @@
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -12,16 +13,27 @@
 
 namespace {
 
-hardware_interface::HardwareInfo trial_info() {
+hardware_interface::HardwareInfo full_body_info() {
   const auto source_root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  const auto model = source_root / "robot_description/models/trial_arm_7dof";
+  const auto model = source_root / "robot_description/models/full_body_robot";
   hardware_interface::HardwareInfo info;
   info.name = "nested_plugin_loading_test";
   info.type = "system";
-  info.hardware_parameters["config_file"] = (model / "config/motor_driver.simulation.yaml").string();
-  for (int index = 1; index <= 7; ++index) {
+  info.hardware_parameters["config_file"] = (model / "config/motor_driver.yaml").string();
+  const std::array<const char *, 37> joint_names = {
+    "waist_yaw", "left_shoulder_pitch", "left_shoulder_roll", "left_shoulder_yaw",
+    "left_elbow_pitch", "left_forearm_yaw", "right_shoulder_pitch", "right_shoulder_roll",
+    "right_shoulder_yaw", "right_elbow_pitch", "right_forearm_yaw", "left_hip_pitch",
+    "left_hip_roll", "left_hip_yaw", "left_knee_pitch", "left_shank_yaw",
+    "left_ankle_pitch", "left_ankle_roll", "right_hip_pitch", "right_hip_roll",
+    "right_hip_yaw", "right_knee_pitch", "right_shank_yaw", "right_ankle_pitch",
+    "right_ankle_roll", "waist_pitch", "waist_roll", "pelvis_roll", "pelvis_pitch",
+    "left_scapula_yaw", "left_scapula_roll", "left_wrist_pitch", "left_wrist_roll",
+    "right_scapula_yaw", "right_scapula_roll", "right_wrist_pitch", "right_wrist_roll",
+  };
+  for (const auto *joint_name : joint_names) {
     hardware_interface::ComponentInfo joint;
-    joint.name = "Joint_Link" + std::to_string(index);
+    joint.name = joint_name;
     for (const auto &name : {hardware_interface::HW_IF_POSITION,
                              hardware_interface::HW_IF_VELOCITY,
                              hardware_interface::HW_IF_EFFORT}) {
@@ -39,13 +51,13 @@ hardware_interface::HardwareInfo trial_info() {
   return info;
 }
 
-TEST(PluginLoading, MicroRosSystemInitializesNestedSpatialTransmission) {
+TEST(PluginLoading, MicroRosSystemInitializesNestedTransmission) {
   pluginlib::ClassLoader<hardware_interface::SystemInterface> loader(
     "hardware_interface", "hardware_interface::SystemInterface");
   std::shared_ptr<hardware_interface::SystemInterface> system;
   ASSERT_NO_THROW(system = loader.createSharedInstance("motor_hardware_interface/MicroRosSystem"));
   ASSERT_TRUE(system);
-  EXPECT_EQ(system->on_init(trial_info()), hardware_interface::CallbackReturn::SUCCESS);
+  EXPECT_EQ(system->on_init(full_body_info()), hardware_interface::CallbackReturn::SUCCESS);
 }
 
 }  // namespace

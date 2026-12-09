@@ -11,7 +11,7 @@ import sys
 import tempfile
 from unittest import mock
 
-SCRIPT_PATH = Path(__file__).parents[3] / "ros2_ws" / "src" / "micro_ros_agent" / "tools" / "fdcan_motor_sim.py"
+SCRIPT_PATH = Path(__file__).parents[3] / "ros2_ws" / "src" / "robot_sim" / "tools" / "fdcan_motor_sim.py"
 SPEC = spec_from_file_location("fdcan_motor_sim", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = module_from_spec(SPEC)
@@ -218,9 +218,11 @@ assert abs(_scale.models[1].last_cmd["tau_nm"] - 5.0) < 0.08, \
 _scale.mit_position_limits = {1: 6.28}
 _scale.mit_velocity_limits = {1: 6.28}
 _scale.mit_kp_limits = {1: 5000.0}
-_scale.mit_kd_limits = {1: 1000.0}
+_scale.mit_kd_limits = {1: 500.0}
+_scale.models[1].sdo_params[(0x2542, 0)] = 628
+_scale.models[1].sdo_params[(0x2543, 0)] = 628
 _scale.models[1].sdo_params[(0x2544, 0)] = 5000
-_scale.models[1].sdo_params[(0x2545, 0)] = 1000
+_scale.models[1].sdo_params[(0x2545, 0)] = 500
 _scale.handle_downlink(0x111, _guide_frame, True)
 assert abs(_scale.models[1].last_cmd["pos_rad"] - 2.0) < 0.0002
 assert abs(_scale.models[1].last_cmd["kp"] - 49 / 4095 * 5000) < 1e-12
@@ -353,7 +355,7 @@ assert _cb2.cerb_frame()[0:2] == (-32768).to_bytes(2, "big", signed=True)
 # 量程内不得变形（夹取只对越界生效）
 _cb3 = MODULE.MotorModel(3, "cerb")
 _cb3.pos_deg = 90.0
-assert _cb3.cerb_frame()[0:2] == (90 * 182).to_bytes(2, "big", signed=True)
+assert _cb3.cerb_frame()[0:2] == round(90 * 32768.0 / 180.0).to_bytes(2, "big", signed=True)
 
 
 # 运行期控制：add 新建、remove 移除；link=False 不发反馈、不回 SDO、不处理下行。
@@ -680,7 +682,7 @@ assert _sim_kwargs["mit_torque_limits"] == {}, _sim_kwargs["mit_torque_limits"]
 
 # SocketCAN 打包须可往返，解析拒绝扩展帧；设备只处理标准帧。
 sys.modules.setdefault("fdcan_motor_sim", MODULE)
-PROBE_PATH = SCRIPT_PATH.parent / "cerb_sdo_probe.py"
+PROBE_PATH = Path(__file__).parents[3] / "ros2_ws" / "src" / "micro_ros_agent" / "tools" / "cerb_sdo_probe.py"
 PROBE_SPEC = spec_from_file_location("cerb_sdo_probe", PROBE_PATH)
 assert PROBE_SPEC is not None and PROBE_SPEC.loader is not None
 PROBE = module_from_spec(PROBE_SPEC)
@@ -837,5 +839,31 @@ _out_buf = _io.StringIO()
 with mock.patch.object(sys, "stdout", _out_buf):
     _sim_stale.tick(106.0, service_bridge=False)
 assert "bridge_stale=1" in _out_buf.getvalue(), _out_buf.getvalue()
+
+# 4) CERB 0x210 多轴与 0x110+id 单轴 MIT 命令逐帧触发 0x300+id 回复，并在 _tx_control 中按电机 latest-wins 合并
+_cerb_sim = _make_socketcan_sim(_FailingCanSocket(None))
+_cerb_sim.models[2] = MODULE.MotorModel(2, "cerb")
+_cerb_sim.models[2].linked = False
+_cerb_payload = _mit_tau_frame(0.0, 300.0)[:9] + _mit_tau_frame(0.0, 300.0)[:9] + bytes(38) + bytes([1, 2, 0, 0, 0, 0]) + bytes(2)
+_cerb_sim.handle_downlink(0x210, _cerb_payload, True)
+assert len(_cerb_sim._tx_control) == 1
+assert _cerb_sim._tx_control[0]["can_id"] == 0x301
+assert _cerb_sim._tx_control[0]["tag"] == "cerb_reply"
+assert _cerb_sim._tx_control[0]["timing"]["trigger"]["source"] == "command"
+# 再发一帧单轴 0x111，同电机在 _tx_control 中 latest-wins 合并而不是堆积
+_cerb_sim.handle_downlink(0x111, _mit_tau_frame(0.0, 300.0), True)
+assert len(_cerb_sim._tx_control) == 1
+assert _cerb_sim._tx_control[0]["can_id"] == 0x301
+assert _cerb_sim._tx_control[0]["tag"] == "cerb_reply"
+
+# bridge 反馈陈旧时同样跳过 CERB 控帧回复
+_cerb_sim._tx_control.clear()
+_cerb_sim.bridge = type("_StaleCerbBridge", (), {
+    "feedback_available": lambda _self, _mid: False,
+    "mapped": lambda _self, _mid: False,
+})()
+_cerb_sim.handle_downlink(0x111, _mit_tau_frame(0.0, 300.0), True)
+assert len(_cerb_sim._tx_control) == 0
+assert _cerb_sim.bridge_stale_skips == 1
 
 print("[test_fdcan_motor_sim] OK")

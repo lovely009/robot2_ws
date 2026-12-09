@@ -343,10 +343,12 @@ void MotorSimNode::joint_state_callback(
     if (target == joint_indices_.end()) {
       continue;
     }
-    if (source < message.position.size()) {
+    if (source < message.position.size() &&
+        std::isfinite(message.position[source])) {
       joint_states_[target->second].position_rad = message.position[source];
     }
-    if (source < message.velocity.size()) {
+    if (source < message.velocity.size() &&
+        std::isfinite(message.velocity[source])) {
       joint_states_[target->second].velocity_rad_s = message.velocity[source];
     }
   }
@@ -451,10 +453,13 @@ bool MotorSimNode::handle_sdo_request(const std::string &bus,
     return true;  // 是 SDO 命名空间但不是本从站管的：吞掉，不喂 MIT 路由
   }
   if (written.subindex == 0U &&
-      (written.index == 0x2544U || written.index == 0x2545U ||
+      (written.index == 0x2542U || written.index == 0x2543U ||
+       written.index == 0x2544U || written.index == 0x2545U ||
        written.index == 0x2546U)) {
+    const double scale =
+        (written.index == 0x2542U || written.index == 0x2543U) ? 0.01 : 1.0;
     router_->update_cerb_mit_scale(node_id, written.index,
-                                   static_cast<double>(written.value));
+                                   static_cast<double>(written.value) * scale);
   }
   protocol::CanFrame reply;
   reply.id = kSdoResponseBase + node_id;

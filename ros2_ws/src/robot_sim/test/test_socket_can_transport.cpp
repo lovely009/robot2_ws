@@ -1,6 +1,12 @@
 #include "motor_sim/transport/socket_can_transport.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <array>
+#include <chrono>
+#include <thread>
 
 namespace transport = motor_sim::transport;
 namespace protocol = motor_sim::protocol;
@@ -27,4 +33,34 @@ TEST(SocketCanTransport, ClosedTransportRefusesSendAndReportsDisconnected) {
             transport::ReceiveResult::Disconnected);
   transport.close();
   transport.close();
+}
+
+TEST(SocketCanTransport, WriteAllWaitsForPolloutOnEagainAndTimesOut) {
+  int fds[2]{-1, -1};
+  ASSERT_EQ(::pipe2(fds, O_NONBLOCK), 0);
+
+  // Fill the pipe until ::write returns EAGAIN.
+  std::array<char, 4096> filler{};
+  while (::write(fds[1], filler.data(), filler.size()) > 0) {
+  }
+  ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  // Without a reader, write_all must time out and return false.
+  const std::array<char, 16> payload{};
+  EXPECT_FALSE(transport::detail::write_all(
+      fds[1], payload.data(), payload.size(), std::chrono::milliseconds(10)));
+
+  // With a reader draining after 10ms, write_all must wait for POLLOUT and succeed.
+  std::thread drainer([read_fd = fds[0]] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::array<char, 4096> sink{};
+    while (::read(read_fd, sink.data(), sink.size()) > 0) {
+    }
+  });
+  EXPECT_TRUE(transport::detail::write_all(
+      fds[1], payload.data(), payload.size(), std::chrono::milliseconds(200)));
+  drainer.join();
+
+  ::close(fds[0]);
+  ::close(fds[1]);
 }

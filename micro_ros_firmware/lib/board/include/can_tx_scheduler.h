@@ -49,6 +49,7 @@ typedef struct {
 typedef struct {
   can_tx_frame_t slots[CAN_TX_P1_SLOTS];
   bool dirty[CAN_TX_P1_SLOTS];
+  uint16_t cursor;
   uint32_t replaced_count; // 新目标覆盖未发送旧目标的次数（§32.1 p1_replaced）
 } can_tx_p1_t;
 
@@ -95,6 +96,10 @@ bool can_tx_scheduler_submit_p1(can_tx_scheduler_t *sched, uint16_t slot,
 bool can_tx_scheduler_submit_p2(can_tx_scheduler_t *sched,
     const can_tx_frame_t *frame);
 
+// 硬件拒收的 P2 帧回插 P2 队首（队满返回 false）。
+bool can_tx_scheduler_requeue_p2_front(can_tx_scheduler_t *scheduler,
+    const can_tx_frame_t *frame);
+
 // 出队本轮待发送帧：先排空 P0，再发全部脏 P1 槽，最后 P2 受配额约束。
 // 返回实际出队帧数；容量不足时余量保留（P0 绝不因容量被跳过——容量不足
 // 时优先保证 P0/P1，P2 留在队列）。p1_limit 限制本轮 P1 出队数，
@@ -104,6 +109,11 @@ uint32_t can_tx_scheduler_pump(can_tx_scheduler_t *sched, can_tx_frame_t *out,
     uint32_t capacity, uint32_t p1_limit,
     uint32_t *p0_count,
     uint32_t *p1_count);
+
+// 硬件拒收的 P1 帧恢复脏位（仅当槽尚未被更新目标覆盖时恢复），并回退轮询 cursor。
+bool can_tx_scheduler_requeue_p1(can_tx_scheduler_t *sched, uint16_t slot,
+    const can_tx_frame_t *frame);
+void can_tx_scheduler_set_p1_cursor(can_tx_scheduler_t *sched, uint16_t cursor);
 
 // 硬件提交结果记账（调用方在 HAL_FDCAN_AddMessageToTxFifoQ 失败时调用）。
 void can_tx_scheduler_note_hw_reject(can_tx_scheduler_t *sched);

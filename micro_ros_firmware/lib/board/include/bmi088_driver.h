@@ -17,6 +17,7 @@
 #define BMI088_COM_WAIT_SENSOR_TIME 150
 
 #define BMI088_ACCEL_3G_SEN (1.0f / 10920.0f)
+#define BMI088_ACCEL_6G_SEN (1.0f / 5460.0f)
 #define BMI088_GYRO_2000_SEN (1.0f / 16.384f)
 
 enum {
@@ -37,6 +38,10 @@ enum {
   BMI088_NO_SENSOR = 0xFF,
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern float BMI088_ACCEL_SEN;
 extern float BMI088_GYRO_SEN;
 
@@ -44,6 +49,11 @@ extern float BMI088_GYRO_SEN;
 uint8_t BMI088_init(void);
 uint8_t bmi088_accel_init(void);
 uint8_t bmi088_gyro_init(void);
+// 读取一帧数据；失败时返回 false 且 *temperate 一定写入 NAN（唯一失败契约）。
 bool BMI088_read(float gyro[3], float accel[3], float *temperate);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif  // BMI088_DRIVER_H

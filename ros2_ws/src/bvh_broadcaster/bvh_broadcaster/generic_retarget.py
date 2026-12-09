@@ -159,16 +159,20 @@ class _Robot:
         return q
 
 
-def analyze(urdf, clip, *, up_axis='y_up', scale=.01):
-    robot = _Robot(urdf)
+def analyze(urdf, clip, *, up_axis='y_up', scale=.01, robot=None):
+    robot = _Robot(urdf) if robot is None else robot
     sources = [j.name for j in clip.joints if not j.is_end]
+    source_norm = [(s, _normalized(s)) for s in sources]
+    source_role = [(s, r) for s in sources if (r := _role(s)) is not None]
     targets = []
     for name in robot.names:
         if robot.spec[name].find('mimic') is not None:
             continue
         target = robot.spec[name].find('child').get('link')
-        exact = [s for s in sources if _normalized(s) in (_normalized(target), _normalized(name))]
-        semantic = [s for s in sources if _role(s) is not None and _role(s) in (_role(target), _role(name))]
+        target_norms = (_normalized(target), _normalized(name))
+        exact = [s for s, norm in source_norm if norm in target_norms]
+        target_roles = (_role(target), _role(name))
+        semantic = [s for s, role in source_role if role in target_roles]
         matches = exact or semantic
         targets.append({'target': target, 'source': matches[0] if len(matches) == 1 else '',
                         'confidence': 'name' if len(exact) == 1 else 'semantic' if len(matches) == 1 else 'unknown',

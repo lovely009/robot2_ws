@@ -1,36 +1,52 @@
 import { expect, test } from '@playwright/test';
+import { installBffRouteMock } from './helpers/bff_mock';
 
 test('多路电机后端提交双通道配置并按通道添加节点', async ({ page }) => {
-  const requests: {service: string; args: any}[] = [];
   const errors: string[] = [];
   let failedSecondChannel = false;
   page.on('pageerror', e => errors.push(e.message));
-  await page.route('**/api/**', route => route.fulfill({json:
-    new URL(route.request().url()).pathname === '/api/runtime'
-      ? {control_mode:'bench',robot_model:'full_body_robot'} : {groups:[],models:['full_body_robot']}}));
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => {
-    socket.onMessage(raw => {
-      const msg = JSON.parse(String(raw));
-      if (msg.op !== 'call_service') return;
-      requests.push({service:msg.service,args:msg.args});
-      const values: any = {ok:true,error:'',status_json:'{}',text:''};
-      if (['/bench/options','/bench/get_options'].includes(msg.service)) Object.assign(values, {
-        can_interfaces_json:'[]',serial_ports_json:'[]',simulation_models:['full_body_robot'],
-        mujoco_models:['full_body_robot'],usbcanfd_devices_json:JSON.stringify([
-          {index:0,label:'创芯双通道',accessible:true}])});
-      if (msg.service === '/bench/start_motor_backend') values.status_json = JSON.stringify({
-        motor_backend:{state:'running',config:{transport:'multi',model:'full_body_robot',
-          channels:JSON.parse(msg.args.sim_channels_json)}}});
-      if (msg.service === '/bench/motor_backend_command') {
-        if (JSON.parse(msg.args.request_json).cmd === 'add') failedSecondChannel = true;
-        values.response_json = JSON.stringify({
-          ok:true,motors:[{id:1,kind:'cerb',model:'r48',linked:true,enabled:false,bus:0}],
-          channels:[{bus:0},{bus:1,...(failedSecondChannel
-            ? {state:'failed',error:'USB disconnected'} : {})}]});
+  const mock = await installBffRouteMock(page, {
+    controlMode: 'bench',
+    robotModel: 'full_body_robot',
+    onService: (service, args) => {
+      if (['/bench/options', '/bench/get_options'].includes(service)) {
+        return {
+          can_interfaces_json: '[]', serial_ports_json: '[]', simulation_models: ['full_body_robot'],
+          mujoco_models: ['full_body_robot'], usbcanfd_devices_json: JSON.stringify([
+            { index: 0, label: '创芯双通道', accessible: true }]),
+        };
       }
-      socket.send(JSON.stringify({op:'service_response',id:msg.id,service:msg.service,result:true,values}));
-    });
+      if (service === '/bench/start_motor_backend') {
+        return {
+          ok: true, error: '', text: '',
+          status_json: JSON.stringify({
+            motor_backend: {
+              state: 'running',
+              config: {
+                transport: 'multi', model: 'full_body_robot',
+                channels: JSON.parse(args.sim_channels_json),
+              },
+            },
+          }),
+        };
+      }
+      if (service === '/bench/motor_backend_command') {
+        if (JSON.parse(args.request_json).cmd === 'add') failedSecondChannel = true;
+        return {
+          ok: true, error: '', status_json: '{}', text: '',
+          response_json: JSON.stringify({
+            ok: true, motors: [{ id: 1, kind: 'cerb', model: 'r48', linked: true, enabled: false, bus: 0 }],
+            channels: [{ bus: 0 }, {
+              bus: 1, ...(failedSecondChannel
+                ? { state: 'failed', error: 'USB disconnected' } : {}),
+            }],
+          }),
+        };
+      }
+      return undefined;
+    },
   });
+  const requests = mock.services;
   await page.goto('/workbench/#/sim');
   await expect(page.locator('#simModel')).toHaveValue('full_body_robot');
   await page.locator('#motorBackendTransport').selectOption('multi');

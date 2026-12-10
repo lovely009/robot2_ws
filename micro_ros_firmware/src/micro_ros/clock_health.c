@@ -18,11 +18,20 @@ void clock_health_update(clock_health_t *clock, uint32_t now_ms,
     const uint64_t expected = clock->sync_epoch_ns +
         (uint64_t)(uint32_t)(now_ms - clock->sync_tick_ms) * 1000000ULL;
     const uint64_t jump = epoch_ns > expected ? epoch_ns - expected : expected - epoch_ns;
-    stable = jump <= CLOCK_HEALTH_MAX_JUMP_NS;
+    if (jump > CLOCK_HEALTH_MAX_JUMP_NS) {
+      // Single outlier sync (e.g. USB scheduling jitter): keep existing anchor
+      // intact and request a fast recheck instead of clobbering a healthy clock.
+      if (clock->jump_suspects == 0U) {
+        clock->jump_suspects = 1U;
+        return;
+      }
+      stable = false;
+    }
   }
   clock->sync_tick_ms = now_ms;
   clock->sync_epoch_ns = epoch_ns;
   clock->offset_ns = offset_ns;
+  clock->jump_suspects = 0U;
   clock->have_sync = true;
   clock->stable = stable;
 }

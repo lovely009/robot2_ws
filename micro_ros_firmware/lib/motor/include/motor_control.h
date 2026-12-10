@@ -46,6 +46,10 @@ extern "C" {
 #define MOTOR_CONTROL_DEV_READ_MAX_ATTEMPTS 3U
 #define MOTOR_CONTROL_DEV_READ_RETRY_MS 500U
 
+// 软件过温保护去抖样本数与恢复迟滞（°C）。
+#define MOTOR_CONTROL_OVER_TEMP_DEBOUNCE_SAMPLES 5U
+#define MOTOR_CONTROL_OVER_TEMP_HYSTERESIS_C 5.0f
+
 // 生命周期，只有 ACTIVE 允许运动帧。
 typedef enum {
   MOTOR_CONTROL_LIFECYCLE_ABSENT = 0U,
@@ -98,7 +102,9 @@ typedef enum {
   MOTOR_CONTROL_FAULT_STALE_GENERATION = 7U,
   // 值 8 保留，不得复用。0x2541 只改力矩方向，不改坐标系，但可能导致位置环正反馈。
   // 保护确知关闭时，武装须显式确认；拒绝仅写 last_failure_reason，不改生命周期。
-  MOTOR_CONTROL_FAULT_UNPROTECTED_UNCONFIRMED = 9U
+  MOTOR_CONTROL_FAULT_UNPROTECTED_UNCONFIRMED = 9U,
+  // 软件绕组过温保护（低于驱动板硬件阈值提前介入）。
+  MOTOR_CONTROL_FAULT_OVER_TEMP = 10U
 } motor_control_fault_code_t;
 
 // 上电/重连回读设备并与固件记录原值比对；当前仅报告结论，不限制运动。
@@ -321,6 +327,15 @@ bool motor_control_submit_config(motor_control_context_t *ctx,
     const motor_protocol_config_request_t *request,
     uint32_t now_ms);
 
+// 独立监听/查询指定配置事务 request_id 的独占完成槽（不受其他事务或事件环丢旧覆盖）。
+void motor_control_watch_config_result(motor_control_context_t *ctx,
+    uint32_t request_id);
+bool motor_control_peek_config_result(const motor_control_context_t *ctx,
+    uint32_t request_id, uint16_t *reason_out, uint16_t *motor_id_out);
+
+// 判断电机内核是否已完全静默停稳（无使能/待使能/在途 P0 重试/待发 TX 帧/ACTIVE 或 SAFE_STOP）。
+bool motor_control_is_safely_quiescent(const motor_control_context_t *ctx);
+
 // ---------------------------------------------------------------------------
 // 实时路径（1ms 服务节拍）
 // ---------------------------------------------------------------------------
@@ -380,10 +395,20 @@ bool motor_control_apply_policy(
   motor_control_context_t *ctx,
   const motor_control_policy_snapshot_t *snapshot, uint32_t now_ms);
 
+#define MOTOR_CONTROL_SYNC_FALLBACK_AGE_MS FIRMWARE_MOTOR_SYNC_FALLBACK_AGE_MS
+
+typedef enum {
+  MOTOR_CONTROL_BUS_SYNC_NONE = 0U,
+  MOTOR_CONTROL_BUS_SYNC_IDLE = 1U,
+  MOTOR_CONTROL_BUS_SYNC_PARTIAL = 2U
+} motor_control_bus_sync_mode_t;
+
 // 发现/热插拔探测与 SYNC 心跳（P2）：对 SYNC 能力协议（CERB）的总线发
-// 0x080——维持设备 20ms 周期状态上报（总线检测心跳，任务层周期调用；
+// 0x080——维持设备周期状态上报（总线检测心跳，任务层周期调用；
 // 发现窗口复用同一路径）。禁止作为运动控制边界触发。
 bool motor_control_probe_discovery(motor_control_context_t *ctx, uint8_t bus_index);
+motor_control_bus_sync_mode_t motor_control_bus_sync_mode(
+    const motor_control_context_t *ctx, uint8_t bus_index, uint32_t now_ms);
 
 // ---------------------------------------------------------------------------
 // 输出（固定容量副本；只读消费）
@@ -421,10 +446,31 @@ typedef struct {
   motor_control_lifecycle_t lifecycle;
 } motor_control_topology_entry_t;
 
+// 未绑定电机原始身份快照（供临界区外格式化，避免在关中断路径中做字符串构造）。
+typedef struct {
+  bool bound;
+  bool identity_read_done;
+  bool identity_read_overflow;
+  uint16_t identity_read_result;
+  uint8_t identity_size;
+  uint8_t identity[24];
+} motor_control_identity_diag_snapshot_t;
+
 // 固定容量拓扑副本（最多 capacity 条，按 motor_id 升序；并发由调用方临界区）。
 size_t motor_control_copy_topology(motor_control_context_t *ctx,
     motor_control_topology_entry_t *out,
     size_t capacity);
+
+// 拓扑与原始身份诊断快照同批拷贝（临界区内仅做 POD 拷贝，格式化移至临界区外）。
+size_t motor_control_copy_topology_with_diag(motor_control_context_t *ctx,
+    motor_control_topology_entry_t *out,
+    motor_control_identity_diag_snapshot_t *diag_out,
+    size_t capacity);
+
+// 纯函数：将原始身份快照格式化为诊断串（在临界区外调用）。
+size_t motor_control_format_identity_diag_snapshot(
+    const motor_control_identity_diag_snapshot_t *diag,
+    char *out, size_t capacity);
 
 // 未绑定电机身份诊断格式化（用于拓扑上行展示 SDO 0x1008 失败原因或原始回串）。
 size_t motor_control_format_identity_diag(const motor_control_context_t *ctx,
@@ -433,6 +479,14 @@ size_t motor_control_format_identity_diag(const motor_control_context_t *ctx,
 // 查询电机是否在线且身份读取已结束但仍未绑定型号（供板端对已知 R48 节点做回退绑定）。
 bool motor_control_is_identity_unresolved(const motor_control_context_t *ctx,
     uint16_t motor_id);
+
+// O(1) 快速门控：是否存在需要回退绑定或待套用存储参数的表项，避免 500Hz 空扫。
+bool motor_control_has_unresolved_identity(const motor_control_context_t *ctx);
+bool motor_control_has_pending_stored_params(const motor_control_context_t *ctx,
+    size_t stored_count);
+
+// 参数/拓扑修订号（原子读）：任一参数视图、绑定、脏位或在线状态变化时单调递增。
+uint32_t motor_control_param_revision(const motor_control_context_t *ctx);
 
 
 // ---------------------------------------------------------------------------
@@ -480,6 +534,7 @@ typedef struct {
   // 记录与设备**对不上**的槽位位图（口径同 DEV_INIT 事件的 detail）。
   // dev_init == MISMATCH 时它点名是哪几项；其余态为 0。
   uint16_t dev_mismatch_mask;
+  char model_name[16];
 } motor_control_param_view_t;
 
 // 全部设备端原值是否齐全（页面/工具判"设备真值可完整显示"）。
@@ -490,6 +545,12 @@ typedef struct {
 size_t motor_control_copy_param_views(motor_control_context_t *ctx,
     motor_control_param_view_t *out,
     size_t capacity);
+
+// 清除所有已使用表项的 record_dirty_slots（W25 记录持久化成功后调用）。
+void motor_control_clear_record_dirty(motor_control_context_t *ctx);
+// 仅清除与已落盘快照一致的脏槽位，避免并发新写被误清。
+void motor_control_clear_record_dirty_matching(motor_control_context_t *ctx,
+    const motor_control_param_view_t *views, size_t count);
 
 // boot 持久化参数（W25 blob 投影）；未保存字段对应 has_* 为 false。
 // 不含 enable（策略位不持久化）。调用方（motor_rt 5ms/200Hz 边界）每边界传入，
@@ -510,6 +571,7 @@ typedef struct {
   // 上电比对比的是这一组，设备端原值不随换算系数漂移。
   uint32_t device_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT];
   uint16_t device_raw_present; // 位图 = 1u << slot
+  char model_name[16];         // W25 存储的回退型号名（空 = 无回退）
 } motor_control_stored_params_t;
 
 // 套用 boot 存储参数（幂等：套尽的电机 mask 清零；Profile 未绑定的电机
@@ -518,6 +580,13 @@ void motor_control_apply_stored_params(
   motor_control_context_t *ctx,
   const motor_control_stored_params_t *records, size_t count,
   uint32_t now_ms);
+
+// 按真实校验落盘后的存储记录清脏（不受 param_bridge g_views 被 GetDeviceInfo 覆写影响）。
+void motor_control_clear_record_dirty_matching_stored(
+    motor_control_context_t *ctx,
+    const motor_control_stored_params_t *records, size_t count);
+
+bool motor_control_any_policy_enabled(const motor_control_context_t *ctx);
 
 #ifdef __cplusplus
 }

@@ -1,11 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
+import { installBffRouteMock } from "./helpers/bff_mock";
 
 async function openWorkbenchCurve(page: Page) {
-  await page.route("**/api/**", (route) => route.fulfill({ json: new URL(route.request().url()).pathname === '/api/runtime'
-    ? {control_mode:'readonly',robot_model:''} : {} }));
-  await page.routeWebSocket("ws://127.0.0.1:9090", (socket) => {
-    socket.onMessage(() => {});
-  });
+  await installBffRouteMock(page, { controlMode: "readonly", robotModel: "" });
   await page.goto("/workbench/#/run");
   await expect(page.locator("#chart")).toBeVisible();
   await expect.poll(() => page.evaluate(() =>

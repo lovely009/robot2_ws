@@ -9,7 +9,7 @@ from test_vdmocap import capture
 from web_host.vdmocap_live_pose import LivePose
 
 
-@pytest.mark.parametrize('model,targets', [('full_body_robot', 16)])
+@pytest.mark.parametrize('model,targets', [('full_body_robot', 15)])
 def test_live_follows_individual_frames_with_consistent_robot_geometry(model, targets, tmp_path):
     root = Path(__file__).resolve().parents[2] / 'robot_description/models'
     sample = capture()

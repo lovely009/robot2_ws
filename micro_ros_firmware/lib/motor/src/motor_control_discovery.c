@@ -26,6 +26,7 @@ static void latch_config_conflict(motor_control_context_t *ctx,
   entry->enable_pending = false;
   entry->has_target = false;
   entry->has_prev_target = false;
+  entry->fresh_target_pending = false;
   entry->motion_authorized = false;
   // policy_enable 一并冻结：即使全局授权与新快照随后到达，也必须等待
   // motion_authorized，若 policy_enable 残留 true，锁存清除后仅重发全局授权
@@ -72,6 +73,24 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
   const bool presence = adapter->is_discovery_frame == NULL ||
       adapter->is_discovery_frame(frame);
   motor_control_entry_t *entry = motor_control_find_entry(ctx, node);
+  if (entry == NULL) {
+    // 若同总线同协议已有在途 SET_NODE_ID 事务正在迁往本 node：
+    // - 事务应答帧直接路由给原表项；
+    // - 早到的周期反馈帧只刷新新鲜度并延迟建档，防止抢先建第二个表项吞掉新号 SDO 应答。
+    for (size_t i = 0; i < ctx->entry_count; ++i) {
+      motor_control_entry_t *renaming = &ctx->entries[i];
+      if (renaming->used && renaming->tx_active &&
+          renaming->tx_kind == MOTOR_PROTOCOL_CONFIG_SET_NODE_ID &&
+          renaming->adapter == adapter && renaming->bus_index == frame->bus_index &&
+          renaming->tx_request.new_node_id == node) {
+        renaming->last_rx_tick_ms = frame->rx_tick_ms;
+        if (!presence) {
+          (void)motor_control_config_on_frame(ctx, renaming, frame);
+        }
+        return;
+      }
+    }
+  }
   if (entry == NULL && presence) {
     for (size_t i = 0; i < ctx->entry_count; ++i) {
       motor_control_entry_t *old = &ctx->entries[i];
@@ -108,8 +127,11 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
       ctx->unknown_frame_count++;
       return;
     }
-    // 已知设备的事务应答：只刷新链路新鲜度并服务事务裁决，不推进生命周期、
-    // 不解码——它不是周期状态帧，走解码只会把协议错误计数刷成噪声。
+    // 已知设备的事务应答：必须先校验总线、协议及非冲突态，再刷新新鲜度并进事务机。
+    if (entry->bus_index != frame->bus_index || entry->adapter != adapter ||
+        entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_CONFIG_CONFLICT) {
+      return;
+    }
     entry->last_rx_tick_ms = frame->rx_tick_ms;
     (void)motor_control_config_on_frame(ctx, entry, frame);
     return;
@@ -137,6 +159,7 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
     motor_control_push_event(ctx, frame->rx_tick_ms,
         MOTOR_CONTROL_EVENT_DISCOVERED, node,
         frame->bus_index, MOTOR_CONTROL_FAULT_NONE, 0U);
+    motor_control_bump_param_revision(ctx);
   } else {
     if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_CONFIG_CONFLICT) {
       // 冲突锁存：一致侧的帧只刷新在线观测，绝不自动解除冲突（§9.3）。
@@ -169,10 +192,14 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
     entry->enable_pending = false;
     entry->has_target = false;
     entry->has_prev_target = false;
+    entry->fresh_target_pending = false;
+    entry->policy_enable = false;
     entry->motion_authorized = false;
+    entry->has_measured = false;
+    entry->has_motion_rx = false;
     entry->unified_fault_code = MOTOR_CONTROL_FAULT_NONE;
     entry->last_failure_reason = MOTOR_CONTROL_FAULT_NONE;
-    ctx->require_new_snapshot = true;
+    entry->require_new_snapshot = true; // 仅隔离重连本轴，不影响其余健康轴
     // 重连后重新识别：身份是设备事实，可能在换机/改接线后已变；旧 profile
     // 与旧读数一并作废（identity_read_done 复位 → service 复检时重发）。
     entry->identity_read_done = false;
@@ -202,6 +229,7 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
     motor_control_push_event(ctx, frame->rx_tick_ms,
         MOTOR_CONTROL_EVENT_RECONNECTED, entry->motor_id,
         entry->bus_index, MOTOR_CONTROL_FAULT_NONE, 0U);
+    motor_control_bump_param_revision(ctx);
     }
   }
 
@@ -215,11 +243,11 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
   // motor_control_config_step 按不变量复检（在线 + 可绑定态 + 本轮未定论），
   // 覆盖建档、重连、以及被离线/撤权中止后的重发。
 
-  // 配置事务响应裁决（先于运动解码）。返回 true = 帧已被事务消费：SDO 应答
-  // （0x580|node）既非运动反馈、也不满足厂家反馈帧型，继续送解码只会把它
-  // 计成协议错误并置 DECODE_ERROR 故障位——故消费后直接返回。
-  // vaxor 无响应阶段（waits_response 恒 false），此分支对它不可达。
-  if (motor_control_config_on_frame(ctx, entry, frame)) {
+  // 配置事务响应裁决（先于运动解码）。对 SDO 等非周期反馈帧消费后直接返回；
+  // 若该帧同时是周期状态帧（如 vaxor 20B 用于 SET_ZERO 确认），仍须继续解码并锁存故障。
+  const bool consumed_by_tx = motor_control_config_on_frame(ctx, entry, frame);
+  if (consumed_by_tx &&
+      (adapter->adapter_caps & MOTOR_PROTOCOL_ADAPTER_CAP_NON_DISCOVERY_TX_REPLY) != 0U) {
     return;
   }
 
@@ -227,21 +255,119 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
   motor_protocol_measured_state_t measured = {0};
   if (adapter->decode_frame == NULL ||
       !adapter->decode_frame(entry->profile, node, frame, &measured)) {
+    if (consumed_by_tx) {
+      return;
+    }
     ctx->decode_error_count++;
     entry->protocol_error_count++;
     entry->last_failure_reason = MOTOR_CONTROL_FAULT_PROTOCOL_ERROR;
     entry->protection_flags |= MOTOR_PROTOCOL_PROT_DECODE_ERROR;
     return;
   }
-  entry->measured = measured;
+  if (!entry->has_measured) {
+    memset(&entry->measured, 0, sizeof(entry->measured));
+    entry->measured.position_rad = NAN;
+    entry->measured.velocity_rad_s = NAN;
+    entry->measured.effort_nm = NAN;
+    entry->measured.current_a = NAN;
+    entry->measured.voltage_v = NAN;
+    entry->measured.temperature_c = NAN;
+  }
+  if (measured.has_motion_state) {
+    entry->measured.position_rad = measured.position_rad;
+    entry->measured.velocity_rad_s = measured.velocity_rad_s;
+    entry->measured.effort_nm = measured.effort_nm;
+    entry->measured.current_a = measured.current_a;
+    entry->measured.has_motion_state = true;
+  }
+  if (measured.has_status_fields) {
+    entry->measured.voltage_v = measured.voltage_v;
+    entry->measured.drive_mode = measured.drive_mode;
+    entry->measured.vendor_state = measured.vendor_state;
+    entry->measured.calibration_state = measured.calibration_state;
+    entry->measured.motor_type = measured.motor_type;
+    entry->measured.is_status_frame = measured.is_status_frame;
+    entry->measured.has_status_fields = true;
+  }
+  if (measured.has_temperature) {
+    entry->measured.temperature_c = measured.temperature_c;
+    entry->measured.has_temperature = true;
+  }
+  if (measured.has_fault_status) {
+    entry->measured.fault_active = measured.fault_active;
+    entry->measured.vendor_fault_code = measured.vendor_fault_code;
+    entry->measured.has_fault_status = true;
+  }
   entry->has_measured = true;
   if (measured.has_motion_state && isfinite(measured.position_rad)) {
     entry->last_motion_rx_tick_ms = frame->rx_tick_ms;
+    entry->has_motion_rx = true;
+  }
+
+  // 软件绕组过温保护（低于驱动板硬件阈值提前介入，带连续采样去抖与恢复迟滞）。
+  if (measured.has_temperature && isfinite(measured.temperature_c) &&
+      entry->profile != NULL && entry->profile->over_temp_c > 0.0f) {
+    if (measured.temperature_c >= entry->profile->over_temp_c) {
+      if (entry->over_temp_samples < MOTOR_CONTROL_OVER_TEMP_DEBOUNCE_SAMPLES) {
+        entry->over_temp_samples++;
+      }
+      if (entry->over_temp_samples >= MOTOR_CONTROL_OVER_TEMP_DEBOUNCE_SAMPLES) {
+        entry->protection_flags |= MOTOR_PROTOCOL_PROT_OVERTEMPERATURE;
+        if ((entry->protection_flags & MOTOR_PROTOCOL_PROT_VENDOR_FAULT) == 0U) {
+          entry->unified_fault_code = MOTOR_CONTROL_FAULT_OVER_TEMP;
+        }
+        if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE ||
+            entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP ||
+            entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED ||
+            entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_DISCOVERED ||
+            entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_IDENTIFYING) {
+          if (entry->motion_enabled) {
+            (void)motor_control_send_p0(ctx, entry, MOTOR_CONTROL_P0_DISABLE);
+          }
+          entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_FAULT;
+          entry->motion_enabled = false;
+          entry->enable_pending = false;
+          entry->has_target = false;
+          entry->has_prev_target = false;
+          entry->fresh_target_pending = false;
+          entry->motion_authorized = false;
+          entry->policy_enable = false;
+          motor_control_abort_tx(ctx, entry, frame->rx_tick_ms);
+          entry->last_failure_reason = MOTOR_CONTROL_FAULT_OVER_TEMP;
+          motor_control_push_event(ctx, frame->rx_tick_ms, MOTOR_CONTROL_EVENT_FAULT,
+              entry->motor_id, entry->bus_index,
+              MOTOR_CONTROL_FAULT_OVER_TEMP, 0U);
+        }
+      }
+    } else if (measured.temperature_c <=
+        (entry->profile->over_temp_c - MOTOR_CONTROL_OVER_TEMP_HYSTERESIS_C)) {
+      entry->over_temp_samples = 0U;
+      if ((entry->protection_flags & MOTOR_PROTOCOL_PROT_OVERTEMPERATURE) != 0U) {
+        entry->protection_flags &= ~MOTOR_PROTOCOL_PROT_OVERTEMPERATURE;
+        if ((entry->protection_flags & MOTOR_PROTOCOL_PROT_VENDOR_FAULT) == 0U) {
+          if (entry->unified_fault_code == MOTOR_CONTROL_FAULT_OVER_TEMP) {
+            entry->unified_fault_code = MOTOR_CONTROL_FAULT_NONE;
+          }
+          if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT) {
+            entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
+            motor_control_push_event(ctx, frame->rx_tick_ms, MOTOR_CONTROL_EVENT_READY,
+                entry->motor_id, entry->bus_index,
+                MOTOR_CONTROL_FAULT_NONE, 0U);
+          }
+        }
+      }
+    } else {
+      entry->over_temp_samples = 0U;
+    }
+  }
+
+  if (!measured.has_fault_status) {
+    return;
   }
 
   // 厂家故障：置位 → FAULT 禁运动 + P0 失能；清除 → 回 READY_DISABLED
   // （重新使能链路，目标已清；policy_enable 已随锁存冻结，恢复必须显式
-  // SET_ENABLE(true)，ARD §36）。恢复规则细节待 TBD 关闭，此处为最小语义。
+  // SET_ENABLE(true)，ARD §36）。仅当本帧携带故障状态位时才允许置位或清除。
   if (measured.fault_active) {
     entry->vendor_fault_code =
         measured.vendor_fault_code != 0U ? measured.vendor_fault_code : 1U;
@@ -249,7 +375,9 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
     entry->unified_fault_code = MOTOR_CONTROL_FAULT_VENDOR;
     if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE ||
         entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP ||
-        entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED) {
+        entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED ||
+        entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_DISCOVERED ||
+        entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_IDENTIFYING) {
       if (entry->motion_enabled) {
         (void)motor_control_send_p0(ctx, entry, MOTOR_CONTROL_P0_DISABLE);
       }
@@ -258,6 +386,7 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
       entry->enable_pending = false;
       entry->has_target = false;
       entry->has_prev_target = false;
+      entry->fresh_target_pending = false;
       entry->motion_authorized = false;
       // policy_enable 一并冻结（ARD §36）：故障清除后不得仅凭全局
       // 再授权 + 新快照自动复运动，必须显式 SET_ENABLE(true)。
@@ -273,14 +402,18 @@ void motor_control_on_raw_frame(motor_control_context_t *ctx,
   if ((entry->protection_flags & MOTOR_PROTOCOL_PROT_VENDOR_FAULT) != 0U) {
     entry->protection_flags &= ~MOTOR_PROTOCOL_PROT_VENDOR_FAULT;
     entry->vendor_fault_code = 0U;
-    if (entry->unified_fault_code == MOTOR_CONTROL_FAULT_VENDOR) {
-      entry->unified_fault_code = MOTOR_CONTROL_FAULT_NONE;
-    }
-    if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT) {
-      entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
-      motor_control_push_event(ctx, frame->rx_tick_ms, MOTOR_CONTROL_EVENT_READY,
-          entry->motor_id, entry->bus_index,
-          MOTOR_CONTROL_FAULT_NONE, 0U);
+    if ((entry->protection_flags & MOTOR_PROTOCOL_PROT_OVERTEMPERATURE) != 0U) {
+      entry->unified_fault_code = MOTOR_CONTROL_FAULT_OVER_TEMP;
+    } else {
+      if (entry->unified_fault_code == MOTOR_CONTROL_FAULT_VENDOR) {
+        entry->unified_fault_code = MOTOR_CONTROL_FAULT_NONE;
+      }
+      if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT) {
+        entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
+        motor_control_push_event(ctx, frame->rx_tick_ms, MOTOR_CONTROL_EVENT_READY,
+            entry->motor_id, entry->bus_index,
+            MOTOR_CONTROL_FAULT_NONE, 0U);
+      }
     }
   }
 }

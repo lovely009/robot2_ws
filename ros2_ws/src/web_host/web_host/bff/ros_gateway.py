@@ -13,10 +13,36 @@ from typing import Any, Callable, Protocol
 from .schemas import TopicHealth
 
 
+_MAX_DURATION_SEC = 2_147_483_647
+
+
 def _finite_float(value: Any) -> float | None:
     """Convert numeric value to finite float, mapping NaN/Inf to None for valid JSON."""
     f = float(value)
     return f if math.isfinite(f) else None
+
+
+def _require_finite_floats(values: list[float], label: str) -> list[float]:
+    """Validate and coerce a sequence of floats, rejecting NaN/Inf."""
+    result: list[float] = []
+    for idx, val in enumerate(values):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f'{label}[{idx}] must be finite')
+        result.append(f)
+    return result
+
+
+def _require_duration_ns(pt: dict[str, Any]) -> int:
+    """Extract non-negative Duration nanoseconds, rejecting int32 sec overflow."""
+    raw_ns = pt.get('time_from_start_ns')
+    if raw_ns is not None:
+        ns = max(0, int(raw_ns))
+    else:
+        ns = max(0, int(pt.get('time_from_start_ms', 0))) * 1_000_000
+    if ns // 1_000_000_000 > _MAX_DURATION_SEC:
+        raise ValueError('time_from_start exceeds Duration.sec int32 limit')
+    return ns
 
 
 def _to_plain(value: Any) -> Any:
@@ -107,7 +133,6 @@ def _motor_motion_to_dict(msg: Any) -> dict[str, Any]:
 
 def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
     diag = msg.diagnostics
-    sys_st = msg.system_status
     return {
         'header': _header_to_dict(msg.header),
         'schema_version': int(msg.schema_version),
@@ -127,42 +152,33 @@ def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
         'clock_sync_age_ms': int(msg.clock_sync_age_ms),
         'clock_sync_failures': int(msg.clock_sync_failures),
         'clock_offset_ns': int(msg.clock_offset_ns),
-        'control_states': [
+        'motors': [
             {
-                'motor_id': int(c.motor_id),
-                'online': bool(c.online),
-                'control_lifecycle': int(c.control_lifecycle),
-                'execution_state': int(c.execution_state),
-                'policy_enabled': bool(c.policy_enabled),
-                'motion_enabled': bool(c.motion_enabled),
-                'state_age_ms': int(c.state_age_ms),
-                'unified_fault_code': int(c.unified_fault_code),
-                'vendor_fault_code': int(c.vendor_fault_code),
-                'last_failure_reason': int(c.last_failure_reason),
-                'policy_generation': int(c.policy_generation),
+                'motor_id': int(m.motor_id),
+                'bus_index': int(m.bus_index),
+                'online': bool(m.online),
+                'control_lifecycle': int(m.control_lifecycle),
+                'lifecycle': int(m.lifecycle),
+                'execution_state': int(m.execution_state),
+                'policy_enabled': bool(m.policy_enabled),
+                'motion_enabled': bool(m.motion_enabled),
+                'state_age_ms': int(m.state_age_ms),
+                'unified_fault_code': int(m.unified_fault_code),
+                'vendor_fault_code': int(m.vendor_fault_code),
+                'last_failure_reason': int(m.last_failure_reason),
+                'policy_generation': int(m.policy_generation),
+                'temperature': _finite_float(m.temperature),
+                'current': _finite_float(m.current),
+                'voltage': _finite_float(m.voltage),
+                'drive_mode': int(m.drive_mode),
+                'protection_flags': int(m.protection_flags),
+                'limit_flags': int(m.limit_flags),
+                'device_protect_known': bool(m.device_protect_known),
+                'device_protect_enabled': bool(m.device_protect_enabled),
+                'device_direction_known': bool(m.device_direction_known),
+                'device_direction': int(m.device_direction),
             }
-            for c in msg.control_states
-        ],
-        'statuses': [
-            {
-                'motor_id': int(s.motor_id),
-                'temperature': _finite_float(s.temperature),
-                'current': _finite_float(s.current),
-                'voltage': _finite_float(s.voltage),
-                'drive_mode': int(s.drive_mode),
-                'unified_fault_code': int(s.unified_fault_code),
-                'vendor_fault_code': int(s.vendor_fault_code),
-                'protection_flags': int(s.protection_flags),
-                'limit_flags': int(s.limit_flags),
-                'device_protect_known': bool(s.device_protect_known),
-                'device_protect_enabled': bool(s.device_protect_enabled),
-                'device_direction_known': bool(s.device_direction_known),
-                'device_direction': int(s.device_direction),
-                'online': bool(s.online),
-                'lifecycle': int(s.lifecycle),
-                'bus_index': int(s.bus_index),
-            }
-            for s in msg.statuses
+            for m in msg.motors
         ],
         'diagnostics': {
             'rx_frame_count': int(diag.rx_frame_count),
@@ -174,32 +190,61 @@ def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
             'event_dropped': int(diag.event_dropped),
             'tx_dropped': int(diag.tx_dropped),
             'p0_retry': int(diag.p0_retry),
-            'trajectory_accepted': int(diag.trajectory_accepted),
-            'trajectory_rejected': int(diag.trajectory_rejected),
             'policy_accepted': int(diag.policy_accepted),
             'policy_rejected': int(diag.policy_rejected),
             'ring_drop': [int(v) for v in diag.ring_drop],
             'heap_free': int(diag.heap_free),
             'mailbox_rejected_command': int(diag.mailbox_rejected_command),
-            'mailbox_rejected_trajectory': int(diag.mailbox_rejected_trajectory),
             'mailbox_rejected_policy': int(diag.mailbox_rejected_policy),
             'publish_fail': int(diag.publish_fail),
+            'imu_publish_fail': int(diag.imu_publish_fail),
+            'motor_rt_overrun_count': int(diag.motor_rt_overrun_count),
             'rx_hw_lost': [int(v) for v in diag.rx_hw_lost],
             'tx_frame_count': [int(v) for v in diag.tx_frame_count],
         },
-        'system_status': {
-            'sync_time_ns': int(sys_st.sync_time_ns),
-            'last_error': int(sys_st.last_error),
-            'last_error_motor': int(sys_st.last_error_motor),
-            'refresh_seq': int(sys_st.refresh_seq),
-            'set_zero_seq': int(sys_st.set_zero_seq),
-            'clear_fault_seq': int(sys_st.clear_fault_seq),
-            'save_seq': int(sys_st.save_seq),
-            'save_in_progress': bool(sys_st.save_in_progress),
-            'firmware_values_valid': bool(sys_st.firmware_values_valid),
-            'firmware_values': [int(v) for v in sys_st.firmware_values],
-            'firmware_unsaved': bool(sys_st.firmware_unsaved),
-        },
+        'last_error': int(msg.last_error),
+        'last_error_motor': int(msg.last_error_motor),
+        'firmware_values_valid': bool(msg.firmware_values_valid),
+        'firmware_values': [int(v) for v in msg.firmware_values],
+        'firmware_unsaved': bool(msg.firmware_unsaved),
+        'imu_ready': bool(msg.imu_ready),
+        'imu_gyro_calibrated': bool(msg.imu_gyro_calibrated),
+        'imu_gyro_bias': [_finite_float(v) for v in msg.imu_gyro_bias],
+    }
+
+
+def _neck_state_to_dict(msg: Any) -> dict[str, Any]:
+    return {
+        'header': _header_to_dict(msg.header),
+        'session_id': int(msg.session_id),
+        'tick_ms': int(msg.tick_ms),
+        'sequence': int(msg.sequence),
+        'startup_state': int(msg.startup_state),
+        'startup_epoch': int(msg.startup_epoch),
+        'fault_axis': int(msg.fault_axis),
+        'fault_code': int(msg.fault_code),
+        'fault_latched': bool(msg.fault_latched),
+        'service_busy': bool(msg.service_busy),
+        'detected_mask': int(msg.detected_mask),
+        'online_mask': int(msg.online_mask),
+        'checked_mask': int(msg.checked_mask),
+        'enabled_mask': int(msg.enabled_mask),
+        'position_valid_mask': int(msg.position_valid_mask),
+        'current_valid_mask': int(msg.current_valid_mask),
+        'moving_mask': int(msg.moving_mask),
+        'torque_unknown_mask': int(msg.torque_unknown_mask),
+        'released_mask': int(msg.released_mask),
+        'clear_no_ack_mask': int(msg.clear_no_ack_mask),
+        'position_raw': [int(v) for v in msg.position_raw],
+        'target_raw': [int(v) for v in msg.target_raw],
+        'current_raw': [int(v) for v in msg.current_raw],
+        'position_age_ms': [int(v) for v in msg.position_age_ms],
+        'servo_error': [int(v) for v in msg.servo_error],
+        'bus_tx_errors': int(msg.bus_tx_errors),
+        'bus_timeouts': int(msg.bus_timeouts),
+        'bus_bad_replies': int(msg.bus_bad_replies),
+        'uart_rx_overflows': int(msg.uart_rx_overflows),
+        'uart_errors': int(msg.uart_errors),
     }
 
 
@@ -220,9 +265,10 @@ CHANNEL_TOPICS: dict[str, tuple[str, str]] = {
     'telemetry:joints': ('/joint_states', 'sensor_msgs/msg/JointState'),
     'telemetry:imu': ('/imu/data', 'sensor_msgs/msg/Imu'),
     'telemetry:imu_temp': ('/imu/temp_raw', 'sensor_msgs/msg/Temperature'),
-    'telemetry:motor_motion': ('/motor/motion', 'can_bridge_msgs/msg/MotorMotionStateArray'),
-    'telemetry:motor_state': ('/motor/state', 'can_bridge_msgs/msg/MotorSystemState'),
-    'telemetry:events': ('/motor/events', 'can_bridge_msgs/msg/MotorEvent'),
+    'telemetry:motor_motion': ('/motor/motion', 'firmware_msgs/msg/MotorMotionStateArray'),
+    'telemetry:motor_state': ('/motor/state', 'firmware_msgs/msg/MotorSystemState'),
+    'telemetry:neck_state': ('/neck/state', 'firmware_msgs/msg/NeckServoState'),
+    'telemetry:events': ('/motor/events', 'firmware_msgs/msg/MotorEvent'),
 }
 
 
@@ -270,7 +316,6 @@ class RosGatewayProtocol(Protocol):
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]: ...
     def events_since(self, last_seq: int) -> list[EventItem]: ...
     def topic_health(self) -> dict[str, TopicHealth]: ...
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None: ...
 
 
 class _ChannelStore:
@@ -442,8 +487,6 @@ class MockRosGateway:
         self.events_log: list[str] = []
         self._store = _ChannelStore(enable_sim=enable_sim)
         self._service_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-        self._sink_lock = threading.Lock()
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
 
     def start(self) -> None:
         self.started = True
@@ -477,13 +520,16 @@ class MockRosGateway:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_positions = _require_finite_floats(positions, 'positions')
+        clean_velocities = _require_finite_floats(velocities, 'velocities')
+        clean_efforts = _require_finite_floats(efforts, 'efforts')
         self.publishes.append(RecordedPublish(
             topic=topic,
             payload={
                 'names': list(names),
-                'positions': list(positions),
-                'velocities': list(velocities),
-                'efforts': list(efforts),
+                'positions': clean_positions,
+                'velocities': clean_velocities,
+                'efforts': clean_efforts,
                 'stamp_ns': stamp_ns,
                 'frame_id': str(frame_id or ''),
             },
@@ -497,11 +543,21 @@ class MockRosGateway:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_points: list[dict[str, Any]] = []
+        for pt in points:
+            _require_duration_ns(pt)
+            clean_points.append({
+                **pt,
+                'positions': _require_finite_floats(pt.get('positions', []), 'positions'),
+                'velocities': _require_finite_floats(pt.get('velocities', []), 'velocities'),
+                'accelerations': _require_finite_floats(pt.get('accelerations', []), 'accelerations'),
+                'effort': _require_finite_floats(pt.get('effort', []), 'effort'),
+            })
         self.publishes.append(RecordedPublish(
             topic='/control/trajectory',
             payload={
                 'joint_names': list(joint_names),
-                'points': list(points),
+                'points': clean_points,
                 'stamp_ns': stamp_ns,
                 'frame_id': str(frame_id or ''),
             },
@@ -540,14 +596,8 @@ class MockRosGateway:
         ros_stamp_ns: int | None = None,
         raw_bytes: bytes | None = None,
     ) -> TopicSnapshot:
-        snap = self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
-        if raw_bytes is not None and channel in CHANNEL_TOPICS:
-            topic, msg_type = CHANNEL_TOPICS[channel]
-            with self._sink_lock:
-                sink = self._raw_sink
-            if sink is not None:
-                sink(topic, msg_type, raw_bytes, snap.ros_stamp_ns)
-        return snap
+        del raw_bytes
+        return self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
 
     def inject_event(self, payload: dict[str, Any]) -> EventItem:
         return self._store.record_event(payload)
@@ -561,13 +611,9 @@ class MockRosGateway:
     def topic_health(self) -> dict[str, TopicHealth]:
         return self._store.topic_health()
 
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
-
 
 class RosGatewayThread:
-    """Runs an isolated rclpy Context + MultiThreadedExecutor on a daemon thread."""
+    """Runs an isolated rclpy Context + SingleThreadedExecutor on a daemon thread."""
 
     def __init__(self, node_name: str = 'web_host_bff', *, enable_sim: bool | None = None) -> None:
         self._node_name = node_name
@@ -579,7 +625,6 @@ class RosGatewayThread:
 
         self._pub_lock = threading.Lock()
         self._client_lock = threading.Lock()
-        self._sink_lock = threading.Lock()
         self._closed = False
 
         self._ctx = None
@@ -587,7 +632,6 @@ class RosGatewayThread:
         self._executor = None
         self._cb_group = None
         self._clients: dict[tuple[str, str], Any] = {}
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
 
         self._client_count_pub = None
         self._stop_pub = None
@@ -599,7 +643,6 @@ class RosGatewayThread:
         self._JointState = None
         self._JointTrajectory = None
         self._JointTrajectoryPoint = None
-        self._serialize_message = None
 
         self._store = _ChannelStore(enable_sim=self._enable_sim)
         self._last_control_stamp_ns: int = 0
@@ -624,24 +667,20 @@ class RosGatewayThread:
         self.publish_client_count(0)
 
     def stop(self) -> None:
-        if self._thread is None:
+        thread = self._thread
+        if thread is None:
             return
         self.publish_client_count(0)
         self._stop_event.set()
         with self._pub_lock:
+            self._closed = True
             executor = self._executor
-            ctx = self._ctx
         if executor is not None:
             try:
                 executor.wake()
             except Exception:
                 pass
-        if ctx is not None:
-            try:
-                ctx.try_shutdown()
-            except Exception:
-                pass
-        self._thread.join(timeout=2.5)
+        thread.join(timeout=5.0)
         self._thread = None
 
     def is_ready(self) -> bool:
@@ -651,10 +690,6 @@ class RosGatewayThread:
             and self._thread is not None
             and self._thread.is_alive()
         )
-
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
 
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
@@ -718,6 +753,9 @@ class RosGatewayThread:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_positions = _require_finite_floats(positions, 'positions')
+        clean_velocities = _require_finite_floats(velocities, 'velocities')
+        clean_efforts = _require_finite_floats(efforts, 'efforts')
         with self._pub_lock:
             pub = self._joint_target_pubs.get(topic)
             if self._closed or pub is None or self._JointState is None:
@@ -728,9 +766,9 @@ class RosGatewayThread:
             self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')
             msg.name = list(names)
-            msg.position = [float(v) for v in positions]
-            msg.velocity = [float(v) for v in velocities]
-            msg.effort = [float(v) for v in efforts]
+            msg.position = clean_positions
+            msg.velocity = clean_velocities
+            msg.effort = clean_efforts
             pub.publish(msg)
             return True
 
@@ -755,15 +793,11 @@ class RosGatewayThread:
             built = []
             for pt in points:
                 p = self._JointTrajectoryPoint()
-                p.positions = [float(v) for v in pt.get('positions', [])]
-                p.velocities = [float(v) for v in pt.get('velocities', [])]
-                p.accelerations = [float(v) for v in pt.get('accelerations', [])]
-                p.effort = [float(v) for v in pt.get('effort', [])]
-                raw_ns = pt.get('time_from_start_ns')
-                if raw_ns is not None:
-                    ns = max(0, int(raw_ns))
-                else:
-                    ns = max(0, int(pt.get('time_from_start_ms', 0))) * 1_000_000
+                p.positions = _require_finite_floats(pt.get('positions', []), 'positions')
+                p.velocities = _require_finite_floats(pt.get('velocities', []), 'velocities')
+                p.accelerations = _require_finite_floats(pt.get('accelerations', []), 'accelerations')
+                p.effort = _require_finite_floats(pt.get('effort', []), 'effort')
+                ns = _require_duration_ns(pt)
                 p.time_from_start.sec = ns // 1_000_000_000
                 p.time_from_start.nanosec = ns % 1_000_000_000
                 built.append(p)
@@ -787,11 +821,11 @@ class RosGatewayThread:
         from rosidl_runtime_py.set_message import set_message_fields
         from rosidl_runtime_py.utilities import get_service
 
-        if self._closed or self._node is None:
-            raise RuntimeError('ROS 网关尚未就绪')
         srv_cls = get_service(service_type)
         key = (service_name, service_type)
         with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关尚未就绪')
             client = self._clients.get(key)
             if client is None:
                 client = self._node.create_client(
@@ -806,27 +840,36 @@ class RosGatewayThread:
         if request_dict:
             set_message_fields(req, request_dict)
         done = threading.Event()
-        future = client.call_async(req)
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关正在关闭')
+            future = client.call_async(req)
         future.add_done_callback(lambda _f: done.set())
-        if not done.wait(timeout=max(0.2, float(timeout_s))):
-            raise TimeoutError(f'服务无响应: {service_name}')
-        exc = future.exception()
-        if exc is not None:
-            raise RuntimeError(f'服务调用失败: {exc}') from exc
-        return _to_plain(message_to_ordereddict(future.result()))
-
-    def _emit_raw(self, topic: str, msg_type: str, msg: Any) -> None:
-        with self._sink_lock:
-            sink = self._raw_sink
-        if sink is None or self._serialize_message is None:
-            return
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
         try:
-            raw = self._serialize_message(msg)
-            sink(topic, msg_type, raw, time.time_ns())
-        except Exception:
-            pass
+            while not done.is_set():
+                if self._stop_event.is_set():
+                    raise RuntimeError('ROS 网关正在关闭')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'服务无响应: {service_name}')
+                done.wait(timeout=min(0.1, remaining))
+            exc = future.exception()
+            if exc is not None:
+                raise RuntimeError(f'服务调用失败: {exc}') from exc
+            return _to_plain(message_to_ordereddict(future.result()))
+        finally:
+            if not future.done():
+                with self._client_lock:
+                    if not self._closed:
+                        try:
+                            client.remove_pending_request(future)
+                        except Exception:
+                            pass
 
     def _make_json_cb(self, channel: str, topic: str, msg_type: str):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             try:
                 parsed = json.loads(str(msg.data))
@@ -834,25 +877,21 @@ class RosGatewayThread:
             except Exception:
                 payload = {'raw': str(getattr(msg, 'data', ''))}
             self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _on_joint_states(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:joints', msg, _joint_states_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/joint_states', 'sensor_msgs/msg/JointState', msg)
 
     def _on_imu(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:imu', msg, _imu_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/imu/data', 'sensor_msgs/msg/Imu', msg)
 
     def _on_imu_temp(self, msg: Any) -> None:
         payload = {'temperature': float(msg.temperature)}
         self._store.record_snapshot('telemetry:imu_temp', payload)
-        self._emit_raw('/imu/temp_raw', 'sensor_msgs/msg/Temperature', msg)
 
     def _make_lazy_cb(
         self,
@@ -861,12 +900,14 @@ class RosGatewayThread:
         msg_type: str,
         converter: Callable[[Any], dict[str, Any]],
     ):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             self._store.record_lazy_snapshot(channel, msg, converter)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _make_rosidl_cb(self, channel: str, topic: str, msg_type: str, *, is_event: bool = False):
+        del topic, msg_type
         from rosidl_runtime_py.convert import message_to_ordereddict
 
         def _cb(msg: Any) -> None:
@@ -875,7 +916,6 @@ class RosGatewayThread:
                 self._store.record_event(payload)
             else:
                 self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _run(self) -> None:
@@ -884,13 +924,13 @@ class RosGatewayThread:
             from rclpy.callback_groups import ReentrantCallbackGroup
             from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            from rclpy.serialization import serialize_message
+            from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import Imu, JointState, Temperature
             from std_msgs.msg import Empty, Int32, String
             from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
             ctx = rclpy.Context()
-            rclpy.init(context=ctx)
+            rclpy.init(context=ctx, signal_handler_options=SignalHandlerOptions.NO)
             node = rclpy.create_node(self._node_name, context=ctx)
             executor = SingleThreadedExecutor(context=ctx)
             executor.add_node(node)
@@ -912,7 +952,6 @@ class RosGatewayThread:
                 self._JointState = JointState
                 self._JointTrajectory = JointTrajectory
                 self._JointTrajectoryPoint = JointTrajectoryPoint
-                self._serialize_message = serialize_message
 
                 self._client_count_pub = node.create_publisher(Int32, '/client_count', latched)
                 self._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
@@ -961,13 +1000,13 @@ class RosGatewayThread:
             )
 
             try:
-                from can_bridge_msgs.msg import MotorEvent, MotorMotionStateArray, MotorSystemState
+                from firmware_msgs.msg import MotorEvent, MotorMotionStateArray, MotorSystemState
                 node.create_subscription(
                     MotorMotionStateArray, '/motor/motion',
                     self._make_lazy_cb(
                         'telemetry:motor_motion',
                         '/motor/motion',
-                        'can_bridge_msgs/msg/MotorMotionStateArray',
+                        'firmware_msgs/msg/MotorMotionStateArray',
                         _motor_motion_to_dict,
                     ),
                     sensor_qos, callback_group=cb_group,
@@ -977,7 +1016,7 @@ class RosGatewayThread:
                     self._make_lazy_cb(
                         'telemetry:motor_state',
                         '/motor/state',
-                        'can_bridge_msgs/msg/MotorSystemState',
+                        'firmware_msgs/msg/MotorSystemState',
                         _motor_state_to_dict,
                     ),
                     sensor_qos, callback_group=cb_group,
@@ -987,7 +1026,7 @@ class RosGatewayThread:
                     self._make_rosidl_cb(
                         'telemetry:events',
                         '/motor/events',
-                        'can_bridge_msgs/msg/MotorEvent',
+                        'firmware_msgs/msg/MotorEvent',
                         is_event=True,
                     ),
                     64, callback_group=cb_group,
@@ -995,29 +1034,44 @@ class RosGatewayThread:
             except ImportError:
                 pass
 
+            try:
+                from firmware_msgs.msg import NeckServoState
+                node.create_subscription(
+                    NeckServoState, '/neck/state',
+                    self._make_lazy_cb(
+                        'telemetry:neck_state',
+                        '/neck/state',
+                        'firmware_msgs/msg/NeckServoState',
+                        _neck_state_to_dict,
+                    ),
+                    sensor_qos, callback_group=cb_group,
+                )
+            except ImportError:
+                pass
+
             self._ready_event.set()
             try:
-                if not self._stop_event.is_set() and ctx.ok():
-                    executor.spin()
+                while not self._stop_event.is_set() and ctx.ok():
+                    executor.spin_once(timeout_sec=0.1)
             except ExternalShutdownException:
                 pass
         except BaseException as exc:
             self._start_error = exc
             self._ready_event.set()
         finally:
-            with self._pub_lock:
-                self._closed = True
-                executor = self._executor
-                node = self._node
-                ctx = self._ctx
-                self._client_count_pub = None
-                self._stop_pub = None
-                self._joint_target_pubs = {}
-                self._trajectory_pub = None
-                self._executor = None
-                self._node = None
-                self._ctx = None
             with self._client_lock:
+                with self._pub_lock:
+                    self._closed = True
+                    executor = self._executor
+                    node = self._node
+                    ctx = self._ctx
+                    self._client_count_pub = None
+                    self._stop_pub = None
+                    self._joint_target_pubs = {}
+                    self._trajectory_pub = None
+                    self._executor = None
+                    self._node = None
+                    self._ctx = None
                 self._clients.clear()
             if executor is not None:
                 try:

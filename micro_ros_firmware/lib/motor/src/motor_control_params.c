@@ -108,6 +108,14 @@ static void fill_view(const motor_control_entry_t *entry,
     view->record_si[slot] =
         (view->record_raw_present & bit) != 0U ? entry->record_si[slot] : NAN;
   }
+  memset(view->model_name, 0, sizeof(view->model_name));
+  if (entry->profile != NULL && entry->profile->model_name != NULL) {
+    const size_t len = strlen(entry->profile->model_name);
+    const size_t copy_len = len < (sizeof(view->model_name) - 1U)
+        ? len : (sizeof(view->model_name) - 1U);
+    memcpy(view->model_name, entry->profile->model_name, copy_len);
+    view->model_name[copy_len] = '\0';
+  }
 }
 
 size_t motor_control_copy_param_views(motor_control_context_t *ctx,
@@ -131,10 +139,17 @@ size_t motor_control_copy_param_views(motor_control_context_t *ctx,
 static const motor_control_stored_params_t *find_stored(
     const motor_control_stored_params_t *records, size_t count,
     uint16_t motor_id) {
+  if (records == NULL) {
+    return NULL;
+  }
   for (size_t i = 0; i < count; ++i) {
-    if (records[i].motor_id == motor_id ||
-        ((records[i].device_raw_present & (1U << MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID)) &&
-         records[i].device_raw[MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID] == motor_id)) {
+    if (records[i].motor_id == motor_id) {
+      return &records[i];
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if ((records[i].device_raw_present & (1U << MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID)) &&
+        records[i].device_raw[MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID] == motor_id) {
       return &records[i];
     }
   }
@@ -148,15 +163,17 @@ static const motor_control_stored_params_t *find_stored(
 #define STORED_MASK_GAINS 0x01U
 #define STORED_MASK_LIMITS 0x02U
 
-static void apply_stored_to_entry(motor_control_entry_t *entry,
+static bool apply_stored_to_entry(motor_control_entry_t *entry,
     const motor_control_stored_params_t *rec) {
   const motor_protocol_model_profile_t *p = entry->profile;
+  bool changed = false;
 
   // 告知状态与内容捕获分离：无记录也置 offered，真实记录首次非 NULL 才捕获。
   // 内容捕获不依赖 Profile 或套用 mask，避免后到的记录被跳过。
   entry->boot_record_offered = true;
   if (rec != NULL && !entry->record_valid) {
     entry->record_valid = true;
+    changed = true;
     memcpy(entry->record_raw, rec->device_raw, sizeof(entry->record_raw));
     entry->record_raw_present = rec->device_raw_present;
     // 非空原值位图才构成基线；只含保护槽时仍可能因缺方向基线报告 MISMATCH。
@@ -185,16 +202,18 @@ static void apply_stored_to_entry(motor_control_entry_t *entry,
         (float)rec->device_raw[MOTOR_PROTOCOL_PARAM_SLOT_SAFETY];
     entry->record_si[MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION] =
         (float)rec->device_raw[MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION];
-  }
-
-  if (rec != NULL && entry->record_valid) {
-    for (uint8_t slot = MOTOR_PROTOCOL_PARAM_SLOT_T_MAX; slot < MOTOR_PROTOCOL_PARAM_SLOT_COUNT; ++slot)
-      if (entry->record_raw_present & (uint16_t)(1U << slot)) entry->record_si[slot] = (float)entry->record_raw[slot];
+    for (uint8_t slot = MOTOR_PROTOCOL_PARAM_SLOT_T_MAX;
+         slot < MOTOR_PROTOCOL_PARAM_SLOT_COUNT; ++slot) {
+      if (entry->record_raw_present & (uint16_t)(1U << slot)) {
+        entry->record_si[slot] =
+            (float)entry->record_raw[slot] * motor_protocol_param_slot_raw_scale(slot);
+      }
+    }
   }
 
   // 无记录时仅完成 offered，不置 SEEN，允许后续捕获并套用真实记录。
   if (rec == NULL) {
-    return;
+    return changed;
   }
 
   // 首次见到该记录：按字段存在性建立待套用位（只一次）。
@@ -210,55 +229,67 @@ static void apply_stored_to_entry(motor_control_entry_t *entry,
     entry->stored_apply_mask = mask;
   }
   if (p == NULL) {
-    return; // 未绑定：保留待套用位，下一边界重试
+    return changed; // 未绑定：保留待套用位，下一边界重试
   }
   uint8_t mask = entry->stored_apply_mask;
   if ((mask & (STORED_MASK_GAINS | STORED_MASK_LIMITS)) == 0U) {
-    return; // 已套尽：后续影子变化（refresh/设备写）保持不动
+    return changed; // 已套尽：后续影子变化（refresh/设备写）保持不动
   }
 
-  if ((mask & STORED_MASK_GAINS) != 0U && rec->has_kp_kd) {
+  if ((mask & STORED_MASK_GAINS) != 0U && rec->has_kp_kd &&
+      isfinite(rec->kp) && isfinite(rec->kd) && rec->kp >= 0.0f && rec->kd >= 0.0f) {
     entry->kp = rec->kp > p->kp_max ? p->kp_max : rec->kp;
     entry->kd = rec->kd > p->kd_max ? p->kd_max : rec->kd;
     entry->has_kp_kd = true;
+    changed = true;
   }
   if ((mask & STORED_MASK_LIMITS) != 0U) {
+    const bool pos_ok = rec->has_position_limits &&
+        isfinite(rec->pos_min_rad) && isfinite(rec->pos_max_rad) &&
+        rec->pos_min_rad < rec->pos_max_rad;
+    const bool vel_ok = rec->has_velocity_limit &&
+        isfinite(rec->velocity_limit_rad_s) && rec->velocity_limit_rad_s > 0.0f;
+    const bool trq_ok = rec->has_torque_limit &&
+        isfinite(rec->torque_limit_nm) && rec->torque_limit_nm > 0.0f;
     if ((p->capability_flags & MOTOR_PROTOCOL_CAP_LIMIT_SOFTWARE) != 0U) {
-      // Vaxor：本地软件限位，立即参与打包前钳制。
-      if (rec->has_position_limits) {
+      // Vaxor：本地软件限值，立即参与打包前钳制。
+      if (pos_ok) {
         entry->soft_min_rad = rec->pos_min_rad;
         entry->soft_max_rad = rec->pos_max_rad;
         entry->has_soft_limits = true;
       }
-      if (rec->has_velocity_limit) {
+      if (vel_ok) {
         entry->soft_max_velocity_rad_s = rec->velocity_limit_rad_s;
         entry->has_soft_vel_limit = true;
       }
-      if (rec->has_torque_limit) {
+      if (trq_ok) {
         entry->soft_max_torque_nm = rec->torque_limit_nm;
         entry->has_soft_torque_limit = true;
       }
+      changed = true;
     } else if ((p->capability_flags &
         MOTOR_PROTOCOL_CAP_LIMIT_DEVICE_SIDE) != 0U) {
       // CERB：记录只作显示回落，绝不发 SDO 写；设备真值以回读为准。
       // 已经回读过设备的（source=DEVICE）不再被记录覆盖——设备为准。
       if (entry->limits_source != MOTOR_CONTROL_LIMITS_SOURCE_DEVICE) {
-        if (rec->has_position_limits) {
+        if (pos_ok) {
           entry->dev_min_rad = rec->pos_min_rad;
           entry->dev_max_rad = rec->pos_max_rad;
         }
-        if (rec->has_velocity_limit) {
+        if (vel_ok) {
           entry->dev_max_velocity_rad_s = rec->velocity_limit_rad_s;
         }
-        if (rec->has_torque_limit) {
+        if (trq_ok) {
           entry->dev_max_torque_nm = rec->torque_limit_nm;
         }
         entry->limits_source = MOTOR_CONTROL_LIMITS_SOURCE_RECORD;
       }
       entry->dev_limits_valid = true;
+      changed = true;
     }
   }
   entry->stored_apply_mask = STORED_MASK_SEEN; // 低位清零，绝不重复套用
+  return changed;
 }
 
 void motor_control_apply_stored_params(
@@ -267,19 +298,34 @@ void motor_control_apply_stored_params(
     uint32_t now_ms) {
   (void)now_ms; // 当前套用不产生事件，暂不需要时基
   // count=0 仍须告知各表项无记录，使上电回读能够发起。
-  if (ctx == NULL || records == NULL) {
+  if (ctx == NULL || (records == NULL && count > 0U)) {
     return;
   }
+  bool any_changed = false;
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
     if (!entry->used) {
       continue;
     }
-    // 无记录也要调用：本次调用同时承担"向表项声明记录已就位（含没有记录）"，
-    // 上电设备参数回读据此才有发起时机（见 motor_control_config_step 0b）。
-    // 有记录时按 mask 套用增益/限值；套尽后本函数是常数开销。
+    // 已完成告知且无待套用增益/限值，且（无记录可查或已捕获记录）时直接跳过 find_stored。
+    if (entry->boot_record_offered &&
+        (entry->record_valid || count == 0U) &&
+        (entry->profile == NULL ||
+         (entry->stored_apply_mask & (STORED_MASK_GAINS | STORED_MASK_LIMITS)) == 0U)) {
+      if (entry->record_valid && (entry->stored_apply_mask & STORED_MASK_SEEN) != 0U) {
+        continue;
+      }
+      if (count == 0U) {
+        continue;
+      }
+    }
     const motor_control_stored_params_t *rec =
         find_stored(records, count, entry->motor_id);
-    apply_stored_to_entry(entry, rec);
+    if (apply_stored_to_entry(entry, rec)) {
+      any_changed = true;
+    }
+  }
+  if (any_changed) {
+    motor_control_bump_param_revision(ctx);
   }
 }

@@ -1,19 +1,13 @@
 import {test, expect} from '@playwright/test';
+import { installBffRouteMock } from './helpers/bff_mock';
 
 test('工作台模型可选，普通策略直接发布，无托管流程', async ({page}) => {
-  const publishes:any[]=[];
   await page.route(/\.stl(?:\?|$)/i, route=>route.fulfill({status:404,body:''}));
-  await page.route('**/api/**',route=>{
-    const path=new URL(route.request().url()).pathname;
-    if(path==='/api/runtime') return route.fulfill({json:{control_mode:'bench'}});
-    if(path==='/api/models') return route.fulfill({json:{models:['full_body_robot','robot_leg']}});
-    if(path==='/api/model-transmissions') return route.fulfill({json:{groups:[],direct_joints:{}}});
-    return route.fulfill({json:{actions:[],motor_types:{}}});
+  const mock = await installBffRouteMock(page, {
+    controlMode: 'bench',
+    models: ['full_body_robot', 'robot_leg'],
   });
-  await page.routeWebSocket('ws://127.0.0.1:9090',socket=>socket.onMessage(raw=>{
-    const m=JSON.parse(String(raw));if(m.op==='publish')publishes.push(m);
-    if(m.op==='call_service')socket.send(JSON.stringify({op:'service_response',id:m.id,service:m.service,result:true,values:{ok:true,status_json:'{}'}}));
-  }));
+  const publishes = mock.publishes;
   await page.goto('/workbench/');
   await expect(page.getByLabel('整机托管控制')).toHaveCount(0);
   await expect(page.locator('#armModel')).toBeEnabled();

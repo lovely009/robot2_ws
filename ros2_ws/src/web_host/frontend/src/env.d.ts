@@ -1,40 +1,5 @@
 /// <reference types="vite/client" />
 
-declare namespace ROSLIB {
-  class Ros {
-    constructor(options: { url: string });
-    on(event: string, callback: (...args: any[]) => void): void;
-    close(): void;
-  }
-  class Topic {
-    constructor(options: {
-      ros: Ros;
-      name: string;
-      messageType: string;
-      throttle_rate?: number;
-      queue_length?: number;
-      qos?: Record<string, unknown>;
-    });
-    subscribe(callback: (message: any) => void): void;
-    unsubscribe(): void;
-    advertise(): void;
-    unadvertise(): void;
-    publish(message: Message): void;
-  }
-  class Message {
-    constructor(values: Record<string, any>);
-    [key: string]: any;
-  }
-  class Service {
-    constructor(options: { ros: Ros; name: string; serviceType: string });
-    callService(
-      request: Message,
-      callback: (result: any) => void,
-      failedCallback?: (error: any) => void,
-    ): void;
-  }
-}
-
 declare module "three" {
   export const Object3D: any;
   export class Vector2 {

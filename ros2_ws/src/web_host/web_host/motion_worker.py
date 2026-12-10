@@ -11,6 +11,19 @@ def run_job(directory: Path) -> None:
     import pinocchio as pin
     from scipy.spatial.transform import Rotation
     from bvh_broadcaster.bvh import BvhClip
+    from bvh_broadcaster.retarget import ArmRetargeter, digest, load_motion
+
+    params = json.loads((directory / 'worker_input.json').read_text(encoding='utf-8'))
+    generic = bool(params.get('generic'))
+    mapping = params['mapping']
+    up_axis = params['up_axis']
+    scale = params['scale']
+    links = params['robot_links']
+    simulation = params.get('simulation')
+    if simulation and isinstance(simulation.get('directory'), str):
+        simulation = {**simulation, 'directory': Path(simulation['directory'])}
+
+    clip = BvhClip.load(directory / 'source.bvh', preserve_names=generic)
     from .motion_source import prepare_source
     prepare_source(clip, up_axis)
     if generic:

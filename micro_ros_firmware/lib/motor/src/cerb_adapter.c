@@ -47,10 +47,13 @@
 // 0x2541：0=CW、1=CCW，仅改驱动力矩方向，不改位置坐标系、零点或限位。
 // 警告：翻向可能使位置环正反馈，使能后向远离目标的方向运动。
 #define CERB_OBJ_MOTION_DIR 0x2541U
+#define CERB_OBJ_P_MAX 0x2542U
+#define CERB_OBJ_V_MAX 0x2543U
 #define CERB_OBJ_T_MAX 0x2546U
 #define CERB_OBJ_KP_MAX 0x2544U
 #define CERB_OBJ_KD_MAX 0x2545U
 #define CERB_OBJ_NODE_ID 0x2530U
+#define CERB_SAVE_DWELL_MS 500U
 
 // 位置限位字典范围（0x607D:01/:02 均为 -32767~32768 cnt，默认 -32767/32768）：
 // -π rad 折算是 -32768，比字典下限低 1 cnt，写下去可能被设备拒绝，故按字典钳。
@@ -70,15 +73,22 @@ static uint32_t cerb_read_le32(const uint8_t *data) {
 // 关节侧 rad → 0x607D 的 cnt（codec 反向换算的逆函数；标度唯一来源在 codec）。
 // 结果按字典范围钳制：-π 折算为 -32768，超出字典下限 1 cnt。
 static int32_t cerb_rad_to_limit_cnt(double rad) {
-  const int32_t cnt =
-      (int32_t)llround(rad * 180.0 / MOTOR_PROTOCOL_PI * (65536.0 / 360.0));
-  if (cnt < CERB_POS_CNT_MIN) {
+  if (isnan(rad)) {
+    return 0;
+  }
+  const double raw = rad * 180.0 / MOTOR_PROTOCOL_PI * (65536.0 / 360.0);
+  if (raw <= (double)CERB_POS_CNT_MIN) {
     return CERB_POS_CNT_MIN;
   }
-  if (cnt > CERB_POS_CNT_MAX) {
+  if (raw >= (double)CERB_POS_CNT_MAX) {
     return CERB_POS_CNT_MAX;
   }
-  return cnt;
+  return (int32_t)llround(raw);
+}
+
+static bool cerb_validate_position_limits(float min_rad, float max_rad) {
+  return cerb_rad_to_limit_cnt((double)min_rad) <
+         cerb_rad_to_limit_cnt((double)max_rad);
 }
 
 // 关节侧 rad/s → 0x6080 的电机端 RPM（对象是电机端量，必须乘减速比）。
@@ -89,6 +99,12 @@ static uint32_t cerb_joint_rad_s_to_motor_rpm(
   }
   const double motor_rad_s = joint_rad_s * (double)profile->gear_ratio;
   const double rpm = motor_rad_s * 60.0 / (2.0 * MOTOR_PROTOCOL_PI);
+  if (!isfinite(rpm) || rpm >= (double)UINT32_MAX) {
+    return UINT32_MAX;
+  }
+  if (rpm <= 0.0) {
+    return 0U;
+  }
   return (uint32_t)llround(rpm);
 }
 
@@ -167,13 +183,18 @@ static bool cerb_decode_frame(const motor_protocol_model_profile_t *profile,
     return false;
   }
   memset(out, 0, sizeof(*out));
-  // 故障帧温度仍有效，须先于故障分支读取。
+  // 故障帧温度与模式字节仍有效，须先于故障分支读取。
+  out->drive_mode = frame->data[10];
   out->temperature_c =
       motor_protocol_cerb_feedback_temperature_c(frame->data, frame->dlc);
   out->voltage_v = NAN;
   out->position_rad = NAN;
   out->velocity_rad_s = NAN;
   out->effort_nm = NAN;
+  out->current_a = NAN;
+  out->has_fault_status = true;
+  out->has_status_fields = true;
+  out->has_temperature = true;
 
   // 故障帧有效但运动量缺失；仅故障位有效时透传代码，避免残留代码阻止故障清除。
   out->fault_active = (frame->data[11] & 0x20U) != 0U;
@@ -372,10 +393,11 @@ static bool cerb_sdo_request(uint16_t node, uint8_t bus_index,
 // 配置阶段表统一描述对象、动作、保存码与原值槽；身份上传与空模式阶段单独处理。
 
 enum {
-  CERB_STAGE_SDO_WRITE, // 快速写 0x23，等写应答 0x60
-  CERB_STAGE_SDO_READ,  // 快速上传 0x40，等 0x43 回读并与写值比对
-  CERB_STAGE_SAVE,      // 写 0x2539 保存码，无应答，发完即推进
-  CERB_STAGE_MIT_CLEAR, // MIT 控制字置 bit5 清错，无应答，发完即推进
+  CERB_STAGE_SDO_WRITE,      // 快速写 0x23，等写应答 0x60
+  CERB_STAGE_SDO_READ,       // 快速上传 0x40，等 0x43 回读并与写值比对
+  CERB_STAGE_SAVE,           // 写 0x2539 保存码，不依赖应答，静置 500ms 推进
+  CERB_STAGE_MIT_CLEAR,      // MIT 控制字置 bit5 清错（0x2C），无应答
+  CERB_STAGE_MIT_CLEAR_RESET // 清错后补发常规失能中性帧（0x0C），拉回 bit5 上升沿
 };
 
 // MIT 下行控制字 bit5 = 清错（巨蟹 CERB 通信协议；硬件资料入口见仓库 docs/README.md）。
@@ -396,6 +418,8 @@ enum {
   CERB_VALUE_T_MAX_RAW,
   CERB_VALUE_KP_MAX_RAW,
   CERB_VALUE_KD_MAX_RAW,
+  CERB_VALUE_P_MAX_RAW,
+  CERB_VALUE_V_MAX_RAW,
   CERB_VALUE_NODE_ID_RAW,
   CERB_VALUE_DIRECTION_RAW, // 写/读：0x2541:00 原值（0=CW，1=CCW），不换算
 };
@@ -448,13 +472,15 @@ static const cerb_stage_desc_t kStagesTorqueLimit[2] = {
       MOTOR_PROTOCOL_PARAM_SLOT_TORQUE_MAX, CERB_VALUE_CURRENT),
 };
 
-// 清错帧无应答；是否清除由后续状态帧的 fault_active 判断。
-static const cerb_stage_desc_t kStagesClearFault[1] = {
+// 清错帧无应答；先发 0x2C 置 bit5 上升沿，下一节拍补发 0x0C 复位 bit5。
+static const cerb_stage_desc_t kStagesClearFault[2] = {
   { CERB_STAGE_MIT_CLEAR, CERB_VALUE_NONE, MOTOR_PROTOCOL_PARAM_SLOT_NONE, 0U,
     0U, 0U },
+  { CERB_STAGE_MIT_CLEAR_RESET, CERB_VALUE_NONE, MOTOR_PROTOCOL_PARAM_SLOT_NONE,
+    0U, 0U, 0U },
 };
 
-static const cerb_stage_desc_t kStagesRefresh[10] = {
+static const cerb_stage_desc_t kStagesRefresh[12] = {
   CERB_DESC_READ(CERB_OBJ_POS_LIMIT, CERB_SUB_POS_LOWER,
       MOTOR_PROTOCOL_PARAM_SLOT_POS_MIN, CERB_VALUE_POS_LOWER),
   CERB_DESC_READ(CERB_OBJ_POS_LIMIT, CERB_SUB_POS_UPPER,
@@ -476,6 +502,10 @@ static const cerb_stage_desc_t kStagesRefresh[10] = {
       MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX, CERB_VALUE_PASSTHROUGH),
   CERB_DESC_READ(CERB_OBJ_KD_MAX, CERB_SUB_DEFAULT,
       MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX, CERB_VALUE_PASSTHROUGH),
+  CERB_DESC_READ(CERB_OBJ_P_MAX, CERB_SUB_DEFAULT,
+      MOTOR_PROTOCOL_PARAM_SLOT_P_MAX, CERB_VALUE_PASSTHROUGH),
+  CERB_DESC_READ(CERB_OBJ_V_MAX, CERB_SUB_DEFAULT,
+      MOTOR_PROTOCOL_PARAM_SLOT_V_MAX, CERB_VALUE_PASSTHROUGH),
 };
 
 // 保护易失：写后读回核验，不发保存码。
@@ -511,6 +541,14 @@ static const cerb_stage_desc_t kStagesKdMax[2] = {
   CERB_DESC_WRITE(CERB_OBJ_KD_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX, CERB_VALUE_KD_MAX_RAW),
   CERB_DESC_READ(CERB_OBJ_KD_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX, CERB_VALUE_KD_MAX_RAW),
 };
+static const cerb_stage_desc_t kStagesPMax[2] = {
+  CERB_DESC_WRITE(CERB_OBJ_P_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_P_MAX, CERB_VALUE_P_MAX_RAW),
+  CERB_DESC_READ(CERB_OBJ_P_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_P_MAX, CERB_VALUE_P_MAX_RAW),
+};
+static const cerb_stage_desc_t kStagesVMax[2] = {
+  CERB_DESC_WRITE(CERB_OBJ_V_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_V_MAX, CERB_VALUE_V_MAX_RAW),
+  CERB_DESC_READ(CERB_OBJ_V_MAX, 0, MOTOR_PROTOCOL_PARAM_SLOT_V_MAX, CERB_VALUE_V_MAX_RAW),
+};
 
 // 保存按参数组（码 1）与限位组（码 4/2）执行；任一位置槽脏时保存上下限两项。
 static const cerb_stage_desc_t kStagesSavePosBoth[2] = {
@@ -536,7 +574,9 @@ static const cerb_stage_desc_t *cerb_save_table(
       (1U << MOTOR_PROTOCOL_PARAM_SLOT_TORQUE_MAX) |
       (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
       (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
-      (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX))) != 0U;
+      (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+      (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+      (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX))) != 0U;
   const bool pos =
       (request->save_slots &
       ((1U << MOTOR_PROTOCOL_PARAM_SLOT_POS_MIN) |
@@ -601,6 +641,10 @@ static const cerb_stage_desc_t *cerb_stage_table(
     *count = 2; return kStagesKpMax;
   case MOTOR_PROTOCOL_CONFIG_SET_KD_MAX:
     *count = 2; return kStagesKdMax;
+  case MOTOR_PROTOCOL_CONFIG_SET_P_MAX:
+    *count = 2; return kStagesPMax;
+  case MOTOR_PROTOCOL_CONFIG_SET_V_MAX:
+    *count = 2; return kStagesVMax;
   case MOTOR_PROTOCOL_CONFIG_SAVE_DEVICE_FLASH:
     return cerb_save_table(request, count);
   default:
@@ -648,6 +692,10 @@ static uint32_t cerb_stage_write_value(
     return request->kp_max_raw;
   case CERB_VALUE_KD_MAX_RAW:
     return request->kd_max_raw;
+  case CERB_VALUE_P_MAX_RAW:
+    return request->p_max_raw;
+  case CERB_VALUE_V_MAX_RAW:
+    return request->v_max_raw;
   case CERB_VALUE_NODE_ID_RAW:
     return request->new_node_id;
   default:
@@ -675,10 +723,20 @@ static bool cerb_refresh_raw_to_si(uint8_t slot, uint32_t raw,
         (double)motor_protocol_profile_limit_nm_per_amp(profile), raw);
     return true;
   case MOTOR_PROTOCOL_PARAM_SLOT_T_MAX:
-  case MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX:
-  case MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX:
-    if (raw == 0 || raw > 16777215U) return false;
+    if (raw == 0U || raw > MOTOR_PROTOCOL_CERB_T_MAX_RAW_MAX) return false;
     *out = (float)raw; return true;
+  case MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX:
+    if (raw == 0U || raw > MOTOR_PROTOCOL_CERB_KP_MAX_RAW_MAX) return false;
+    *out = (float)raw; return true;
+  case MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX:
+    if (raw == 0U || raw > MOTOR_PROTOCOL_CERB_KD_MAX_RAW_MAX) return false;
+    *out = (float)raw; return true;
+  case MOTOR_PROTOCOL_PARAM_SLOT_P_MAX:
+    if (raw == 0U || raw > MOTOR_PROTOCOL_CERB_P_MAX_RAW_MAX) return false;
+    *out = (float)raw * 0.01f; return true;
+  case MOTOR_PROTOCOL_PARAM_SLOT_V_MAX:
+    if (raw == 0U || raw > MOTOR_PROTOCOL_CERB_V_MAX_RAW_MAX) return false;
+    *out = (float)raw * 0.01f; return true;
   case MOTOR_PROTOCOL_PARAM_SLOT_NODE_ID:
     if (raw < 1 || raw > 127U) return false;
     *out = (float)raw; return true;
@@ -740,7 +798,8 @@ static bool cerb_config_stage_info(uint8_t stage,
   if (desc == NULL) {
     return false;
   }
-  if (desc->action == CERB_STAGE_MIT_CLEAR) {
+  if (desc->action == CERB_STAGE_MIT_CLEAR ||
+      desc->action == CERB_STAGE_MIT_CLEAR_RESET) {
     out->waits_response = false; // 设备不对清错帧应答
     out->timeout_ms = 0U;
     out->param_raw_valid = false;
@@ -750,8 +809,8 @@ static bool cerb_config_stage_info(uint8_t stage,
   }
   out->timeout_ms = CERB_SDO_TIMEOUT_MS;
   if (desc->action == CERB_STAGE_SAVE) {
-    out->waits_response = false; // 无应答：见 CERB_DESC_SAVE 的保存语义
-    out->timeout_ms = 0U;
+    out->waits_response = false; // 不强依赖 0x60 应答，发后静置 500ms 推进
+    out->timeout_ms = CERB_SAVE_DWELL_MS;
     out->param_raw_valid = false; // 保存码不是设备参数，不进比对/记录
     out->param_slot = MOTOR_PROTOCOL_PARAM_SLOT_NONE;
     out->param_raw = 0U;
@@ -822,6 +881,10 @@ static bool cerb_config_encode_stage(
     out->data[0] |= CERB_MIT_CTRL_CLEAR_FAULT;
     return true;
   }
+  if (desc->action == CERB_STAGE_MIT_CLEAR_RESET) {
+    return cerb_encode_neutral(profile, node, bus_index, false, 0.0f,
+        MOTOR_PROTOCOL_TX_CLASS_P2, out);
+  }
   uint8_t payload[8] = {0};
   if (desc->action == CERB_STAGE_SAVE) {
     // 保存无应答，发完即推进；设备写 Flash 可能阻塞控制循环。
@@ -891,8 +954,11 @@ static motor_protocol_stage_outcome_t cerb_config_on_response(
       }
       return MOTOR_PROTOCOL_STAGE_ADVANCE; // 分段传输：等首个分段应答
     }
-    // 分段上传应答：byte0 = 000 t nnn c（t=切换位、nnn=末段未用字节数、
+    // 分段上传应答：byte0 = 000 t nnn c（scs=000，t=切换位、nnn=末段未用字节数、
     // c=末段位）；有效数据在 byte1..7。
+    if ((command & 0xE0U) != 0x00U) {
+      return MOTOR_PROTOCOL_STAGE_RETRY; // 非分段上传应答（串入写入应答/发起帧）
+    }
     const uint8_t toggle = (uint8_t)((stage - 1U) & 1U);
     if ((command & 0x10U) != (uint8_t)(toggle << 4)) {
       return MOTOR_PROTOCOL_STAGE_RETRY; // 切换位不符（串段/乱序应答）
@@ -1080,6 +1146,13 @@ static size_t cerb_aggregate_p1_frames(
 
 const motor_protocol_adapter_t motor_protocol_cerb_adapter = {
   .protocol_name = "cerb",
+  .protocol_id = MOTOR_PROTOCOL_ID_CERB,
+  .adapter_caps = MOTOR_PROTOCOL_ADAPTER_CAP_DISCOVERY_SYNC |
+                  MOTOR_PROTOCOL_ADAPTER_CAP_DRIVER_CONFIG |
+                  MOTOR_PROTOCOL_ADAPTER_CAP_SCALE_GATED_MOTION |
+                  MOTOR_PROTOCOL_ADAPTER_CAP_NON_DISCOVERY_TX_REPLY |
+                  MOTOR_PROTOCOL_ADAPTER_CAP_ALIGNED_ENABLE,
+  .sdo_response_id_base = MOTOR_PROTOCOL_CERB_SDO_RESPONSE_ID_BASE,
   .node_id_min = 1U,
   .node_id_max = 127U,
   .offline_timeout_ms = 100U,   // 5×20ms SYNC 上报心跳（总线检测）
@@ -1087,6 +1160,7 @@ const motor_protocol_adapter_t motor_protocol_cerb_adapter = {
   .autonomous_feedback = true,   // SYNC 上报帧 = 20ms 状态心跳（承担总线检测）
   .config_verify_required = false,   // 写阶段均为「写 → 读回」成对，读回核验即确认
   .p1_batch_max = MOTOR_PROTOCOL_CERB_MULTI_MAX_AXES,
+  .validate_position_limits = cerb_validate_position_limits,
   .match_rx_frame = cerb_match_rx_frame,
   .is_discovery_frame = cerb_is_discovery_frame,
   .decode_frame = cerb_decode_frame,

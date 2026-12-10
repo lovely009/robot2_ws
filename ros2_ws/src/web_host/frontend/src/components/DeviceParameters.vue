@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
+import { bffClient } from '../api/bff_client';
 import {
   allMotorsZeroError,
   applyDefaultMitScalesToAllMotors,
@@ -15,7 +16,10 @@ import {
   setMotorDirection,
   setMotorKdMax,
   setMotorKpMax,
+  setMotorNodeId,
+  setMotorPMax,
   setMotorTMax,
+  setMotorVMax,
   setMotorZero,
   zeroEligibleMotorIds,
 } from '../core/device';
@@ -28,13 +32,15 @@ const props = defineProps<{ active: boolean }>();
 
 const motorSpecs = ref<Record<string, any> | null>(null);
 const directionDrafts = reactive<Record<number, number>>({});
+const nodeIdDrafts = reactive<Record<number, string>>({});
 const tMaxDrafts = reactive<Record<number, string>>({});
 const kpMaxDrafts = reactive<Record<number, string>>({});
 const kdMaxDrafts = reactive<Record<number, string>>({});
+const pMaxDrafts = reactive<Record<number, string>>({});
+const vMaxDrafts = reactive<Record<number, string>>({});
 
 onMounted(() => {
-  fetch('/api/motor-specs')
-    .then(r => r.json())
+  bffClient.getMotorSpecs()
     .then(d => {
       motorSpecs.value = d.motor_types || {};
       markDirty(DIRTY.PARAMS);
@@ -114,10 +120,21 @@ function rawValue(row: any, field: string, value: number): string {
   if (field === 'pos_min' || field === 'pos_max') {
     return `${Math.round(value * 65536 / (2 * Math.PI))} cnt`;
   }
-  if (field === 'torque_limit') return `${Math.round(value * 1000)} mA`;
   const model = row.topo?.model_name || '';
-  const gear = motorSpecs.value && motorSpecs.value[model]
-    ? Number(motorSpecs.value[model].gear_ratio) : NaN;
+  const spec = motorSpecs.value ? motorSpecs.value[model] : null;
+  if (field === 'torque_limit') {
+    if (!spec) return '';
+    const peakT = Number(spec.peak_torque_nm);
+    const peakI = Number(spec.peak_current_amp);
+    const nmPerAmp = (Number.isFinite(peakT) && peakT > 0 && Number.isFinite(peakI) && peakI > 0)
+      ? (peakT / peakI)
+      : (Number(spec.torque_constant_nm_per_amp) * Number(spec.gear_ratio) * Number(spec.gear_efficiency));
+    if (Number.isFinite(nmPerAmp) && nmPerAmp > 0) {
+      return `${Math.round((value / nmPerAmp) * 1000)} mA`;
+    }
+    return '';
+  }
+  const gear = spec ? Number(spec.gear_ratio) : NaN;
   if (field === 'vel_limit' && Number.isFinite(gear) && gear > 0) {
     return `${Math.round(value * gear * 60 / (2 * Math.PI))} RPM`;
   }
@@ -144,7 +161,7 @@ const motorItems = computed(() => {
     const hasDeviceParams = motorHasDeviceParams(id);
     const srcText = !hasDeviceParams ? '无驱动板参数'
       : availability.verified ? '驱动板 · 已核对'
-        : availability.device === 10 ? '驱动板 · 完整回读'
+        : availability.device === 12 ? '驱动板 · 完整回读'
           : availability.device ? '部分设备回读 · 未核对'
             : availability.record ? '固件记录 · 未核对' : '无有效参数';
     const hasFault = Boolean(view.fault || view.vendorFaultCode);
@@ -157,15 +174,27 @@ const motorItems = computed(() => {
       ? (pick.limit_protect === 1 ? '开启' : '关闭') : '未读取';
     const dirValue = directionDrafts[id] ?? pick.direction;
     const dirSelectValue = [0, 1].includes(dirValue) ? String(dirValue) : '';
+    const nodeIdInputValue = nodeIdDrafts[id] ?? (Number.isFinite(pick.node_id) ? String(Math.round(pick.node_id)) : '');
     const tMaxInputValue = tMaxDrafts[id] ?? (Number.isFinite(pick.t_max) ? String(Math.round(pick.t_max)) : '');
     const kpMaxInputValue = kpMaxDrafts[id] ?? (Number.isFinite(pick.kp_max) ? String(Math.round(pick.kp_max)) : '');
     const kdMaxInputValue = kdMaxDrafts[id] ?? (Number.isFinite(pick.kd_max) ? String(Math.round(pick.kd_max)) : '');
+    const pMaxInputValue = pMaxDrafts[id] ?? (Number.isFinite(pick.p_max) ? pick.p_max.toFixed(2) : '');
+    const vMaxInputValue = vMaxDrafts[id] ?? (Number.isFinite(pick.v_max) ? pick.v_max.toFixed(2) : '');
+    const nodeIdNum = Number(nodeIdInputValue);
     const tMaxNum = Number(tMaxInputValue);
     const kpMaxNum = Number(kpMaxInputValue);
     const kdMaxNum = Number(kdMaxInputValue);
-    const tMaxValid = tMaxInputValue.trim() !== '' && Number.isInteger(tMaxNum) && tMaxNum >= 1 && tMaxNum <= 16777215;
-    const kpMaxValid = kpMaxInputValue.trim() !== '' && Number.isInteger(kpMaxNum) && kpMaxNum >= 1 && kpMaxNum <= 16777215;
-    const kdMaxValid = kdMaxInputValue.trim() !== '' && Number.isInteger(kdMaxNum) && kdMaxNum >= 1 && kdMaxNum <= 16777215;
+    const pMaxNum = Number(pMaxInputValue);
+    const vMaxNum = Number(vMaxInputValue);
+    const nodeIdInRange = nodeIdInputValue.trim() !== '' && Number.isInteger(nodeIdNum) && nodeIdNum >= 1 && nodeIdNum <= 64;
+    const nodeIdConflict = nodeIdInRange && nodeIdNum !== id && store.motors.has(nodeIdNum);
+    const nodeIdConflictHint = nodeIdConflict ? `ID ${nodeIdNum} 已被占用` : '';
+    const nodeIdValid = nodeIdInRange && !nodeIdConflict;
+    const tMaxValid = tMaxInputValue.trim() !== '' && Number.isInteger(tMaxNum) && tMaxNum >= 1 && tMaxNum <= 500;
+    const kpMaxValid = kpMaxInputValue.trim() !== '' && Number.isInteger(kpMaxNum) && kpMaxNum >= 1 && kpMaxNum <= 5000;
+    const kdMaxValid = kdMaxInputValue.trim() !== '' && Number.isInteger(kdMaxNum) && kdMaxNum >= 1 && kdMaxNum <= 500;
+    const pMaxValid = pMaxInputValue.trim() !== '' && Number.isFinite(pMaxNum) && pMaxNum >= 0.01 && pMaxNum <= 10.0 && Math.abs(pMaxNum * 100 - Math.round(pMaxNum * 100)) <= 1e-3;
+    const vMaxValid = vMaxInputValue.trim() !== '' && Number.isFinite(vMaxNum) && vMaxNum >= 0.01 && vMaxNum <= 10.0 && Math.abs(vMaxNum * 100 - Math.round(vMaxNum * 100)) <= 1e-3;
     const devError = motorDeviceParameterError(id);
     const zeroError = motorZeroError(id);
     return {
@@ -182,12 +211,19 @@ const motorItems = computed(() => {
       unprotected,
       protectCell,
       dirSelectValue,
+      nodeIdInputValue,
+      nodeIdValid,
+      nodeIdConflictHint,
       tMaxInputValue,
       kpMaxInputValue,
       kdMaxInputValue,
+      pMaxInputValue,
+      vMaxInputValue,
       tMaxValid,
       kpMaxValid,
       kdMaxValid,
+      pMaxValid,
+      vMaxValid,
       devError,
       zeroError,
       hasDeviceParams,
@@ -215,6 +251,10 @@ function onSetDirection(id: number) {
   }
 }
 
+function onNodeIdInput(id: number, event: Event) {
+  nodeIdDrafts[id] = (event.target as HTMLInputElement).value;
+}
+
 function onTMaxInput(id: number, event: Event) {
   tMaxDrafts[id] = (event.target as HTMLInputElement).value;
 }
@@ -225,6 +265,21 @@ function onKpMaxInput(id: number, event: Event) {
 
 function onKdMaxInput(id: number, event: Event) {
   kdMaxDrafts[id] = (event.target as HTMLInputElement).value;
+}
+
+function onPMaxInput(id: number, event: Event) {
+  pMaxDrafts[id] = (event.target as HTMLInputElement).value;
+}
+
+function onVMaxInput(id: number, event: Event) {
+  vMaxDrafts[id] = (event.target as HTMLInputElement).value;
+}
+
+async function onSetNodeId(id: number) {
+  const item = motorItems.value.find(entry => entry.id === id);
+  if (item?.nodeIdValid && await setMotorNodeId(id, Number(item.nodeIdInputValue))) {
+    delete nodeIdDrafts[id];
+  }
 }
 
 async function onSetTMax(id: number) {
@@ -245,6 +300,20 @@ async function onSetKdMax(id: number) {
   const item = motorItems.value.find(entry => entry.id === id);
   if (item?.kdMaxValid && await setMotorKdMax(id, Number(item.kdMaxInputValue))) {
     delete kdMaxDrafts[id];
+  }
+}
+
+async function onSetPMax(id: number) {
+  const item = motorItems.value.find(entry => entry.id === id);
+  if (item?.pMaxValid && await setMotorPMax(id, Number(item.pMaxInputValue))) {
+    delete pMaxDrafts[id];
+  }
+}
+
+async function onSetVMax(id: number) {
+  const item = motorItems.value.find(entry => entry.id === id);
+  if (item?.vMaxValid && await setMotorVMax(id, Number(item.vMaxInputValue))) {
+    delete vMaxDrafts[id];
   }
 }
 
@@ -298,7 +367,7 @@ async function onApplyGlobalMitDefaults() {
         id="btnParamSaveDevice"
         class="secondary compact"
         :disabled="!connected || Boolean(saveError)"
-        :title="saveError || `保存电机 ${store.selectedId} 驱动板的位置、速度、电流上限与 T_max / Kp_max / Kd_max（不保存方向）`"
+        :title="saveError || `保存电机 ${store.selectedId} 驱动板的位置、速度、力矩上限与 T_max / Kp_max / Kd_max / P_max / V_max（不保存方向）`"
         @click="saveMotorDeviceParameters(store.selectedId)"
       >
         保存电机参数
@@ -351,7 +420,7 @@ async function onApplyGlobalMitDefaults() {
           </p>
           <p v-if="item.unprotected" class="panel-error">保护已关：该关节无任何限位。</p>
           <h3>电机参数</h3>
-          <p v-if="item.hasDeviceParams" class="micro">除方向、T_max、Kp_max、Kd_max 外参数值只读；设置和设零须先失能，完成后核对实际位置与机械行程。</p>
+          <p v-if="item.hasDeviceParams" class="micro">除方向、电机 ID、T_max、Kp_max、Kd_max、P_max、V_max 外参数值只读；设置和设零须先失能，完成后核对实际位置与机械行程。</p>
           <p v-else class="micro">该协议仅支持状态查看与失能态设零，不显示不支持的驱动板参数；设零后请核对实际位置与机械行程。</p>
           <dl>
             <template v-if="item.hasDeviceParams">
@@ -360,13 +429,28 @@ async function onApplyGlobalMitDefaults() {
                 <dd>
                   <input
                     aria-label="电机 ID"
+                    :data-nodeid="item.id"
                     type="number"
-                    readonly
+                    min="1"
+                    max="64"
+                    step="1"
                     placeholder="未读取"
-                    :value="fmtParam(item.pick.node_id)"
+                    :value="item.nodeIdInputValue"
+                    :disabled="!connected || Boolean(item.devError)"
                     :title="fieldHint(item.v, item.row, 'node_id') || undefined"
+                    @input="onNodeIdInput(item.id, $event)"
                   />
-                  <span v-if="rawValue(item.row, 'node_id', item.pick.node_id)" class="rawval muted tiny">{{ rawValue(item.row, 'node_id', item.pick.node_id) }}</span>
+                  <button
+                    class="tiny-btn"
+                    :data-setnodeid="item.id"
+                    :disabled="!connected || Boolean(item.devError) || !item.nodeIdValid"
+                    :title="item.devError || item.nodeIdConflictHint || '设置 0x2530 电机 ID 并回读核验'"
+                    @click="onSetNodeId(item.id)"
+                  >
+                    设置 ID
+                  </button>
+                  <span v-if="item.nodeIdConflictHint" class="rawval muted tiny">{{ item.nodeIdConflictHint }}</span>
+                  <span v-else-if="rawValue(item.row, 'node_id', item.pick.node_id)" class="rawval muted tiny">{{ rawValue(item.row, 'node_id', item.pick.node_id) }}</span>
                 </dd>
               </div>
               <div>
@@ -377,7 +461,7 @@ async function onApplyGlobalMitDefaults() {
                     :data-tmax="item.id"
                     type="number"
                     min="1"
-                    max="16777215"
+                    max="500"
                     step="1"
                     placeholder="未读取"
                     :value="item.tMaxInputValue"
@@ -404,7 +488,7 @@ async function onApplyGlobalMitDefaults() {
                     :data-kpmax="item.id"
                     type="number"
                     min="1"
-                    max="16777215"
+                    max="5000"
                     step="1"
                     placeholder="未读取"
                     :value="item.kpMaxInputValue"
@@ -431,7 +515,7 @@ async function onApplyGlobalMitDefaults() {
                     :data-kdmax="item.id"
                     type="number"
                     min="1"
-                    max="16777215"
+                    max="500"
                     step="1"
                     placeholder="未读取"
                     :value="item.kdMaxInputValue"
@@ -447,6 +531,60 @@ async function onApplyGlobalMitDefaults() {
                     @click="onSetKdMax(item.id)"
                   >
                     设置 Kd_max
+                  </button>
+                </dd>
+              </div>
+              <div>
+                <dt>P_max（rad）</dt>
+                <dd>
+                  <input
+                    aria-label="P_max（rad）"
+                    :data-pmax="item.id"
+                    type="number"
+                    min="0.01"
+                    max="10"
+                    step="0.01"
+                    placeholder="未读取"
+                    :value="item.pMaxInputValue"
+                    :disabled="!connected || Boolean(item.devError)"
+                    :title="fieldHint(item.v, item.row, 'p_max') || undefined"
+                    @input="onPMaxInput(item.id, $event)"
+                  />
+                  <button
+                    class="tiny-btn"
+                    :data-setpmax="item.id"
+                    :disabled="!connected || Boolean(item.devError) || !item.pMaxValid"
+                    :title="item.devError || '设置 0x2542 P_max 量程并回读核验'"
+                    @click="onSetPMax(item.id)"
+                  >
+                    设置 P_max
+                  </button>
+                </dd>
+              </div>
+              <div>
+                <dt>V_max（rad/s）</dt>
+                <dd>
+                  <input
+                    aria-label="V_max（rad/s）"
+                    :data-vmax="item.id"
+                    type="number"
+                    min="0.01"
+                    max="10"
+                    step="0.01"
+                    placeholder="未读取"
+                    :value="item.vMaxInputValue"
+                    :disabled="!connected || Boolean(item.devError)"
+                    :title="fieldHint(item.v, item.row, 'v_max') || undefined"
+                    @input="onVMaxInput(item.id, $event)"
+                  />
+                  <button
+                    class="tiny-btn"
+                    :data-setvmax="item.id"
+                    :disabled="!connected || Boolean(item.devError) || !item.vMaxValid"
+                    :title="item.devError || '设置 0x2543 V_max 量程并回读核验'"
+                    @click="onSetVMax(item.id)"
+                  >
+                    设置 V_max
                   </button>
                 </dd>
               </div>
@@ -505,10 +643,10 @@ async function onApplyGlobalMitDefaults() {
                 </dd>
               </div>
               <div>
-                <dt>电流上限（A）</dt>
+                <dt>力矩上限（N·m）</dt>
                 <dd>
                   <input
-                    aria-label="电流上限（A）"
+                    aria-label="力矩上限（N·m）"
                     type="number"
                     readonly
                     placeholder="未读取"

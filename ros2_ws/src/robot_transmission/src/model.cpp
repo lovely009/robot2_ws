@@ -1,4 +1,5 @@
 #include "robot_transmission/model.hpp"
+#include "robot_transmission/neck_rbf.hpp"
 #include "robot_transmission/spatial_linkage.hpp"
 #include "robot_transmission/parallel_linkage.hpp"
 
@@ -31,6 +32,8 @@ struct RuntimeGroup {
   std::shared_ptr<transmission_interface::Transmission> transmission;
   std::vector<Axis> actuators;
   std::vector<Axis> joints;
+  std::vector<std::size_t> actuator_indices;
+  std::vector<std::size_t> joint_indices;
   void configure() {
     actuators.resize(config.actuators.size());
     joints.resize(config.joints.size());
@@ -59,6 +62,7 @@ struct Model::Impl {
   std::vector<std::string> actuator_names;
   std::vector<std::string> joint_names;
   std::map<std::string,int> actuator_ids;
+  std::map<std::string, std::size_t> actuator_index_by_name;
   std::vector<Group> groups;
   std::vector<std::unique_ptr<RuntimeGroup>> runtime;
   void add(Group g) {
@@ -91,9 +95,19 @@ struct Model::Impl {
     runtime_group->transmission=runtime_group->factory->load(info);
     if (!runtime_group->transmission) throw std::invalid_argument("transmission plugin rejected group "+g.name);
     g.position_dependent=bool(std::dynamic_pointer_cast<SpatialLinkageTransmission>(runtime_group->transmission)) ||
-      bool(std::dynamic_pointer_cast<ParallelLinkageTransmission>(runtime_group->transmission));
+      bool(std::dynamic_pointer_cast<ParallelLinkageTransmission>(runtime_group->transmission)) ||
+      bool(std::dynamic_pointer_cast<NeckRbfTransmission>(runtime_group->transmission));
     runtime_group->config=g;
     runtime_group->configure();
+    runtime_group->actuator_indices.reserve(g.actuators.size());
+    for (const auto &a : g.actuators) {
+      runtime_group->actuator_indices.push_back(actuator_index_by_name.at(a));
+    }
+    runtime_group->joint_indices.reserve(g.joints.size());
+    const std::size_t joint_base = joint_names.size();
+    for (std::size_t i = 0; i < g.joints.size(); ++i) {
+      runtime_group->joint_indices.push_back(joint_base + i);
+    }
     groups.push_back(g);
     joint_names.insert(joint_names.end(),g.joints.begin(),g.joints.end());
     runtime.push_back(std::move(runtime_group));
@@ -174,6 +188,7 @@ Model Model::load(const std::string &driver_file, const std::string &transmissio
     const auto id=entry.second["id"].as<int>();
     if (id<0 || id>65535) throw std::invalid_argument("motor id outside uint16 range: "+name);
     if (!impl->actuator_ids.emplace(name,id).second) throw std::invalid_argument("duplicate motor "+name);
+    impl->actuator_index_by_name.emplace(name, impl->actuator_names.size());
     impl->actuator_names.push_back(name);
     if (entry.second["joint"]) legacy[name]=entry.second["joint"].as<std::string>();
   }
@@ -238,5 +253,135 @@ std::map<std::string,double> Model::actuator_effort_to_joint(
 std::vector<std::string> Model::actuators_for_joint(const std::string &joint) const {
   for (const auto &g:impl_->groups) if (std::find(g.joints.begin(),g.joints.end(),joint)!=g.joints.end()) return g.actuators;
   throw std::invalid_argument("unknown joint "+joint);
+}
+std::size_t Model::actuator_count() const noexcept { return impl_->actuator_names.size(); }
+std::size_t Model::joint_count() const noexcept { return impl_->joint_names.size(); }
+std::size_t Model::group_count() const noexcept { return impl_->runtime.size(); }
+const std::vector<std::size_t> &Model::group_actuator_indices(std::size_t group_idx) const {
+  return impl_->runtime.at(group_idx)->actuator_indices;
+}
+const std::vector<std::size_t> &Model::group_joint_indices(std::size_t group_idx) const {
+  return impl_->runtime.at(group_idx)->joint_indices;
+}
+bool Model::actuator_to_joint_group_rt(
+  std::size_t group_idx,
+  const Axis *actuators, std::size_t actuator_len,
+  Axis *joints, std::size_t joint_len,
+  const char **error_out) const noexcept {
+  auto set_err = [error_out](const char *msg) {
+    if (error_out) *error_out = msg;
+  };
+  if (group_idx >= impl_->runtime.size() || !actuators || !joints ||
+      actuator_len < impl_->actuator_names.size() || joint_len < impl_->joint_names.size()) {
+    set_err("invalid RT buffer or group index");
+    return false;
+  }
+  auto &r = *impl_->runtime[group_idx];
+  for (std::size_t i = 0; i < r.actuators.size(); ++i) {
+    const Axis &sample = actuators[r.actuator_indices[i]];
+    if (!finite(sample)) {
+      set_err("nonfinite actuator sample");
+      return false;
+    }
+    r.actuators[i] = sample;
+  }
+  std::fill(r.joints.begin(), r.joints.end(), Axis{});
+  try {
+    r.transmission->actuator_to_joint();
+  } catch (...) {
+    set_err("transmission actuator_to_joint failed");
+    return false;
+  }
+  for (std::size_t i = 0; i < r.joints.size(); ++i) {
+    if (!finite(r.joints[i])) {
+      set_err("nonfinite transmission output");
+      return false;
+    }
+    joints[r.joint_indices[i]] = r.joints[i];
+  }
+  return true;
+}
+bool Model::joint_to_actuator_rt(
+  const Axis *target_joints,
+  const double *measured_joint_positions,
+  std::size_t joint_len,
+  Axis *out_actuators, std::size_t actuator_len,
+  const char **error_out) const noexcept {
+  auto set_err = [error_out](const char *msg) {
+    if (error_out) *error_out = msg;
+  };
+  if (!target_joints || !out_actuators ||
+      joint_len < impl_->joint_names.size() || actuator_len < impl_->actuator_names.size()) {
+    set_err("invalid RT buffer");
+    return false;
+  }
+  for (const auto &entry : impl_->runtime) {
+    auto &r = *entry;
+    for (std::size_t i = 0; i < r.joints.size(); ++i) {
+      const Axis &sample = target_joints[r.joint_indices[i]];
+      if (!finite(sample)) {
+        set_err("nonfinite joint target");
+        return false;
+      }
+      r.joints[i] = sample;
+    }
+    std::fill(r.actuators.begin(), r.actuators.end(), Axis{});
+    try {
+      r.transmission->joint_to_actuator();
+    } catch (...) {
+      set_err("transmission joint_to_actuator failed");
+      return false;
+    }
+    for (std::size_t i = 0; i < r.actuators.size(); ++i) {
+      if (!finite(r.actuators[i])) {
+        set_err("nonfinite transmission output");
+        return false;
+      }
+      out_actuators[r.actuator_indices[i]] = r.actuators[i];
+    }
+    if (r.config.position_dependent) {
+      bool any_nonzero_effort = false;
+      for (std::size_t i = 0; i < r.joints.size(); ++i) {
+        if (target_joints[r.joint_indices[i]].effort != 0.0) {
+          any_nonzero_effort = true;
+          break;
+        }
+      }
+      if (!any_nonzero_effort) {
+        for (std::size_t i = 0; i < r.actuators.size(); ++i) {
+          out_actuators[r.actuator_indices[i]].effort = 0.0;
+        }
+        continue;
+      }
+      if (!measured_joint_positions) {
+        set_err("missing measured joint positions");
+        return false;
+      }
+      for (std::size_t i = 0; i < r.joints.size(); ++i) {
+        const std::size_t ji = r.joint_indices[i];
+        const double pos = measured_joint_positions[ji];
+        if (!std::isfinite(pos)) {
+          set_err("nonfinite measured joint pose");
+          return false;
+        }
+        r.joints[i] = Axis(pos, 0.0, target_joints[ji].effort);
+      }
+      std::fill(r.actuators.begin(), r.actuators.end(), Axis{});
+      try {
+        r.transmission->joint_to_actuator();
+      } catch (...) {
+        set_err("transmission effort Jacobian failed");
+        return false;
+      }
+      for (std::size_t i = 0; i < r.actuators.size(); ++i) {
+        if (!std::isfinite(r.actuators[i].effort)) {
+          set_err("nonfinite actuator effort");
+          return false;
+        }
+        out_actuators[r.actuator_indices[i]].effort = r.actuators[i].effort;
+      }
+    }
+  }
+  return true;
 }
 }  // namespace robot_transmission

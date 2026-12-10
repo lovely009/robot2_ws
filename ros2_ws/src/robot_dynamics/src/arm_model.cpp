@@ -5,6 +5,8 @@
 #include <pinocchio/parsers/urdf.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace robot_dynamics {
@@ -107,6 +109,17 @@ std::vector<std::string> ArmModel::apply_input(
       ignored.push_back(names[i]);
       continue;
     }
+    if (!std::isfinite(positions[i])) {
+      throw std::invalid_argument(
+          "robot_dynamics: 关节位置包含非有限值: " + names[i]);
+    }
+  }
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto slot =
+        std::find(joint_names_.begin(), joint_names_.end(), names[i]);
+    if (slot == joint_names_.end()) {
+      continue;
+    }
     q[joint_q_positions_[static_cast<std::size_t>(slot - joint_names_.begin())]] =
         positions[i];
   }
@@ -142,6 +155,37 @@ GravityTorqueResult ArmModel::gravity_torque_at(
   result.ignored_names = apply_input(names, positions, q);
   result.torque_nm = torque_from_configuration(q);
   return result;
+}
+
+void ArmModel::set_joint_position_by_index(
+    std::size_t index, double position) noexcept {
+  if (index < joint_q_positions_.size()) {
+    q_[joint_q_positions_[index]] = position;
+  }
+}
+
+const Eigen::VectorXd & ArmModel::compute_gravity_torque_rt() const noexcept {
+  return pinocchio::computeGeneralizedGravity(model_, data_, q_);
+}
+
+int ArmModel::joint_v_index(std::size_t index) const noexcept {
+  if (index < joint_v_positions_.size()) {
+    return joint_v_positions_[index];
+  }
+  return -1;
+}
+
+double ArmModel::joint_effort_limit(std::size_t index) const noexcept {
+  if (index < joint_v_positions_.size()) {
+    const int v = joint_v_positions_[index];
+    if (v >= 0 && v < model_.effortLimit.size()) {
+      const double limit = model_.effortLimit[v];
+      if (std::isfinite(limit) && limit > 0.0) {
+        return limit;
+      }
+    }
+  }
+  return std::numeric_limits<double>::infinity();
 }
 
 }  // namespace robot_dynamics

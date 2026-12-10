@@ -1,4 +1,4 @@
-// 原生电机域 ROS 2 桥（Schema 6，37 电机单帧直发，标准 Header 时间戳）。
+// 原生电机域 ROS 2 桥（Schema 8，37 电机单帧直发，标准 Header 时间戳）。
 #include "motor_bridge.h"
 
 #include <Arduino.h>
@@ -8,17 +8,20 @@
 #include <rclc/executor.h>
 #include <rmw_microros/timing.h>
 #include <std_msgs/msg/empty.h>
-#include <std_msgs/msg/int32.h>
-#include <can_bridge_msgs/msg/motor_command_array.h>
-#include <can_bridge_msgs/msg/motor_motion_state_array.h>
-#include <can_bridge_msgs/msg/motor_system_state.h>
-#include <can_bridge_msgs/msg/motor_event.h>
+#include <firmware_msgs/msg/motor_command_array.h>
+#include <firmware_msgs/msg/motor_motion_state_array.h>
+#include <firmware_msgs/msg/motor_system_state.h>
+#include <firmware_msgs/msg/motor_event.h>
 
 #include "agent_protocol.h"
+#include "motor_bridge_schedule.h"
 #include "motor_rt_task.h"
+#include "neck_task.h"
 #include "imu_bridge.h"
 #include "param_bridge.h"
+#include "sensor_task.h"
 #include "firmware_config.h"
+#include "firmware_runtime_config.h"
 #include "ros_bridge.h"
 #include "ros_qos.h"
 #include "micro_ros_task.h"
@@ -27,7 +30,7 @@
 
 static constexpr size_t kMotorCapacity = FIRMWARE_MAX_MOTORS;
 static constexpr size_t kDiagnosticBusCount =
-    can_bridge_msgs__msg__MotorDiagnostics__ring_drop__MAX_SIZE;
+    firmware_msgs__msg__MotorDiagnostics__ring_drop__MAX_SIZE;
 static constexpr uint32_t kLeaseTimeoutMs = 250U;   // <= CONTROL_LEASE_MAX_MS (300ms)
 static constexpr uint32_t kCommandTimeoutMs = AGENT_COMMAND_SOFT_STOP_MS;
 static constexpr uint32_t kStatusMinIntervalMs = 50U;
@@ -37,41 +40,37 @@ static constexpr uint32_t kEventsTimeBudgetMs = 6U;
 static uint64_t g_session_id = 0U, g_last_session_id = 0U;
 static uint32_t g_publish_fail = 0U;
 static uint32_t g_motion_sequence = 0U, g_status_sequence = 0U;
-static uint32_t g_motion_tick = 0U, g_status_tick = 0U;
-static uint32_t g_sent_status_fingerprint = 0U;
-static bool g_status_dirty = true;
-static bool g_have_sent_status = false;
+static uint32_t g_motion_tick = 0U;
+static motor_bridge_status_sched_t g_status_sched;
 static uint32_t g_lease_seq = 0U;
 static uint64_t g_lease_id = 0U;
 static uint32_t g_lease_epoch = 0U;
 
-static rcl_subscription_t g_command_sub, g_stop_sub, g_client_sub;
+static rcl_subscription_t g_command_sub, g_stop_sub;
 static rcl_publisher_t g_motion_pub, g_state_pub, g_event_pub;
-static bool g_command_up = false, g_stop_up = false, g_client_up = false;
-static bool g_command_added = false, g_stop_added = false, g_client_added = false;
+static bool g_command_up = false, g_stop_up = false;
+static bool g_command_added = false, g_stop_added = false;
 static bool g_motion_up = false, g_state_up = false, g_event_up = false;
 
 static char kFrameId[] = "micro_ros_node";
 static char g_cmd_frame_id[32];
 
-static can_bridge_msgs__msg__MotorCommandArray g_command_msg;
-static can_bridge_msgs__msg__MotorCommandTarget g_command_targets[kMotorCapacity];
+static firmware_msgs__msg__MotorCommandArray g_command_msg;
+static firmware_msgs__msg__MotorCommandTarget g_command_targets[kMotorCapacity];
 static control_command_snapshot_t g_command_snapshot;
 static std_msgs__msg__Empty g_stop_msg;
-static std_msgs__msg__Int32 g_client_msg;
 
-static can_bridge_msgs__msg__MotorMotionStateArray g_motion_msg;
-static can_bridge_msgs__msg__MotorMotionStateTarget g_motion_states[kMotorCapacity];
+static firmware_msgs__msg__MotorMotionStateArray g_motion_msg;
+static firmware_msgs__msg__MotorMotionStateTarget g_motion_states[kMotorCapacity];
 static motor_control_motion_state_t g_motion_snapshot[kMotorCapacity];
 
-static can_bridge_msgs__msg__MotorSystemState g_state_msg;
-static can_bridge_msgs__msg__MotorControlState g_control_states[kMotorCapacity];
-static can_bridge_msgs__msg__MotorStatusTarget g_statuses[kMotorCapacity];
+static firmware_msgs__msg__MotorSystemState g_state_msg;
+static firmware_msgs__msg__MotorState g_motors[kMotorCapacity];
 static uint32_t g_ring_drop[kDiagnosticBusCount], g_rx_lost[kDiagnosticBusCount],
     g_tx_count[kDiagnosticBusCount];
 static motor_control_status_t g_status_snapshot[kMotorCapacity];
 
-static can_bridge_msgs__msg__MotorEvent g_event_msg;
+static firmware_msgs__msg__MotorEvent g_event_msg;
 
 template <typename Sequence, typename T, size_t N>
 static void bind_sequence(Sequence &sequence, T (&buffer)[N]) {
@@ -103,28 +102,12 @@ static uint64_t session_from_epoch_ns(uint64_t epoch_ns, uint64_t previous) {
 
 uint64_t motor_bridge_session_id(void) { return g_session_id; }
 
-uint64_t motor_bridge_ensure_lease(uint32_t now_ms) {
-  if (g_session_id == 0U || g_session_id > UINT64_MAX / CONTROL_LEASE_SESSION_STRIDE) {
-    return 0U;
-  }
-  control_lease_state_t auth{};
-  motor_rt_copy_control_lease(&auth);
-  if (!auth.active || g_lease_id == 0U || auth.lease_id != g_lease_id) {
-    if (++g_lease_epoch == 0U || g_lease_epoch >= CONTROL_LEASE_SESSION_STRIDE) {
-      g_lease_epoch = 1U;
-    }
-    g_lease_id = g_session_id * CONTROL_LEASE_SESSION_STRIDE + g_lease_epoch;
-    g_lease_seq = 0U;
-  }
-  if (++g_lease_seq == 0U) g_lease_seq = 1U;
-  if (!motor_rt_submit_control_lease(
-      g_session_id, g_lease_id, g_lease_seq, now_ms + kLeaseTimeoutMs, true)) {
-    return 0U;
-  }
-  return g_lease_id;
+bool motor_bridge_submit_policy_with_lease(control_policy_snapshot_t *policy) {
+  return motor_rt_submit_policy_with_lease(policy, g_session_id,
+      &g_lease_id, &g_lease_seq, &g_lease_epoch, kLeaseTimeoutMs);
 }
 
-size_t motor_bridge_executor_handle_count(void) { return 3U; }
+size_t motor_bridge_executor_handle_count(void) { return 2U; }
 
 bool motor_bridge_begin_session(uint64_t epoch_ns) {
   const uint64_t session = session_from_epoch_ns(epoch_ns, g_last_session_id);
@@ -137,22 +120,21 @@ bool motor_bridge_begin_session(uint64_t epoch_ns) {
   g_motion_sequence = g_status_sequence = g_lease_seq = 0U;
   g_lease_id = 0U;
   g_lease_epoch = 0U;
-  g_status_dirty = true;
-  g_have_sent_status = false;
   const uint32_t now = millis();
-  g_motion_tick = now - FIRMWARE_MOTOR_REPORT_PERIOD_MS;
-  g_status_tick = now - FIRMWARE_STATUS_REPORT_PERIOD_MS;
+  g_motion_tick = now - firmware_runtime_motion_report_period_ms();
+  motor_bridge_status_sched_reset(
+      &g_status_sched, now, firmware_runtime_status_report_period_ms());
   return true;
 }
 
 static void command_cb(const void *msgin) {
   if (msgin == nullptr || !ros_bridge_is_active()) return;
-  const auto &m = *static_cast<const can_bridge_msgs__msg__MotorCommandArray *>(msgin);
+  const auto &m = *static_cast<const firmware_msgs__msg__MotorCommandArray *>(msgin);
   if (m.targets.data != g_command_targets || m.targets.capacity != kMotorCapacity ||
-      m.targets.size > kMotorCapacity || m.count != m.targets.size) return;
+      m.targets.size > kMotorCapacity) return;
   const uint32_t now = millis();
   if (g_session_id == 0U || m.session_id != g_session_id || !time_clock_valid()) return;
-  for (size_t i = 0U; i < m.count; ++i) {
+  for (size_t i = 0U; i < m.targets.size; ++i) {
     const auto &t = m.targets.data[i];
     if (!valid_motor_id(t.motor_id) ||
         !isfinite(t.position) || !isfinite(t.velocity) || !isfinite(t.effort)) return;
@@ -160,44 +142,53 @@ static void command_cb(const void *msgin) {
       if (m.targets.data[j].motor_id == t.motor_id) return;
     }
   }
-  const uint64_t lease_id = motor_bridge_ensure_lease(now);
-  if (lease_id == 0U) return;
+  uint32_t ttl_ms = kCommandTimeoutMs;
+  if (m.targets.size > 0U) {
+    if (m.lease_id == 0U || m.header.stamp.sec < 0) return;
+    const uint64_t cmd_epoch_ns =
+        static_cast<uint64_t>(m.header.stamp.sec) * 1000000000ULL +
+        static_cast<uint64_t>(m.header.stamp.nanosec);
+    const uint64_t now_epoch_ns = time_epoch_now();
+    // 严格拒绝零时间戳或未校时帧，防止 stamp=={0,0} 绕过时效校验并获得满额 TTL。
+    if (cmd_epoch_ns == 0ULL || now_epoch_ns == 0ULL) return;
+    const int64_t age_ns = static_cast<int64_t>(now_epoch_ns - cmd_epoch_ns);
+    if (age_ns < -20000000LL) return; // 拒绝超前 > 20ms 的异常帧
+    const int64_t age_ms = age_ns > 0 ? (age_ns / 1000000LL) : 0LL;
+    if (age_ms >= static_cast<int64_t>(kCommandTimeoutMs)) return;
+    ttl_ms = kCommandTimeoutMs - static_cast<uint32_t>(age_ms);
+  }
   auto &snapshot = g_command_snapshot;
   memset(&snapshot, 0, sizeof(snapshot));
   snapshot.session_id = m.session_id;
-  snapshot.lease_id = lease_id;
+  snapshot.lease_id = m.lease_id;
   snapshot.lease_sequence = 0U;
   snapshot.lease_valid_until_tick_ms = 0U;
   snapshot.sequence = m.sequence;
   snapshot.received_tick_ms = now;
-  snapshot.valid_until_tick_ms = now + kCommandTimeoutMs;
-  snapshot.target_count = m.count;
-  for (size_t i = 0U; i < m.count; ++i) {
+  snapshot.valid_until_tick_ms = now + ttl_ms;
+  snapshot.target_count = m.targets.size;
+  for (size_t i = 0U; i < m.targets.size; ++i) {
     snapshot.targets[i].motor_id = m.targets.data[i].motor_id;
     snapshot.targets[i].position = m.targets.data[i].position;
     snapshot.targets[i].velocity = m.targets.data[i].velocity;
     snapshot.targets[i].effort = m.targets.data[i].effort;
   }
-  if (motor_rt_submit_command(&snapshot)) micro_ros_note_agent_rx();
+  if (motor_rt_submit_command_with_lease(&snapshot, g_session_id,
+      &g_lease_id, &g_lease_seq, &g_lease_epoch, kLeaseTimeoutMs,
+      m.targets.size > 0U)) {
+    micro_ros_note_agent_rx();
+  }
 }
 
 static void stop_cb(const void *msgin) {
   (void)msgin;
   motor_rt_request_stop_all();
-  g_status_dirty = true;
-}
-
-static void client_count_cb(const void *msgin) {
-  if (msgin == nullptr) return;
-  const auto &m = *static_cast<const std_msgs__msg__Int32 *>(msgin);
-  if (m.data <= 0) {
-    motor_rt_request_stop_all();
-    g_status_dirty = true;
-  }
+  neck_task_request_stop_all();
+  motor_bridge_status_sched_mark_dirty(&g_status_sched);
 }
 
 static void publish_motion(uint32_t now) {
-  if ((uint32_t)(now - g_motion_tick) < FIRMWARE_MOTOR_REPORT_PERIOD_MS) return;
+  if ((uint32_t)(now - g_motion_tick) < firmware_runtime_motion_report_period_ms()) return;
   g_motion_tick = now;
   const uint32_t capture_tick = millis();
   const size_t count = motor_rt_copy_motion_states(g_motion_snapshot, kMotorCapacity);
@@ -220,13 +211,13 @@ static void publish_motion(uint32_t now) {
     out.state_age_ms = in.state_age_ms;
     out.target_source = in.target_source;
   }
-  serial_transport_send_begin();
+  serial_transport_send_begin_sized(1200U);
   note_publish(rcl_publish(&g_motion_pub, &m, nullptr));
   serial_transport_send_end();
 }
 
-void motor_bridge_publish_event(const motor_control_event_t *event) {
-  if (event == nullptr || g_session_id == 0U || !ros_bridge_is_active()) return;
+bool motor_bridge_publish_event(const motor_control_event_t *event) {
+  if (event == nullptr || g_session_id == 0U || !ros_bridge_is_active()) return false;
   if (event->type == MOTOR_CONTROL_EVENT_CONFIG_RESULT) {
     param_bridge_on_config_result(event);
   }
@@ -242,9 +233,11 @@ void motor_bridge_publish_event(const motor_control_event_t *event) {
   g_event_msg.reason = event->reason;
   g_event_msg.request_id = event->request_id;
   g_event_msg.event_seq = event->seq;
-  serial_transport_send_begin();
-  note_publish(rcl_publish(&g_event_pub, &g_event_msg, nullptr));
+  serial_transport_send_begin_sized(256U);
+  const rcl_ret_t rc = rcl_publish(&g_event_pub, &g_event_msg, nullptr);
+  note_publish(rc);
   serial_transport_send_end();
+  return rc == RCL_RET_OK;
 }
 
 void motor_bridge_publish_motion_if_due(void) {
@@ -279,7 +272,7 @@ static void fill_state(void) {
   m.clock_valid = clock_health_map_sample(&clock, capture_tick, capture_tick, &epoch_ns);
   fill_epoch_stamp(&m.header.stamp, epoch_ns);
   bind_frame_id(m.header);
-  m.schema_version = can_bridge_msgs__msg__MotorSystemState__SCHEMA_VERSION;
+  m.schema_version = firmware_msgs__msg__MotorSystemState__SCHEMA_VERSION;
   m.session_id = g_session_id;
   m.snapshot_tick_ms = capture_tick;
   m.clock_sync_age_ms = clock.have_sync ? capture_tick - clock.sync_tick_ms : UINT32_MAX;
@@ -300,43 +293,37 @@ static void fill_state(void) {
   m.lease_valid = link.lease_valid;
 
   const size_t count = motor_rt_copy_statuses(g_status_snapshot, kMotorCapacity);
-  m.control_states.size = count <= kMotorCapacity ? count : kMotorCapacity;
-  m.statuses.size = m.control_states.size;
-  for (size_t i = 0U; i < m.control_states.size; ++i) {
+  m.motors.size = count <= kMotorCapacity ? count : kMotorCapacity;
+  for (size_t i = 0U; i < m.motors.size; ++i) {
     const auto &in = g_status_snapshot[i];
-    auto &cs = g_control_states[i];
-    cs.motor_id = in.motor_id;
-    cs.online = in.online;
-    cs.control_lifecycle = in.control_lifecycle;
-    cs.execution_state = in.execution_state;
-    cs.policy_enabled = in.policy_enabled;
-    cs.motion_enabled = in.motion_enabled;
-    cs.state_age_ms = in.state_age_ms;
-    cs.unified_fault_code = in.unified_fault_code;
-    cs.vendor_fault_code = in.vendor_fault_code;
-    cs.last_failure_reason = in.last_failure_reason;
-    cs.policy_generation = in.policy_generation;
-
-    auto &st = g_statuses[i];
-    st.motor_id = in.motor_id;
-    st.temperature = in.temperature_c;
-    st.current = in.current_a;
-    st.voltage = in.voltage_v;
-    st.drive_mode = in.drive_mode;
-    st.unified_fault_code = in.unified_fault_code;
-    st.vendor_fault_code = in.vendor_fault_code;
-    st.protection_flags = in.protection_flags;
-    st.limit_flags = in.limit_flags;
-    st.device_protect_known = in.device_protect_known;
-    st.device_protect_enabled = in.device_protect_enabled;
-    st.device_direction_known = in.device_direction_known;
-    st.device_direction = in.device_direction;
-    st.online = in.online;
-    st.lifecycle = in.lifecycle;
-    st.bus_index = in.bus_index;
+    auto &ms = g_motors[i];
+    ms.motor_id = in.motor_id;
+    ms.bus_index = in.bus_index;
+    ms.online = in.online;
+    ms.control_lifecycle = in.control_lifecycle;
+    ms.lifecycle = in.lifecycle;
+    ms.execution_state = in.execution_state;
+    ms.policy_enabled = in.policy_enabled;
+    ms.motion_enabled = in.motion_enabled;
+    ms.state_age_ms = in.state_age_ms;
+    ms.unified_fault_code = in.unified_fault_code;
+    ms.vendor_fault_code = in.vendor_fault_code;
+    ms.last_failure_reason = in.last_failure_reason;
+    ms.policy_generation = in.policy_generation;
+    ms.temperature = in.temperature_c;
+    ms.current = in.current_a;
+    ms.voltage = in.voltage_v;
+    ms.drive_mode = in.drive_mode;
+    ms.protection_flags = in.protection_flags;
+    ms.limit_flags = in.limit_flags;
+    ms.device_protect_known = in.device_protect_known;
+    ms.device_protect_enabled = in.device_protect_enabled;
+    ms.device_direction_known = in.device_direction_known;
+    ms.device_direction = in.device_direction;
   }
 
   param_bridge_fill_system_state(&m);
+  sensor_task_get_imu_status(&m.imu_ready, &m.imu_gyro_calibrated, m.imu_gyro_bias);
 
   motor_rt_diagnostics_t diagnostics = {};
   motor_rt_copy_diagnostics(&diagnostics);
@@ -350,15 +337,14 @@ static void fill_state(void) {
   d.event_dropped = diagnostics.kernel.event_dropped;
   d.tx_dropped = diagnostics.kernel.tx_dropped;
   d.p0_retry = diagnostics.kernel.p0_retry;
-  d.trajectory_accepted = 0U;
-  d.trajectory_rejected = 0U;
   d.policy_accepted = diagnostics.kernel.policy_accepted;
   d.policy_rejected = diagnostics.kernel.policy_rejected;
   d.mailbox_rejected_command = diagnostics.mailbox_rejected_command;
-  d.mailbox_rejected_trajectory = 0U;
   d.mailbox_rejected_policy = diagnostics.mailbox_rejected_policy;
   d.heap_free = diagnostics.heap_free;
   d.publish_fail = g_publish_fail + imu_bridge_publish_fail_count();
+  d.imu_publish_fail = imu_bridge_publish_fail_count();
+  d.motor_rt_overrun_count = diagnostics.rt_overrun_count;
   d.ring_drop.size = d.rx_hw_lost.size = d.tx_frame_count.size = kDiagnosticBusCount;
   for (size_t i = 0U; i < kDiagnosticBusCount; ++i) {
     g_ring_drop[i] = diagnostics.ring_drop[i];
@@ -383,11 +369,13 @@ static uint32_t status_fingerprint(void) {
   fingerprint_add(hash, m.lease_valid);
   fingerprint_add(hash, m.lease_active);
   fingerprint_add(hash, m.clock_valid);
-  fingerprint_add(hash, m.system_status.last_error);
-  fingerprint_add(hash, m.system_status.last_error_motor);
-  fingerprint_add(hash, m.control_states.size);
-  for (size_t i = 0U; i < m.control_states.size; ++i) {
-    const auto &cs = m.control_states.data[i];
+  fingerprint_add(hash, m.last_error);
+  fingerprint_add(hash, m.last_error_motor);
+  fingerprint_add(hash, m.imu_ready);
+  fingerprint_add(hash, m.imu_gyro_calibrated);
+  fingerprint_add(hash, m.motors.size);
+  for (size_t i = 0U; i < m.motors.size; ++i) {
+    const auto &cs = m.motors.data[i];
     fingerprint_add(hash, cs.motor_id);
     fingerprint_add(hash, cs.control_lifecycle);
     fingerprint_add(hash, cs.execution_state);
@@ -408,8 +396,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
   g_command_msg.header.frame_id.capacity = sizeof(g_cmd_frame_id);
   bind_sequence(g_command_msg.targets, g_command_targets);
   bind_sequence(g_motion_msg.states, g_motion_states);
-  bind_sequence(g_state_msg.control_states, g_control_states);
-  bind_sequence(g_state_msg.statuses, g_statuses);
+  bind_sequence(g_state_msg.motors, g_motors);
   bind_sequence(g_state_msg.diagnostics.ring_drop, g_ring_drop);
   bind_sequence(g_state_msg.diagnostics.rx_hw_lost, g_rx_lost);
   bind_sequence(g_state_msg.diagnostics.tx_frame_count, g_tx_count);
@@ -417,7 +404,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
   rcl_subscription_options_t sub_opts = rcl_subscription_get_default_options();
   sub_opts.qos = qos_stream();
   if (rcl_subscription_init(&g_command_sub, node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(can_bridge_msgs, msg, MotorCommandArray),
+      ROSIDL_GET_MSG_TYPE_SUPPORT(firmware_msgs, msg, MotorCommandArray),
       "/motor/command", &sub_opts) != RCL_RET_OK) {
     motor_bridge_destroy(node, executor); return false;
   }
@@ -431,17 +418,10 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
   }
   g_stop_up = true;
 
-  if (rcl_subscription_init(&g_client_sub, node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
-      "/client_count", &sub_opts) != RCL_RET_OK) {
-    motor_bridge_destroy(node, executor); return false;
-  }
-  g_client_up = true;
-
   rcl_publisher_options_t pub_opts = rcl_publisher_get_default_options();
   pub_opts.qos = qos_stream();
   if (rcl_publisher_init(&g_motion_pub, node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(can_bridge_msgs, msg, MotorMotionStateArray),
+      ROSIDL_GET_MSG_TYPE_SUPPORT(firmware_msgs, msg, MotorMotionStateArray),
       "/motor/motion", &pub_opts) != RCL_RET_OK) {
     motor_bridge_destroy(node, executor); return false;
   }
@@ -449,7 +429,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
 
   pub_opts.qos = qos_stream();
   if (rcl_publisher_init(&g_state_pub, node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(can_bridge_msgs, msg, MotorSystemState),
+      ROSIDL_GET_MSG_TYPE_SUPPORT(firmware_msgs, msg, MotorSystemState),
       "/motor/state", &pub_opts) != RCL_RET_OK) {
     motor_bridge_destroy(node, executor); return false;
   }
@@ -457,7 +437,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
 
   pub_opts.qos = qos_reliable(8);
   if (rcl_publisher_init(&g_event_pub, node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(can_bridge_msgs, msg, MotorEvent),
+      ROSIDL_GET_MSG_TYPE_SUPPORT(firmware_msgs, msg, MotorEvent),
       "/motor/events", &pub_opts) != RCL_RET_OK) {
     motor_bridge_destroy(node, executor); return false;
   }
@@ -474,11 +454,6 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
     motor_bridge_destroy(node, executor); return false;
   }
   g_stop_added = true;
-  if (rclc_executor_add_subscription(executor, &g_client_sub, &g_client_msg,
-      client_count_cb, ON_NEW_DATA) != RCL_RET_OK) {
-    motor_bridge_destroy(node, executor); return false;
-  }
-  g_client_added = true;
   return true;
 }
 
@@ -490,13 +465,11 @@ void motor_bridge_destroy(rcl_node_t *node, rclc_executor_t *executor) {
   if (executor != nullptr) {
     if (g_command_added) (void)rclc_executor_remove_subscription(executor, &g_command_sub);
     if (g_stop_added) (void)rclc_executor_remove_subscription(executor, &g_stop_sub);
-    if (g_client_added) (void)rclc_executor_remove_subscription(executor, &g_client_sub);
   }
-  g_command_added = g_stop_added = g_client_added = false;
+  g_command_added = g_stop_added = false;
   if (g_command_up) (void)rcl_subscription_fini(&g_command_sub, node);
   if (g_stop_up) (void)rcl_subscription_fini(&g_stop_sub, node);
-  if (g_client_up) (void)rcl_subscription_fini(&g_client_sub, node);
-  g_command_up = g_stop_up = g_client_up = false;
+  g_command_up = g_stop_up = false;
   if (g_motion_up) (void)rcl_publisher_fini(&g_motion_pub, node);
   if (g_state_up) (void)rcl_publisher_fini(&g_state_pub, node);
   if (g_event_up) (void)rcl_publisher_fini(&g_event_pub, node);
@@ -510,21 +483,22 @@ void motor_bridge_poll(void) {
   publish_events();
   param_bridge_poll();
   publish_motion(millis());
+  const uint32_t status_period_ms = firmware_runtime_status_report_period_ms();
+  if (!motor_bridge_status_sched_should_sample(
+          &g_status_sched, now, status_period_ms, kStatusMinIntervalMs)) {
+    return;
+  }
   fill_state();
   const uint32_t fingerprint = status_fingerprint();
-  if (!g_have_sent_status || fingerprint != g_sent_status_fingerprint) g_status_dirty = true;
-  const bool periodic_due = (uint32_t)(now - g_status_tick) >= FIRMWARE_STATUS_REPORT_PERIOD_MS;
-  const bool change_due = g_status_dirty && (uint32_t)(now - g_status_tick) >= kStatusMinIntervalMs;
-  if (!periodic_due && !change_due) return;
-  g_status_tick = now;
+  if (!motor_bridge_status_sched_should_publish(
+          &g_status_sched, now, status_period_ms, fingerprint)) {
+    return;
+  }
   g_state_msg.sequence = ++g_status_sequence;
-  serial_transport_send_begin();
+  serial_transport_send_begin_sized(3200U);
   const rcl_ret_t rc = rcl_publish(&g_state_pub, &g_state_msg, nullptr);
   serial_transport_send_end();
   note_publish(rc);
-  if (rc == RCL_RET_OK) {
-    g_sent_status_fingerprint = fingerprint;
-    g_have_sent_status = true;
-    g_status_dirty = false;
-  }
+  motor_bridge_status_sched_on_published(
+      &g_status_sched, now, fingerprint, rc == RCL_RET_OK);
 }

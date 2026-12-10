@@ -15,9 +15,9 @@
 
 #include <unistd.h>
 
-#include "can_bridge_msgs/msg/motor_command_array.hpp"
-#include "can_bridge_msgs/msg/motor_motion_state_array.hpp"
-#include "can_bridge_msgs/msg/motor_system_state.hpp"
+#include "firmware_msgs/msg/motor_command_array.hpp"
+#include "firmware_msgs/msg/motor_motion_state_array.hpp"
+#include "firmware_msgs/msg/motor_system_state.hpp"
 #include "motor_hardware_interface/micro_ros_system.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp/parameter_client.hpp"
@@ -25,9 +25,9 @@
 #include "std_msgs/msg/empty.hpp"
 
 namespace {
-using M = can_bridge_msgs::msg::MotorMotionStateArray;
-using C = can_bridge_msgs::msg::MotorSystemState;
-using Q = can_bridge_msgs::msg::MotorCommandArray;
+using M = firmware_msgs::msg::MotorMotionStateArray;
+using C = firmware_msgs::msg::MotorSystemState;
+using Q = firmware_msgs::msg::MotorCommandArray;
 using CallbackReturn = hardware_interface::CallbackReturn;
 using namespace std::chrono_literals;
 
@@ -170,13 +170,13 @@ protected:
     for (const auto &[id, position, velocity, effort] :
          std::vector<std::tuple<uint16_t, float, float, float>>{
            {8, 0.2f, 0.3f, 0.4f}, {9, -0.2f, -0.3f, -0.4f}}) {
-      can_bridge_msgs::msg::MotorMotionStateTarget state;
+      firmware_msgs::msg::MotorMotionStateTarget state;
       state.motor_id = id;
       state.position = position;
       state.velocity = velocity;
       state.effort = effort;
       state.state_age_ms = age;
-      state.target_source = can_bridge_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
+      state.target_source = firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
       message.states.push_back(state);
     }
     return message;
@@ -189,7 +189,7 @@ protected:
   C control_message(
     uint64_t session = 1, bool armed = true, uint32_t age = 0, bool complete = true,
     bool motion_enabled = true,
-    uint8_t execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND,
+    uint8_t execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND,
     uint16_t last_failure_reason = 0) {
     C message;
     message.schema_version = C::SCHEMA_VERSION;
@@ -201,10 +201,10 @@ protected:
       if (!complete && id == 9) {
         continue;
       }
-      can_bridge_msgs::msg::MotorControlState state;
+      firmware_msgs::msg::MotorState state;
       state.motor_id = id;
       state.online = true;
-      state.control_lifecycle = can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE;
+      state.control_lifecycle = firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE;
       state.execution_state = execution_state;
       state.policy_enabled = armed;
       state.motion_enabled = motion_enabled;
@@ -213,7 +213,7 @@ protected:
       state.vendor_fault_code = 0;
       state.last_failure_reason = last_failure_reason;
       state.policy_generation = 1;
-      message.control_states.push_back(state);
+      message.motors.push_back(state);
     }
     return message;
   }
@@ -221,7 +221,7 @@ protected:
   void publish_control(
     uint64_t session = 1, bool armed = true, uint32_t age = 0, bool complete = true,
     bool motion_enabled = true,
-    uint8_t execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND,
+    uint8_t execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND,
     uint16_t last_failure_reason = 0) {
     control_pub_->publish(control_message(session, armed, age, complete, motion_enabled,
                                           execution_state, last_failure_reason));
@@ -329,9 +329,9 @@ TEST_F(MicroRosSystemTest, PartialPolicyCommandsOnlyEnabledMotorInCoupledGroup) 
   activate(*system, false);
   start_writer(*system);
   auto control = control_message();
-  control.control_states[1].policy_enabled = false;
-  control.control_states[1].control_lifecycle =
-    can_bridge_msgs::msg::MotorControlState::LIFECYCLE_INACTIVE;
+  control.motors[1].policy_enabled = false;
+  control.motors[1].control_lifecycle =
+    firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
   control_pub_->publish(control);
   publish_motion();
   std::this_thread::sleep_for(5ms);
@@ -429,7 +429,7 @@ TEST_F(MicroRosSystemTest, HistoricalFailureDoesNotOverrideCurrentActivePermissi
   arm(*system);
   publish_motion();
   publish_control(1, true, 0, true, true,
-    can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND, 9);
+    firmware_msgs::msg::MotorState::EXECUTION_COMMAND, 9);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
   ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
@@ -445,7 +445,7 @@ TEST_F(MicroRosSystemTest, UnarmedCurrentFaultCannotResumePendingCommand) {
   interfaces[0].set_value(0.8);
   publish_motion();
   auto fault = control_message(1, false);
-  fault.control_states[0].unified_fault_code = 1;
+  fault.motors[0].unified_fault_code = 1;
   control_pub_->publish(fault);
   std::this_thread::sleep_for(10ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
@@ -515,7 +515,7 @@ TEST_F(MicroRosSystemTest, ActivationRejectsPresentDeviceFault) {
   std::thread feedback([&] {
     while (!stop.load()) {
       auto control = control_message(1, false);
-      control.control_states[0].vendor_fault_code = 2;
+      control.motors[0].vendor_fault_code = 2;
       control_pub_->publish(control);
       publish_motion();
       std::this_thread::sleep_for(2ms);
@@ -535,17 +535,17 @@ TEST_F(MicroRosSystemTest, AggregatedFeedbackControlsOnlyConfiguredDevices) {
   std::thread feedback([&] {
     while (!stop.load()) {
       auto control = control_message();
-      can_bridge_msgs::msg::MotorControlState unrelated_control;
+      firmware_msgs::msg::MotorState unrelated_control;
       unrelated_control.motor_id = 10;
       unrelated_control.vendor_fault_code = 1;
-      control.control_states.push_back(unrelated_control);
+      control.motors.push_back(unrelated_control);
       control_pub_->publish(control);
       auto motion = motion_message();
-      can_bridge_msgs::msg::MotorMotionStateTarget unrelated_motion;
+      firmware_msgs::msg::MotorMotionStateTarget unrelated_motion;
       unrelated_motion.motor_id = 10;
       unrelated_motion.position = std::numeric_limits<float>::quiet_NaN();
       unrelated_motion.state_age_ms = std::numeric_limits<uint32_t>::max();
-      unrelated_motion.target_source = unrelated_motion.TARGET_SOURCE_TRAJECTORY;
+      unrelated_motion.target_source = 2;
       motion.states.push_back(unrelated_motion);
       motion_pub_->publish(motion);
       std::this_thread::sleep_for(2ms);
@@ -591,7 +591,7 @@ TEST_F(MicroRosSystemTest, ActivationCannotSucceedAfterRejectedStartupFrame) {
       publish_control(1, false);
       auto motion = motion_message();
       if (std::chrono::steady_clock::now() < healthy_at) {
-        motion.states[0].target_source = motion.states[0].TARGET_SOURCE_TRAJECTORY;
+        motion.states[0].target_source = 2;
       }
       motion_pub_->publish(motion);
       std::this_thread::sleep_for(2ms);
@@ -778,7 +778,7 @@ TEST_F(MicroRosSystemTest, EnablingAfterFirstTargetDoesNotRevokeAuthority) {
   for (int cycle = 0; cycle < 5; ++cycle) {
     publish_motion();
     publish_control(1, true, 0, true, false,
-                    can_bridge_msgs::msg::MotorControlState::EXECUTION_ENABLING);
+                    firmware_msgs::msg::MotorState::EXECUTION_ENABLING);
     std::this_thread::sleep_for(10ms);
     ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
               hardware_interface::return_type::OK);
@@ -797,7 +797,7 @@ TEST_F(MicroRosSystemTest, EnablingAfterFirstTargetDoesNotRevokeAuthority) {
 
   for (int cycle = 0; cycle < 5; ++cycle) {
     publish_control(1, true, 0, true, false,
-                    can_bridge_msgs::msg::MotorControlState::EXECUTION_ENABLING);
+                    firmware_msgs::msg::MotorState::EXECUTION_ENABLING);
     std::this_thread::sleep_for(10ms);
     EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
               hardware_interface::return_type::OK);
@@ -1602,8 +1602,8 @@ TEST_F(MicroRosSystemTest, TransientSoftStopWhileActiveDoesNotLatchError) {
             hardware_interface::return_type::OK);
   publish_motion();
   publish_control(1, true, 1,
-                  can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE,
-                  can_bridge_msgs::msg::MotorControlState::EXECUTION_SOFT_STOP);
+                  firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE,
+                  firmware_msgs::msg::MotorState::EXECUTION_SOFT_STOP);
   std::this_thread::sleep_for(10ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
@@ -1645,22 +1645,22 @@ TEST_F(MicroRosSystemTest, EffortOnlyHoldsCoupledGroupPositionWhileDisabledTrack
 
   // If motor 8 is disabled (policy_enabled=false), coupled hold tracks measured pose so re-enabling won't jump.
   {
-    can_bridge_msgs::msg::MotorSystemState control;
+    firmware_msgs::msg::MotorSystemState control;
     control.header.stamp = ns_to_stamp(stamp());
-    control.schema_version = can_bridge_msgs::msg::MotorSystemState::SCHEMA_VERSION;
+    control.schema_version = firmware_msgs::msg::MotorSystemState::SCHEMA_VERSION;
     control.session_id = 1;
     control.sequence = ++control_seq_;
     control.clock_valid = true;
     for (const uint16_t id : {8, 9}) {
-      can_bridge_msgs::msg::MotorControlState s;
+      firmware_msgs::msg::MotorState s;
       s.motor_id = id;
       s.online = true;
       s.policy_enabled = (id == 9);
       s.control_lifecycle = id == 9
-        ? can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE
-        : can_bridge_msgs::msg::MotorControlState::LIFECYCLE_INACTIVE;
-      s.execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_IDLE;
-      control.control_states.push_back(s);
+        ? firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE
+        : firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
+      s.execution_state = firmware_msgs::msg::MotorState::EXECUTION_IDLE;
+      control.motors.push_back(s);
     }
     control_pub_->publish(control);
   }
@@ -1737,25 +1737,25 @@ TEST_F(MicroRosSystemTest, EffortOnlyHoldsGravityExcludedDirectMotorWhileEnabled
 
   // When motor 8 is disabled (policy_enabled=false), it tracks measured pose so re-enabling won't jump.
   {
-    can_bridge_msgs::msg::MotorSystemState control;
+    firmware_msgs::msg::MotorSystemState control;
     control.header.stamp = ns_to_stamp(stamp());
-    control.schema_version = can_bridge_msgs::msg::MotorSystemState::SCHEMA_VERSION;
+    control.schema_version = firmware_msgs::msg::MotorSystemState::SCHEMA_VERSION;
     control.session_id = 1;
     control.sequence = ++control_seq_;
     control.clock_valid = true;
     for (const uint16_t id : {8, 9}) {
-      can_bridge_msgs::msg::MotorControlState s;
+      firmware_msgs::msg::MotorState s;
       s.motor_id = id;
       s.online = true;
       s.policy_enabled = (id == 9);
       s.control_lifecycle = id == 9
-        ? can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE
-        : can_bridge_msgs::msg::MotorControlState::LIFECYCLE_INACTIVE;
-      s.execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND;
+        ? firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE
+        : firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
+      s.execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND;
       s.motion_enabled = true;
       s.state_age_ms = 0;
       s.policy_generation = 1;
-      control.control_states.push_back(s);
+      control.motors.push_back(s);
     }
     control_pub_->publish(control);
   }
@@ -1819,13 +1819,13 @@ TEST_F(MicroRosSystemTest, IdleUnsolvableCoupledGroupPreservesOtherJointsAndGate
     msg.header.stamp = ns_to_stamp(stamp());
     msg.seq = ++motion_seq_;
     for (const auto &[id, pos] : std::vector<std::pair<uint16_t, float>>{{8, 0.0f}, {9, b_pos}, {1, c_pos}}) {
-      can_bridge_msgs::msg::MotorMotionStateTarget st;
+      firmware_msgs::msg::MotorMotionStateTarget st;
       st.motor_id = id;
       st.position = pos;
       st.velocity = 0.0f;
       st.effort = 0.0f;
       st.state_age_ms = 0U;
-      st.target_source = can_bridge_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
+      st.target_source = firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
       msg.states.push_back(st);
     }
     motion_pub_->publish(msg);
@@ -1833,9 +1833,9 @@ TEST_F(MicroRosSystemTest, IdleUnsolvableCoupledGroupPreservesOtherJointsAndGate
 
   auto publish_ctrl_3 = [&]() {
     auto ctrl = control_message(1, false);
-    auto extra = ctrl.control_states.front();
+    auto extra = ctrl.motors.front();
     extra.motor_id = 1;
-    ctrl.control_states.push_back(extra);
+    ctrl.motors.push_back(extra);
     control_pub_->publish(ctrl);
   };
 

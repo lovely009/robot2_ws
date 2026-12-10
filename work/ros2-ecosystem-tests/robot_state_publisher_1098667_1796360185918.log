@@ -1,4 +1,0 @@
-[INFO] [1796360185.934484791] [ecosystem_trajectory.robot_state_publisher]: got segment base_link
-[INFO] [1796360185.934625125] [ecosystem_trajectory.robot_state_publisher]: got segment mock_link1
-[INFO] [1796360185.934632660] [ecosystem_trajectory.robot_state_publisher]: got segment mock_link2
-[INFO] [1796360187.850967377] [rclcpp]: signal_handler(SIGINT/SIGTERM)

@@ -25,9 +25,13 @@ static inline void agent_liveness_received(agent_liveness_t *state, uint32_t now
   state->received_ms = now;
   state->failures = 0U;
 }
+static inline bool agent_liveness_probe_due_period(
+    const agent_liveness_t *state, uint32_t now, uint32_t period_ms) {
+  return (uint32_t)(now - state->received_ms) >= period_ms &&
+      (uint32_t)(now - state->probed_ms) >= period_ms;
+}
 static inline bool agent_liveness_probe_due(const agent_liveness_t *state, uint32_t now) {
-  return (uint32_t)(now - state->received_ms) >= AGENT_PING_PERIOD_MS &&
-      (uint32_t)(now - state->probed_ms) >= AGENT_PING_PERIOD_MS;
+  return agent_liveness_probe_due_period(state, now, AGENT_PING_PERIOD_MS);
 }
 static inline bool agent_liveness_probe_result(agent_liveness_t *state,
     uint32_t now, bool success) {

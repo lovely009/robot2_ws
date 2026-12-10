@@ -6,7 +6,9 @@ import sys
 import pytest
 
 TOOLS = Path(__file__).parents[3] / 'ros2_ws/src/micro_ros_agent/tools'
+ROBOT_SIM_TOOLS = Path(__file__).parents[3] / 'ros2_ws/src/robot_sim/tools'
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROBOT_SIM_TOOLS))
 
 
 def load_routes():
@@ -842,8 +844,8 @@ def test_gazebo_bridge_joint_states_uses_best_effort_depth_1_and_drains_executor
     fake_sensor.JointState = object
     fake_std = types.ModuleType('std_msgs.msg')
     fake_std.Float64MultiArray = object
-    fake_can = types.ModuleType('can_bridge_msgs.msg')
-    fake_can.MotorStatusArray = object
+    fake_fw = types.ModuleType('firmware_msgs.msg')
+    fake_fw.MotorSystemState = object
 
     for name, mod in (
         ('rclpy', fake_rclpy),
@@ -854,8 +856,8 @@ def test_gazebo_bridge_joint_states_uses_best_effort_depth_1_and_drains_executor
         ('sensor_msgs.msg', fake_sensor),
         ('std_msgs', types.ModuleType('std_msgs')),
         ('std_msgs.msg', fake_std),
-        ('can_bridge_msgs', types.ModuleType('can_bridge_msgs')),
-        ('can_bridge_msgs.msg', fake_can),
+        ('firmware_msgs', types.ModuleType('firmware_msgs')),
+        ('firmware_msgs.msg', fake_fw),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 

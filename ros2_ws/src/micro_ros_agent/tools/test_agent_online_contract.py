@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Schema 6 原生桥接静态契约；无需 ROS 环境，不替代 MCU 编译或台架验证。"""
+"""Schema 8 原生桥接静态契约；无需 ROS 环境，不替代 MCU 编译或台架验证。"""
 import re
 import unittest
 from pathlib import Path
@@ -8,19 +8,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 FW = ROOT / "micro_ros_firmware"
 EXPECTED_TOPICS = {
-    "/motor/command": ("subscription", "can_bridge_msgs", "MotorCommandArray"),
+    "/motor/command": ("subscription", "firmware_msgs", "MotorCommandArray"),
     "/control/stop": ("subscription", "std_msgs", "Empty"),
-    "/client_count": ("subscription", "std_msgs", "Int32"),
-    "/motor/motion": ("publisher", "can_bridge_msgs", "MotorMotionStateArray"),
-    "/motor/state": ("publisher", "can_bridge_msgs", "MotorSystemState"),
-    "/motor/events": ("publisher", "can_bridge_msgs", "MotorEvent"),
+    "/motor/motion": ("publisher", "firmware_msgs", "MotorMotionStateArray"),
+    "/motor/state": ("publisher", "firmware_msgs", "MotorSystemState"),
+    "/motor/events": ("publisher", "firmware_msgs", "MotorEvent"),
     "/imu/data": ("publisher", "sensor_msgs", "Imu"),
     "/imu/temp_raw": ("publisher", "sensor_msgs", "Temperature"),
 }
 EXPECTED_SERVICES = {
-    "/motor/submit_policy": ("can_bridge_msgs", "SubmitPolicy"),
-    "/motor/execute_config": ("can_bridge_msgs", "ExecuteConfig"),
-    "/motor/get_device_info": ("can_bridge_msgs", "GetDeviceInfo"),
+    "/motor/submit_policy": ("firmware_msgs", "SubmitPolicy"),
+    "/motor/execute_config": ("firmware_msgs", "ExecuteConfig"),
+    "/motor/get_device_info": ("firmware_msgs", "GetDeviceInfo"),
 }
 
 FW_SOURCES = {
@@ -73,7 +72,7 @@ class AgentOnlineContract(unittest.TestCase):
         self.assertIn("g_temp_msg.variance = 0", text)
         self.assertIn("sensor_task_get_temperature(", text)
         self.assertIn("metadata.sequence != g_temp_sequence", text)
-        self.assertIn("1000U / FIRMWARE_TEMPERATURE_REPORT_HZ", text)
+        self.assertIn("firmware_runtime_temperature_report_period_ms()", text)
         self.assertIn("g_temp_tick = now", text)
 
 

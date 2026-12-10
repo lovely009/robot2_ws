@@ -4,14 +4,15 @@
 
 | 数据或任务 | 频率 | 配置 |
 | --- | --- | --- |
-| 主机周期目标 | 50 Hz | ros2_control 控制器 |
-| MCU 运动反馈 | 50 Hz | `FIRMWARE_MOTOR_REPORT_HZ` |
+| 主机周期目标 | 200 Hz | ros2_control 控制器 |
+| MCU 运动反馈 | 200 Hz（可调 10–200 Hz） | `FIRMWARE_MOTOR_REPORT_HZ` |
 | MCU 状态反馈 | 10 Hz | `FIRMWARE_STATUS_REPORT_HZ` |
-| MCU 电机执行 | 200 Hz | `FIRMWARE_MOTOR_COMMAND_HZ` |
-| IMU | 100 Hz | `FIRMWARE_IMU_REPORT_HZ` |
+| MCU 电机执行 | 500 Hz | `FIRMWARE_MOTOR_COMMAND_HZ` |
+| CERB `0x080` SYNC | 按总线动态（0 / 50 / max(50, 上行) Hz） | `FIRMWARE_MOTOR_SYNC_HZ` / `motor_control_bus_sync_mode` |
+| IMU | 200 Hz（BMI088 400 Hz DRDY / ±6g，上电自动静置零偏标定） | `FIRMWARE_IMU_REPORT_HZ` |
 | 温度 | 2 Hz | `FIRMWARE_TEMPERATURE_REPORT_HZ` |
 
-固件频率定义在 `micro_ros_firmware/include/firmware_config.h`。micro-ROS 任务管理会话与 USB，电机实时任务管理 CAN、周期执行和本地保护。
+固件频率定义在 `micro_ros_firmware/include/firmware_config.h`。micro-ROS 任务管理会话与 USB，电机实时任务管理 CAN、周期执行和本地保护。CERB 总线在全控且反馈新鲜（≤ 20 ms）时停发 `0x080` SYNC，直接消费控制帧触发的 `0x300+node` 反馈；有未控电机或任一受控轴反馈龄 > 20 ms 时切回 50 Hz 兜底；全空闲总线按 `max(50 Hz, motion_report_hz)`（最高 200 Hz）发送。
 
 ## 会话与时钟
 
@@ -48,7 +49,7 @@ CAN SYNC 的接收线程时间戳随反馈窗口保存，降载兜底窗口标�
 
 ## 消息与发送
 
-当前 Agent 协议为 schema 4，主机消息、Agent 和 MCU 必须配套构建。
+当前通信协议为 `firmware_msgs` Schema 8，主机消息、Agent 和 MCU 必须配套构建。`MotorSystemState` 包含 `imu_ready`、`imu_gyro_calibrated`、`imu_gyro_bias` 与 `diagnostics.imu_publish_fail` / `diagnostics.motor_rt_overrun_count`；CERB 电机固件侧默认启用 80 °C 绕组软件过温保护（低于驱动板硬件阈值提前介入）。
 
 SNAPSHOT 可携带已有授权的续租信息，新授权由 AUTHORITY 握手建立。连续发送有效目标时，主机省略独立保活。空闲时继续按授权期限保活。
 
@@ -58,6 +59,6 @@ SNAPSHOT 可携带已有授权的续租信息，新授权由 AUTHORITY 握手建
 
 ## 验证
 
-相关测试位于 `micro_ros_firmware/test/host`、`ros2_ws/src/micro_ros_bridge/test` 和 `ros2_ws/src/web_host/frontend/test`。
+相关测试位于 `micro_ros_firmware/test/host`、`ros2_ws/src/motor_hardware_interface/test` 和 `ros2_ws/src/web_host/frontend/test`。
 
 台架测量需记录 USB/CAN 延迟、调度抖动、断流停止和重连后的实际状态。已有时钟测量见[2026-11-02 报告](../outputs/2026-11-02-clock-sync/report.md)，报告中的频率对应当时固件。

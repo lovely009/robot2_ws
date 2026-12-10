@@ -3,7 +3,7 @@ vi.hoisted(() => {
   (globalThis as any).location ??= { search: "", protocol: "http:", host: "localhost:8080" };
 });
 import { setActivePinia } from "pinia";
-import { BffClient } from "../src/api/bff_client";
+import { BffClient, BffHttpError, bffClient } from "../src/api/bff_client";
 import { pinia } from "../src/stores";
 import { useLeaseStore } from "../src/stores/lease";
 import { useDiagnosticsStore } from "../src/stores/diagnostics";
@@ -61,19 +61,16 @@ describe("BffClient and Pinia stores", () => {
     ros.setBffObserver({
       onConfigure: (cfg) => leaseStore.configureTransport(cfg),
     });
-    ros.configureControl({ control_mode: "readonly", transport: "bff", pin_required: true });
-    expect(leaseStore.isBff).toBe(true);
+    ros.configureControl({ control_mode: "readonly", pin_required: true });
     expect(leaseStore.pinRequired).toBe(true);
 
     ros.setConn(true, "已连接 (BFF)");
-    expect(ros.ensurePublisher("jointTarget")).toBeNull();
-    expect(ros.ensurePublisher("simJointTarget")).toBeNull();
     expect(ros.pub("stop", {})).toBe(true);
     expect(ros.pub("jointTarget", { name: ["j1"], position: [0.1] })).toBe(false);
     expect(fetchMock).toHaveBeenCalledWith("/api/control/stop", expect.anything());
   });
 
-  it("refreshes diagnostics and recordings through useDiagnosticsStore", async () => {
+  it("refreshes diagnostics through useDiagnosticsStore", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (String(url) === "/api/diagnostics") {
         return new Response(JSON.stringify({
@@ -84,21 +81,39 @@ describe("BffClient and Pinia stores", () => {
           active_controllers: 1,
           ws_broadcast_hz: 30,
           topics: {},
-          recording_active: false,
         }), { status: 200 });
       }
-      return new Response(JSON.stringify({
-        recordings: [{ name: "rec_1", storage_format: "mcap", size_bytes: 1024, duration_s: 1.5, message_count: 42, topics: ["/joint_states"], created_at_ms: 100 }],
-        status: { active: false, storage_format: "mcap" },
-      }), { status: 200 });
+      throw new Error(`unexpected fetch ${url}`);
     }));
 
     const diag = useDiagnosticsStore(pinia);
     await diag.refreshDiagnostics();
-    await diag.refreshRecordings();
     expect(diag.snapshot?.ros_connected).toBe(true);
-    expect(diag.recordings).toHaveLength(1);
-    expect(diag.recordings[0]!.name).toBe("rec_1");
+    expect(diag.error).toBe("");
+  });
+
+  it("maps /bench/get_unit_log unit_name field to /api/bench/unit-log", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      text: async () => JSON.stringify({
+        ok: true,
+        service: "/bench/get_unit_log",
+        result: { ok: true, error: "", text: "hello" },
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new BffClient("client-log");
+    const res = await client.callDomainService("/bench/get_unit_log", {
+      unit_name: "bench-simulation.service",
+      lines: 20,
+    });
+    expect(res.text).toBe("hello");
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/bench/unit-log");
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({
+      unit: "bench-simulation.service",
+      lines: 20,
+    });
   });
 
   it("forwards header.frame_id and header.stamp on publishTrajectory", async () => {
@@ -151,5 +166,182 @@ describe("BffClient and Pinia stores", () => {
       time_from_start_ms: 2518,
       time_from_start_ns: 2_518_160_000,
     }]);
+  });
+
+  it("clears token and invokes onLeaseLost when pong reports lease_ok=false", () => {
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      readyState = 1;
+      private listeners = new Map<string, ((event: any) => void)[]>();
+      send = vi.fn();
+      close = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(type: string, cb: (event: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emitMessage(payload: unknown) {
+        for (const cb of this.listeners.get("message") ?? []) {
+          cb({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+
+    const onLeaseLost = vi.fn();
+    const client = new BffClient("c-pong");
+    client.setToken("tok-live");
+    client.connect({ onLeaseLost });
+
+    const sock = sockets[0]!;
+    sock.emitMessage({ op: "pong", client_ts_ms: Date.now(), lease_ok: true });
+    expect(client.getToken()).toBe("tok-live");
+    expect(onLeaseLost).not.toHaveBeenCalled();
+
+    sock.emitMessage({ op: "pong", client_ts_ms: Date.now(), lease_ok: false });
+    expect(client.getToken()).toBeNull();
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+
+    sock.emitMessage({ op: "pong", client_ts_ms: Date.now(), lease_ok: false });
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+
+    client.disconnect();
+  });
+
+  it("clears useLeaseStore ownership and allows tryAutoAcquire recovery on pong lease_ok=false", async () => {
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      readyState = 1;
+      private listeners = new Map<string, ((event: any) => void)[]>();
+      send = vi.fn();
+      close = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(type: string, cb: (event: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emitMessage(payload: unknown) {
+        for (const cb of this.listeners.get("message") ?? []) {
+          cb({ data: JSON.stringify(payload) });
+        }
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+
+    let acquireCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url) === "/api/control/lease/acquire") {
+        acquireCount += 1;
+        return new Response(JSON.stringify({
+          lease: {
+            owner_id: bffClient.clientId,
+            owner_label: bffClient.clientId,
+            active_controllers: 1,
+            connected_clients: 1,
+            pin_required: false,
+            epoch: acquireCount,
+          },
+          token: `tok-${acquireCount}`,
+          preempted_previous: false,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    const leaseStore = useLeaseStore(pinia);
+    ros.setBffObserver({
+      onLease: (leaseState) => leaseStore.applyLeaseState(leaseState),
+      onLeaseLost: () => leaseStore.handleLeaseLost(),
+    });
+    ros.connect();
+
+    await leaseStore.acquire();
+    expect(leaseStore.isOwner).toBe(true);
+    expect(leaseStore.token).toBe("tok-1");
+    expect(bffClient.getToken()).toBe("tok-1");
+
+    const sock = sockets[0]!;
+    sock.emitMessage({ op: "pong", client_ts_ms: Date.now(), lease_ok: false });
+
+    expect(bffClient.getToken()).toBeNull();
+    expect(leaseStore.token).toBeNull();
+    expect(leaseStore.lease?.owner_id).toBeNull();
+    expect(leaseStore.isOwner).toBe(false);
+
+    // Simulate active_controllers returning to 0 so tryAutoAcquire can recover
+    leaseStore.applyLeaseState({
+      owner_id: null,
+      owner_label: null,
+      active_controllers: 0,
+      connected_clients: 1,
+      pin_required: false,
+      epoch: 1,
+    });
+    await leaseStore.tryAutoAcquire("bench");
+    expect(leaseStore.isOwner).toBe(true);
+    expect(leaseStore.token).toBe("tok-2");
+    expect(bffClient.getToken()).toBe("tok-2");
+
+    ros.disconnect();
+    ros.setBffObserver(null);
+  });
+
+  it("exposes typed catalog, motion, and action helpers with X-Client-Id and 409 payload", async () => {
+    const calls: { url: string; headers: Record<string, string>; body?: string }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({
+        url: String(url),
+        headers: (init.headers || {}) as Record<string, string>,
+        body: init.body ? String(init.body) : undefined,
+      });
+      if (String(url) === "/api/runtime") {
+        return new Response(JSON.stringify({ control_mode: "bench", robot_model: "arm", transport: "bff", pin_required: false }), { status: 200 });
+      }
+      if (String(url) === "/api/models") {
+        return new Response(JSON.stringify({ models: ["arm", "full_body_robot"] }), { status: 200 });
+      }
+      if (String(url) === "/api/motor-specs") {
+        return new Response(JSON.stringify({ motor_types: { r58: { kt: 1.0 } } }), { status: 200 });
+      }
+      if (String(url) === "/api/actions") {
+        return new Response(JSON.stringify({ detail: { error: "同名动作已存在", exists: true } }), { status: 409 });
+      }
+      if (String(url) === "/api/motion/jobs") {
+        return new Response(JSON.stringify({ id: "job-1", state: "running", progress: 10 }), { status: 202 });
+      }
+      if (String(url) === "/api/motion/live/vdmocap") {
+        return new Response("", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }));
+
+    const client = new BffClient("c-api");
+    expect((await client.getRuntime()).robot_model).toBe("arm");
+    expect((await client.getModels()).models).toEqual(["arm", "full_body_robot"]);
+    expect((await client.getMotorSpecs()).motor_types).toEqual({ r58: { kt: 1.0 } });
+
+    await expect(client.saveAction({ name: "a.json", text: "{}", overwrite: false }))
+      .rejects.toMatchObject({
+        name: "BffHttpError",
+        status: 409,
+        payload: { detail: { error: "同名动作已存在", exists: true } },
+      });
+
+    const job = await client.createMotionJob({ model: "arm", bvh_source: "clip.bvh" });
+    expect(job.id).toBe("job-1");
+    expect(calls[4]!.headers["X-Client-Id"]).toBe("c-api");
+
+    const streamResp = await client.openLiveVdmocapStream({ model: "arm" });
+    expect(streamResp.ok).toBe(true);
+    expect(calls[5]!.headers["X-Client-Id"]).toBe("c-api");
+    expect(calls[5]!.headers["Content-Type"]).toBe("application/json");
   });
 });

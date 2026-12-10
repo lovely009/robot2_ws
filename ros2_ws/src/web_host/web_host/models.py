@@ -1,6 +1,7 @@
 """模型目录、传动元数据与电机型号库的只读文件接口。"""
 
 import importlib
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -30,7 +31,9 @@ def enumerate_arm_models(root=None):
     return sorted(
         entry.name
         for entry in models_root.iterdir()
-        if entry.is_dir() and (entry / "urdf" / f"{entry.name}.urdf").is_file()
+        if entry.is_dir()
+        and not (entry / "COLCON_IGNORE").exists()
+        and (entry / "urdf" / f"{entry.name}.urdf").is_file()
     )
 
 
@@ -74,10 +77,22 @@ def model_transmissions(model, root=None):
             raise ValueError(f"gravity_excluded_motor_ids 包含无效电机 ID: {item!r}")
         gravity_excluded_ids.add(item)
     policy_defaults = {}
+    neck_servo_map = {}
     for name, motor in hardware.get("motors", {}).items():
         command = motor.get("command", {})
         if name in ids and all(key in command for key in ("kp", "kd")):
-            policy_defaults[int(ids[name])] = {key: float(command[key]) for key in ("kp", "kd")}
+            entry = {key: float(command[key]) for key in ("kp", "kd")}
+            raw_spring = command.get("max_spring_torque_nm")
+            if (isinstance(raw_spring, (int, float))
+                    and not isinstance(raw_spring, bool)
+                    and math.isfinite(raw_spring) and raw_spring >= 0):
+                entry["max_spring_torque_nm"] = float(raw_spring)
+            policy_defaults[int(ids[name])] = entry
+        if name in ids and isinstance(motor, dict) and motor.get("neck_servo_id") is not None:
+            raw_sid = motor.get("neck_servo_id")
+            if type(raw_sid) is not int or not 1 <= raw_sid <= 8:
+                raise ValueError(f"电机 {name!r} 的 neck_servo_id 无效: {raw_sid!r}")
+            neck_servo_map[int(ids[name])] = int(raw_sid)
     encoded = []
     for group in groups:
         motors = []
@@ -141,6 +156,8 @@ def model_transmissions(model, root=None):
         "gravity_excluded_motor_ids": gravity_excluded_motor_ids,
         "groups": encoded,
         "direct_joints": dict(sorted(direct.items())),
+        "neck_motor_ids": sorted(neck_servo_map.keys()),
+        "neck_servo_map": dict(sorted(neck_servo_map.items())),
     }
 
 
@@ -193,7 +210,8 @@ def _topology_metadata(model, directory, topology):
     return {'model': model, 'driver_file': '', 'topology_file': str(topology),
             'mapping_kind': 'topology', 'hardware_ready': False,
             'hardware_block_reason': '电机映射已加载；传动方向、零位及差动参数待标定，真机控制未开放',
-            'groups': groups, 'direct_joints': {}, 'policy_defaults': {}}
+            'groups': groups, 'direct_joints': {}, 'policy_defaults': {},
+            'neck_motor_ids': [], 'neck_servo_map': {}}
 
 
 def has_joint_mapping_source(model, root=None):
@@ -228,21 +246,53 @@ def simulation_model_joints(model, root=None):
 
 
 def _joints_from_driver_config(config):
-    """一路：驱动配置里每个电机同时带 `id:` 与 `joint:`。"""
+    """一路：驱动配置里每个电机带 `id:`，直接关节带 `joint:`；耦联电机可由传动组覆盖。"""
     with config.open("r", encoding="utf-8") as handle:
         doc = yaml.safe_load(handle) or {}
-    motors = (doc.get("motor_hardware") or {}).get("motors")
+    hardware = doc.get("motor_hardware") or {}
+    motors = hardware.get("motors")
     if not isinstance(motors, dict) or not motors:
         raise ValueError(f"{config} 里没有 motor_hardware.motors")
+    has_transmissions = bool(hardware.get("transmissions_file"))
 
     joints = {}
+    motor_ids = {}
+    missing_joint = []
     for name, spec in motors.items():
         if not isinstance(spec, dict):
             raise ValueError(f"电机 {name!r} 的条目不是映射")
         motor_id, joint = spec.get("id"), spec.get("joint")
-        if motor_id is None or joint is None:
+        if motor_id is None:
             raise ValueError(f"电机 {name!r} 缺 id 或 joint")
-        _register_joint(joints, motor_id, joint)
+        motor_ids[name] = int(motor_id)
+        if joint is None:
+            if not has_transmissions:
+                raise ValueError(f"电机 {name!r} 缺 id 或 joint")
+            missing_joint.append(name)
+        else:
+            _register_joint(joints, motor_id, joint)
+
+    if missing_joint:
+        try:
+            model_class = importlib.import_module("robot_transmission").Model
+            parsed = model_class.load(str(config))
+        except (ImportError, RuntimeError, OSError, ValueError) as exc:
+            raise ValueError(f"{config} 无法解析传动组：{exc}") from exc
+        covered = {act for g in parsed.groups for act in g.actuators}
+        uncovered = [name for name in missing_joint if name not in covered]
+        if uncovered:
+            raise ValueError(f"电机 {uncovered[0]!r} 缺 id 或 joint")
+        for g in parsed.groups:
+            if len(g.actuators) == 1 and len(g.joints) == 1:
+                act = g.actuators[0]
+                if act in motor_ids and motor_ids[act] not in joints:
+                    _register_joint(joints, motor_ids[act], g.joints[0])
+        if not joints:
+            for g in parsed.groups:
+                if g.joints:
+                    for act in g.actuators:
+                        if act in motor_ids and motor_ids[act] not in joints:
+                            _register_joint(joints, motor_ids[act], g.joints[0])
     return dict(sorted(joints.items()))
 
 
@@ -370,6 +420,8 @@ _PARAM_FIELD_MAP = {
     6: ("t_max", float),
     8: ("kp_max", float),
     9: ("kd_max", float),
+    10: ("p_max", float),
+    11: ("v_max", float),
 }
 
 

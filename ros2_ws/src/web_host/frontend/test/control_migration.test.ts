@@ -229,19 +229,12 @@ it.each(['missing', 'nonfinite', 'mapping', 'uncalibrated'])(
 async function policyFixture() {
   const context = await fixture();
   const {store}=context;
-  const elements=new Map<string,any>();
-  const element=()=>({textContent:'',className:'',checked:false,
-    addEventListener() {},querySelectorAll:()=>[],replaceChildren() {},append() {}});
-  vi.stubGlobal('document',{getElementById(id:string) {
-    if(!elements.has(id))elements.set(id,element());return elements.get(id);
-  },createElement:element});
-  const panel=(await import('../src/panels/actionLibrary.ts')).mount(null,{});
   store.controlStates={seen:true,valid:true,at:Date.now(),sourceTimeNs:9000000000,session:12,sequence:1,
     byId:new Map([[1,{motor_id:1,online:true,control_lifecycle:2,execution_state:1,
       policy_enabled:false,motion_enabled:false,state_age_ms:0,unified_fault_code:0,
       vendor_fault_code:0,last_failure_reason:0,policy_generation:0}]])};
   const sent=()=>pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0);
-  const text=()=>{panel.render();return elements.get('actResult').textContent;};
+  const text=()=>context.actions.playbackSnapshot().error;
   const confirm=(changes={})=>{
     store.controlStates.at=Date.now();
     Object.assign(store.controlStates.byId.get(1),{control_lifecycle:3,policy_enabled:true,
@@ -442,17 +435,6 @@ it('a JTC failure or rejection never starts another trajectory', async () => {
 
 it.each(['reject','reason'])('shows the host %s when the complete trajectory fails', async field => {
   const {actions,store} = await fixture();
-  const elements = new Map<string,any>();
-  const element = () => ({textContent:'',className:'',checked:false,
-    addEventListener() {},querySelectorAll:()=>[],replaceChildren() {},append() {}});
-  vi.stubGlobal('document',{
-    getElementById(id:string) {
-      if (!elements.has(id)) elements.set(id,element());
-      return elements.get(id);
-    },
-    createElement:element,
-  });
-  const panel=(await import('../src/panels/actionLibrary.ts')).mount(null,{});
   const running=actions.playAction('long.json',{loop:false});
   await vi.advanceTimersByTimeAsync(1000);
   const alignment=pub.mock.calls.find(([key,msg])=>key==='trajectory' && msg.points?.length>0)![1];
@@ -461,8 +443,7 @@ it.each(['reject','reason'])('shows the host %s when the complete trajectory fai
   store.commandStatus.data={...store.commandStatus.data,[field]:reason};
   store.traj.state={trajectory_id:tid,active:false,completed:false,elapsed_ms:2500};
   await vi.advanceTimersByTimeAsync(50);await running;
-  panel.render();
-  expect(elements.get('actResult').textContent).toContain(reason);
+  expect(actions.playbackSnapshot().error).toContain(reason);
   expect(pub.mock.calls.filter(([key,msg])=>key==='trajectory' && msg.points?.length>0)).toHaveLength(1);
 });
 

@@ -1,11 +1,4 @@
 export type Screen = "run" | "teach" | "sim" | "motion";
-export type PanelId =
-  | "jointList"
-  | "arm"
-  | "readout"
-  | "actionLibrary"
-  | "curve"
-  | "imu";
 export interface EventLogEntry {
   t: number;
   name: string;
@@ -67,10 +60,4 @@ export interface WorkbenchSnapshot {
   };
   session: string;
   mappingError: string;
-}
-export interface MountedPanel {
-  render(dirty: Set<string>): void;
-  setActive?(active: boolean): void;
-  unmount?(): void;
-  intervalMs?: number;
 }

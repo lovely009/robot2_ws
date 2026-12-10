@@ -125,6 +125,20 @@ WEIGHED_CAD_OVERRIDES = {
             np.array([0.062, 0.0715, 0.0114]),
         ),
     },
+    'left_shoulder': {
+        'flange_linkage': (
+            np.array([0.0952, 0.1285, -0.0375]),
+            np.array([0.0952, 0.132315545, -0.017867333]),
+            np.array([0.0975, 0.2235, -0.0605]),
+        ),
+    },
+    'right_shoulder': {
+        'flange_linkage': (
+            np.array([-0.0952, 0.1285, -0.0375]),
+            np.array([-0.0952, 0.132315545, -0.017867333]),
+            np.array([-0.0975, 0.2235, -0.0605]),
+        ),
+    },
 }
 
 
@@ -515,11 +529,26 @@ def _split_weighed_visual_linkages(root: ET.Element, mj_model) -> None:
             ],
             'platform_rids': {154, 156, 165, 160, 161, 167},
         },
+        {
+            'link': 'waist_roll',
+            'src_stl': MODEL / 'meshes/visual/native/waist_roll.STL',
+            'mesh_name': 'waist_roll_vis_0',
+            'decimate_faces': 0,
+            'rod_entries': [
+                ('left_shoulder_flange_linkage_rod', 'left_shoulder_flange_linkage_motor_ball'),
+                ('right_shoulder_flange_linkage_rod', 'right_shoulder_flange_linkage_motor_ball'),
+            ],
+            'rod_sets': [{47, 55, 57}, {33, 34, 35}],
+            'flange_sets': [{45, 54}, {37, 39}],
+            'platform_specs': [
+                ('left_scapula_roll', {56, 60}),
+                ('right_scapula_roll', {32, 36}),
+            ],
+        },
     ]
 
     for spec in specs:
         link_name = spec['link']
-        gname = spec['group']
         r = vtk.vtkSTLReader()
         r.SetFileName(str(spec['src_stl']))
         r.Update()
@@ -539,10 +568,14 @@ def _split_weighed_visual_linkages(root: ET.Element, mj_model) -> None:
         link_rot = zero_data.xmat[link_bid].reshape(3, 3)
 
         # Candidate MuJoCo rod bodies & their parent flange bodies, keyed by motor_ball site world pos
+        rod_entries = (
+            spec['rod_entries']
+            if 'rod_entries' in spec
+            else [(f'{spec["group"]}_{side}_rod', f'{spec["group"]}_{side}_motor_ball') for side in ('plus', 'minus')]
+        )
         cand_rods = {}
-        for side in ('plus', 'minus'):
-            rod_name = f'{gname}_{side}_rod'
-            site_pos = zero_data.site(f'{gname}_{side}_motor_ball').xpos.copy()
+        for rod_name, site_name in rod_entries:
+            site_pos = zero_data.site(site_name).xpos.copy()
             flange_el = parent_map[body_els[rod_name]]
             cand_rods[rod_name] = (site_pos, flange_el.get('name'))
 
@@ -584,9 +617,11 @@ def _split_weighed_visual_linkages(root: ET.Element, mj_model) -> None:
                 )
                 assigned_rids.update(rset)
 
-        platform_rids = spec.get('platform_rids', set())
-        if platform_rids:
-            out_link = spec['out_link']
+        platform_specs = spec.get(
+            'platform_specs',
+            [(spec['out_link'], spec['platform_rids'])] if spec.get('platform_rids') else [],
+        )
+        for out_link, platform_rids in platform_specs:
             mask = np.isin(tri_rids, list(platform_rids))
             sub_tris = tris[mask]
             assert len(sub_tris) > 0, f'No platform triangles for {link_name} regions {platform_rids}'
@@ -730,6 +765,7 @@ def build():
 
         overrides = WEIGHED_CAD_OVERRIDES.get(name, {})
         flange_new_pos: dict[str, np.ndarray] = {}
+        flange_rot = Rotation.identity() if name in ('left_shoulder', 'right_shoulder') else R_align
 
         for src_body in module_xml.findall('worldbody/body'):
             j_el = src_body.find('joint')
@@ -748,7 +784,7 @@ def build():
             flange = ET.SubElement(
                 bodies[ref_link], 'body',
                 name=f'{name}_{src_body.get("name")}',
-                **pose_attributes(new_fpos, R_align),
+                **pose_attributes(new_fpos, flange_rot),
             )
             ET.SubElement(flange, 'inertial', pos='0 0 0', mass='0.01', diaginertia='1e-6 1e-6 1e-6')
             flange_jn = f'{name}_{j_el.get("name")}'
@@ -766,7 +802,7 @@ def build():
                 flange_old_pos[orig] = old_fpos
                 flange_new_pos[orig] = new_fpos
                 site_pos_str = (
-                    numbers(R_align.inv().apply(overrides[side][1] - new_fpos))
+                    numbers(flange_rot.inv().apply(overrides[side][1] - new_fpos))
                     if side in overrides else site.get('pos')
                 )
                 ET.SubElement(flange, 'site', name=sname, pos=site_pos_str, rgba='0 0 0 0')
@@ -783,8 +819,8 @@ def build():
             if side in overrides:
                 flange_ref, lower_ref, upper_ref = overrides[side]
                 end_ref = upper_ref
-                rod_start_local = R_align.inv().apply(lower_ref - flange_ref)
-                rod_end_local = R_align.inv().apply(upper_ref - flange_ref)
+                rod_start_local = flange_rot.inv().apply(lower_ref - flange_ref)
+                rod_end_local = flange_rot.inv().apply(upper_ref - flange_ref)
                 rod_vec_local = rod_end_local - rod_start_local
                 length = float(np.linalg.norm(rod_vec_local))
                 rod_orient = rod_frame(rod_vec_local, np.array([1.0, 0.0, 0.0]))

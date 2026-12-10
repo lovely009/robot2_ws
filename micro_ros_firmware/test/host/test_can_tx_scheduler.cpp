@@ -262,6 +262,46 @@ static void test_expiring_zero_cannot_escape_p0_backpressure_or_cancellation() {
   assert(sched.p2.count == 0);
 }
 
+static void test_p1_round_robin_fairness() {
+  can_tx_scheduler_t sched;
+  can_tx_scheduler_init(&sched);
+  can_tx_frame_t out[2];
+  uint32_t p0_count = 0U, p1_count = 0U;
+
+  // 每轮都置脏 6 个槽位但 p1_limit=2：cursor 轮转确保 3 轮覆盖全部 6 槽、无饥饿。
+  for (uint16_t round = 0U; round < 3U; ++round) {
+    for (uint16_t slot = 0U; slot < 6U; ++slot) {
+      can_tx_frame_t f = make_frame(0x510U + slot, static_cast<uint8_t>(slot));
+      assert(can_tx_scheduler_submit_p1(&sched, slot, &f));
+    }
+    assert(can_tx_scheduler_pump(&sched, out, 2U, 2U, &p0_count, &p1_count) == 2U);
+    assert(p0_count == 0U && p1_count == 2U);
+    assert(out[0].data[0] == round * 2U);
+    assert(out[1].data[0] == round * 2U + 1U);
+  }
+}
+
+static void test_requeue_p2_front() {
+  can_tx_scheduler_t sched;
+  can_tx_scheduler_init(&sched);
+
+  for (uint8_t i = 0U; i < CAN_TX_P2_CAPACITY; ++i) {
+    can_tx_frame_t f = make_frame(0x520U + i, i);
+    assert(can_tx_scheduler_submit_p2(&sched, &f));
+  }
+  can_tx_frame_t extra = make_frame(0x5FFU, 0xFFU);
+  assert(!can_tx_scheduler_requeue_p2_front(&sched, &extra));
+
+  can_tx_frame_t out[2];
+  assert(can_tx_scheduler_pump(&sched, out, 1U, 0U, nullptr, nullptr) == 1U);
+  assert(out[0].data[0] == 0U);
+  assert(can_tx_scheduler_requeue_p2_front(&sched, &out[0]));
+
+  assert(can_tx_scheduler_pump(&sched, out, 2U, 0U, nullptr, nullptr) == 2U);
+  assert(out[0].data[0] == 0U);
+  assert(out[1].data[0] == 1U);
+}
+
 int main() {
   test_expiring_zero_cannot_escape_p0_backpressure_or_cancellation();
   test_p1_send_once();
@@ -275,6 +315,8 @@ int main() {
   test_multi_bus_independence();
   test_hw_reject_accounting();
   test_cancel_slots_preserves_unrelated_fifo_order();
+  test_p1_round_robin_fairness();
+  test_requeue_p2_front();
   printf("test_can_tx_scheduler: all passed\n");
   return 0;
 }

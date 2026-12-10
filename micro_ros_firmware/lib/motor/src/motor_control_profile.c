@@ -36,6 +36,7 @@ static const motor_protocol_model_profile_t kProfiles[] = {
     .kp_max = 0.65535f,
     .kd_max = 655.35f,
     .kp_current_gain_scale = 0.001115f,
+    .over_temp_c = 0.0f,
     .capability_flags = MOTOR_PROTOCOL_CAP_MODE_MIT |
         MOTOR_PROTOCOL_CAP_LIMIT_SOFTWARE |
         MOTOR_PROTOCOL_CAP_AUTONOMOUS_FEEDBACK,
@@ -67,6 +68,7 @@ static const motor_protocol_model_profile_t kProfiles[] = {
     .mit_kd_limit = 500.0f,    // Nm·s/rad，厂家确认的协议满量程
     .kp_max = 500.0f,     // 软件安全上限，不随线协议量程上移
     .kd_max = 5.0f,
+    .over_temp_c = 80.0f,
     .capability_flags = MOTOR_PROTOCOL_CAP_MODE_MIT |
         MOTOR_PROTOCOL_CAP_LIMIT_DEVICE_SIDE,
   },
@@ -96,6 +98,7 @@ static const motor_protocol_model_profile_t kProfiles[] = {
     .mit_kd_limit = 500.0f,    // Nm·s/rad，厂家确认的协议满量程
     .kp_max = 500.0f,          // 软件安全上限，不随线协议量程上移
     .kd_max = 5.0f,
+    .over_temp_c = 80.0f,
     .capability_flags = MOTOR_PROTOCOL_CAP_MODE_MIT |
         MOTOR_PROTOCOL_CAP_LIMIT_DEVICE_SIDE,
   },
@@ -112,7 +115,8 @@ const motor_protocol_model_profile_t *motor_control_profile_at(size_t index) {
   return &kProfiles[index];
 }
 
-// 去除设备回串尾随 NUL/空白后精确匹配，不允许前缀、大小写或模糊匹配。
+// 去除设备回串尾随 NUL/空白后按前缀匹配（兼容同型号后缀变体如 R48LITE_V2_AS），
+// 仍保留大小写区分与协议门禁，避免截断串或跨型号误绑定。
 static bool identity_matches(const char *identity_string, const uint8_t *identity,
     size_t length) {
   if (identity_string == NULL || identity == NULL) {
@@ -125,7 +129,7 @@ static bool identity_matches(const char *identity_string, const uint8_t *identit
     --end;
   }
   const size_t expected = strlen(identity_string);
-  if (end != expected) {
+  if (end < expected) {
     return false;
   }
   return memcmp(identity, identity_string, expected) == 0;

@@ -1,12 +1,18 @@
 import { store } from './store';
 import { describeMotorState } from './motor_state';
+import { isNeckAnyEnabled, neckMotorIds, neckServoIdForMotor } from './joint_control';
+export { isNeckAnyEnabled, neckMotorIds, neckServoIdForMotor };
 
 export const SPRING_TORQUE_KEEP = -1;
 export const SPRING_TORQUE_UNLIMITED = 0;
 
-function readSpringCap(state: any, id: number): number {
-  const raw = Number(state.springTorqueLimits?.get(id) ?? 0);
-  return Number.isFinite(raw) && raw > 0 ? raw : SPRING_TORQUE_UNLIMITED;
+function readSpringCap(state: any, model: string, id: number): number {
+  if (state.springTorqueLimits?.has(id)) {
+    const raw = Number(state.springTorqueLimits.get(id) ?? 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : SPRING_TORQUE_UNLIMITED;
+  }
+  const def = Number(resolvePolicyGains(state, model, id)?.max_spring_torque_nm ?? 0);
+  return Number.isFinite(def) && def > 0 ? def : SPRING_TORQUE_UNLIMITED;
 }
 
 export function isUnprotected(id: number): boolean {
@@ -76,20 +82,42 @@ function gravityExcludedMotorIds(state: any, model: string): Set<number> {
 function resolvePolicyGains(state: any, model: string, id: number) {
   const runtime = state.transmissionStatus;
   const runtimeDefaults = runtime?.data?.model === model && Object.hasOwn(runtime.data, 'policy_defaults');
-  if (!runtimeDefaults) return state.modelTransmissions?.policy_defaults?.[id];
-  if (Array.isArray(runtime.data.control_groups)) {
+  let baseGains: any;
+  if (!runtimeDefaults) {
+    baseGains = state.modelTransmissions?.policy_defaults?.[id];
+  } else if (Array.isArray(runtime.data.control_groups)) {
     const runtimeIds = new Set<number>(
       runtime.data.control_groups.flatMap((g: any) => (g?.motors || []).map((m: any) => Number(m?.id))),
     );
-    if (!runtimeIds.has(id)) {
-      return runtime.data.policy_defaults?.[id] ?? state.modelTransmissions?.policy_defaults?.[id];
-    }
+    baseGains = !runtimeIds.has(id)
+      ? (runtime.data.policy_defaults?.[id] ?? state.modelTransmissions?.policy_defaults?.[id])
+      : runtime.data.policy_defaults?.[id];
+  } else {
+    baseGains = runtime.data.policy_defaults?.[id];
   }
-  return runtime.data.policy_defaults?.[id];
+  const ov = state.policyGainOverrides?.get(id);
+  if (ov && Number.isFinite(ov.kp) && ov.kp >= 0 && Number.isFinite(ov.kd) && ov.kd >= 0) {
+    return { ...(baseGains || {}), kp: ov.kp, kd: ov.kd };
+  }
+  return baseGains;
+}
+
+function isMotorArmable(state: any, id: number, now = Date.now()): boolean {
+  if (!describeMotorState(state, id, now).online) return false;
+  if (state.controlStates?.seen) {
+    const s = state.controlStates.byId.get(id);
+    if (s && s.control_lifecycle !== undefined) {
+      return s.control_lifecycle === 2 || s.control_lifecycle === 3;
+    }
+    return true;
+  }
+  const row = state.motors?.get(id);
+  const lc = row?.status?.lifecycle ?? row?.topo?.lifecycle;
+  return lc === undefined || lc === 3 || lc === 4 || lc === 5;
 }
 
 export function jointPolicyTargets(state: any, model: string, enabled: boolean, now = Date.now()) {
-  if (!state.conn.connected) throw new Error('未连接 rosbridge');
+  if (!state.conn.connected) throw new Error('未连接 BFF 网关');
   const metadata = state.modelTransmissions;
   if (metadata?.model !== model || metadata.error || !Array.isArray(metadata.groups)
       || !metadata.groups.length || metadata.groups.some((group: any) => !Array.isArray(group?.motors) || !group.motors.length)) {
@@ -99,15 +127,17 @@ export function jointPolicyTargets(state: any, model: string, enabled: boolean, 
       .some(status => status?.model && status.model !== model)) {
     throw new Error('页面模型与主机控制模型不一致，请等待模型切换完成');
   }
-  const mapped: number[] = [...new Set<number>(metadata.groups.flatMap((group: any) => group.motors.map((motor: any) => Number(motor.id))))];
-  if (mapped.some(id => !Number.isInteger(id) || id < 1 || id > 64)) {
+  const allMapped: number[] = [...new Set<number>(metadata.groups.flatMap((group: any) => group.motors.map((motor: any) => Number(motor.id))))];
+  if (allMapped.some(id => !Number.isInteger(id) || id < 1 || id > 64)) {
     throw new Error('模型电机 ID 无效');
   }
+  const neckIds = neckMotorIds(state, model);
+  const mapped: number[] = allMapped.filter(id => !neckIds.has(id));
   const disabledIds = disabledMotorIds(state, model);
-  // 使能按在线电机生成（跳过配置关闭的电机）；失能覆盖已发现或曾请求使能的电机，允许掉线后撤权。
+  // 使能按就绪的在线电机生成（跳过配置关闭及仍在识别/配置中的电机）；失能覆盖已发现或曾请求使能的电机，允许掉线后撤权。
   const ids = mapped.filter(id => {
     if (enabled) {
-      return !disabledIds.has(id) && describeMotorState(state, id, now).online;
+      return !disabledIds.has(id) && isMotorArmable(state, id, now);
     }
     if (disabledIds.has(id)) {
       return state.controlStates?.byId.get(id)?.policy_enabled === true
@@ -115,7 +145,12 @@ export function jointPolicyTargets(state: any, model: string, enabled: boolean, 
     }
     return state.motors.has(id) || state.controlStates?.byId.has(id) || state.policy?.get(id)?.enabled;
   }).sort((a, b) => a - b);
-  if (!ids.length) throw new Error('当前模型没有可控制的在线电机');
+  if (!ids.length) {
+    if (enabled && mapped.some(id => !disabledIds.has(id) && describeMotorState(state, id, now).online)) {
+      throw new Error('在线电机尚未完成型号识别/配置，暂无可使能电机');
+    }
+    throw new Error('当前模型没有可控制的在线电机');
+  }
   if (ids.length > 48) throw new Error('单次使能策略最多支持 48 台电机');
   const runtime = state.transmissionStatus;
   const runtimeDefaults = runtime?.data?.model === model && Object.hasOwn(runtime.data, 'policy_defaults');
@@ -137,7 +172,7 @@ export function jointPolicyTargets(state: any, model: string, enabled: boolean, 
     }
     return {
       motor_id: id, enabled: true, kp: gains.kp, kd: gains.kd,
-      confirm_unprotected: false, max_spring_torque_nm: readSpringCap(state, id),
+      confirm_unprotected: false, max_spring_torque_nm: readSpringCap(state, model, id),
     };
   });
 }
@@ -151,10 +186,11 @@ export function springLimitPolicyTargets(
   if (!state.conn.connected || !motorIds.length) return [];
   const disabledIds = disabledMotorIds(state, model);
   const excludedIds = gravityExcludedMotorIds(state, model);
+  const neckIds = neckMotorIds(state, model);
   const isGravity = state.commandStatus?.data?.mode === 'gravity';
   const out: any[] = [];
   for (const id of [...new Set(motorIds)].sort((a, b) => a - b)) {
-    if (disabledIds.has(id)) continue;
+    if (disabledIds.has(id) || neckIds.has(id)) continue;
     const view = describeMotorState(state, id, now);
     if (!view.online || view.fault || view.policyEnabled !== true) continue;
     const gains = resolvePolicyGains(state, model, id);
@@ -166,7 +202,7 @@ export function springLimitPolicyTargets(
       kp: useGravityGains ? 0 : gains.kp,
       kd: useGravityGains ? gains.kd * 0.3 : gains.kd,
       confirm_unprotected: isUnprotected(id),
-      max_spring_torque_nm: readSpringCap(state, id),
+      max_spring_torque_nm: readSpringCap(state, model, id),
     });
   }
   return out;

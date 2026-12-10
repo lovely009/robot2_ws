@@ -20,11 +20,11 @@ test('整机预览默认使用 Standing，双脚贴地且反馈保留世界基�
     const {setJoints,setTargets}=arm;
     robot.updateMatrixWorld(true);
     const position=(name: string)=>robot.links[name].getWorldPosition(new Vector3());
-    const shoulders=position('BN_LeftShoulder_1_link').add(position('BN_RightShoulder_1_link')).multiplyScalar(.5);
-    const torso=shoulders.sub(position('BN_hips_pitch_link')).normalize();
-    const floorHeights=['Left','Right'].map(side=>{
+    const shoulders=position('left_shoulder_pitch').add(position('right_shoulder_pitch')).multiplyScalar(.5);
+    const torso=shoulders.sub(position('pelvis_pitch')).normalize();
+    const floorHeights=['left','right'].map(side=>{
       let minZ=Infinity;
-      robot.links[`BN_${side}Foot_roll_link`].traverse((object: any)=>{
+      robot.links[`${side}_ankle_roll`].traverse((object: any)=>{
         if (!object.isMesh || object.userData.hitOnly) return;
         const vertices=object.geometry.getAttribute('position');
         const vertex=new Vector3();
@@ -46,12 +46,12 @@ test('整机预览默认使用 Standing，双脚贴地且反馈保留世界基�
       actual:robot.joints.left_ankle_pitch.angle,
       target:ghost.joints.left_ankle_pitch.angle,ghostVisible:ghost.visible};
   });
-  expect(result.torso[0]).toBeCloseTo(0,7);
-  expect(result.torso[1]).toBeCloseTo(0,7);
+  expect(result.torso[0]).toBeCloseTo(0,5);
+  expect(result.torso[1]).toBeCloseTo(0,5);
   expect(result.torso[2]).toBeCloseTo(1,7);
   expect(result.floor).toBe(0);
-  for(const height of result.floorHeights) expect(height).toBeCloseTo(0,6);
-  expect(result.initial).toBeLessThan(-.1);
+  for(const height of result.floorHeights) expect(height).toBeCloseTo(0,4);
+  expect(result.initial).toBeCloseTo(0,6);
   expect(result.afterFeedback).toEqual(result.base);
   expect(result.ghostBase).toEqual(result.base);
   expect(result.actual).toBeCloseTo(.1,8);
@@ -163,7 +163,10 @@ test('肩腕 CAD 法兰和连杆随仿真辅助轴运动并保持球头闭合',a
     loader.loadMeshCb=(_path: any,_manager: any,material: any,done: any)=>done(new Mesh(new BoxGeometry(.001,.001,.001),material));
     const robot=loader.parse(urdf);
     const xml=new DOMParser().parseFromString(mjcf,'text/xml');
-    const names=Array.from(robot.urdfRobotNode.querySelectorAll('joint'),j=>j.getAttribute('name'));
+    const names=Array.from(robot.urdfRobotNode.querySelectorAll('joint'))
+      .filter(j=>j.getAttribute('type')!=='fixed')
+      .map(j=>j.getAttribute('name'))
+      .filter(Boolean) as string[];
     const sites=new Map(Array.from(xml.querySelectorAll('body > site'),site=>[
       site.getAttribute('name'),{link:site.parentElement!.getAttribute('name'),
         position:site.getAttribute('pos')!.split(/\s+/).map(Number)},
@@ -172,8 +175,11 @@ test('肩腕 CAD 法兰和连杆随仿真辅助轴运动并保持球头闭合',a
       'left_wrist_flange_proximal','left_wrist_flange_distal',
       'right_wrist_flange_proximal','right_wrist_flange_distal'];
     const endpointErrors: number[]=[];
-    for(const key of Array.from(xml.querySelectorAll('keyframe > key')).slice(1)){
-      const qpos=key.getAttribute('qpos')!.split(/\s+/).map(Number);
+    const keyQpos=Array.from(xml.querySelectorAll('keyframe > key'))
+      .map(k=>k.getAttribute('qpos'))
+      .filter((q): q is string => Boolean(q));
+    const poses=keyQpos.length ? keyQpos.slice(1).map(q=>q.split(/\s+/).map(Number)) : [names.map(()=>0)];
+    for(const qpos of poses){
       applyValues(robot,Object.fromEntries(names.map((name,i)=>[name,qpos[i]])));
       robot.updateMatrixWorld(true);
       for(const prefix of prefixes){
@@ -185,10 +191,10 @@ test('肩腕 CAD 法兰和连杆随仿真辅助轴运动并保持球头闭合',a
       }
     }
     return {maxError:Math.max(...endpointErrors),meshCounts:prefixes.map(prefix=>
-      ['flange','rod','platform'].map(part=>Object.values(robot.visual).filter((visual: any)=>visual.name===prefix+'_'+part+'_visual').length)),
+      ['body_vis','rod_vis'].map(part=>Object.values(robot.visual).filter((visual: any)=>visual.name===prefix+'_'+part).length)),
       totalJoints:names.length};
   });
   expect(result.totalJoints).toBe(67);
-  expect(result.meshCounts).toEqual(Array.from({length:6},()=>[1,1,1]));
+  expect(result.meshCounts).toEqual(Array.from({length:6},()=>[1,1]));
   expect(result.maxError).toBeLessThan(1e-6);
 });

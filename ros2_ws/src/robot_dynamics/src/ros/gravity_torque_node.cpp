@@ -66,8 +66,15 @@ void GravityTorqueNode::joint_state_callback(
                          message.name.size(), message.position.size());
     return;
   }
-  const std::vector<std::string> ignored =
-      model_->update_configuration(message.name, message.position);
+  std::vector<std::string> ignored;
+  try {
+    ignored = model_->update_configuration(message.name, message.position);
+  } catch (const std::invalid_argument &error) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), kLogThrottleMs,
+                         "joint_states 包含非法关节位置，本帧不发布：%s",
+                         error.what());
+    return;
+  }
   if (!ignored.empty()) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), kLogThrottleMs,
                          "joint_states 含模型外或非单自由度关节，已忽略：%s",

@@ -17,8 +17,14 @@ static void test_jump_requires_second_stable_sync() {
   clock_health_t clock{};
   clock_health_init(&clock);
   clock_health_update(&clock, 0, true, 1000000000000ULL);
+  // Single outlier jump preserves existing valid anchor (H6).
   clock_health_update(&clock, 10000, true, 1000021000000ULL + 10000000000ULL);
-  assert(!clock_health_valid(&clock, 10000));
+  assert(clock_health_valid(&clock, 10000));
+  assert(clock.jump_suspects == 1);
+  // Second consecutive jump switches anchor and marks unstable until confirmed.
+  clock_health_update(&clock, 10020, true, 1000021000000ULL + 10020000000ULL);
+  assert(!clock_health_valid(&clock, 10020));
+  assert(clock.jump_suspects == 0);
   clock_health_update(&clock, 20000, false, 0ULL);
   assert(!clock_health_valid(&clock, 20000));
   clock_health_update(&clock, 20001, true, 1000022000000ULL + 20001000000ULL);
@@ -58,10 +64,23 @@ static void test_non_positive_offset_without_rtc() {
   assert(clock_health_map_sample(&clock, 4500U, 5000U, &mapped));
   assert(mapped == 500000000ULL);
 }
+static void test_single_outlier_resets_on_normal_sync() {
+  clock_health_t clock{};
+  clock_health_init(&clock);
+  clock_health_update(&clock, 100U, true, 1000100000000ULL);
+  clock_health_update(&clock, 200U, true, 1000250000000ULL); // +50ms outlier
+  assert(clock_health_valid(&clock, 200U));
+  assert(clock.jump_suspects == 1U);
+  clock_health_update(&clock, 220U, true, 1000220000000ULL); // back to normal
+  assert(clock_health_valid(&clock, 220U));
+  assert(clock.jump_suspects == 0U);
+}
+
 int main() {
   test_sync_expiry_30000ms();
   test_jump_requires_second_stable_sync();
   test_tick_wrap();
   test_failed_sync_keeps_invalid();
   test_non_positive_offset_without_rtc();
+  test_single_outlier_resets_on_normal_sync();
 }

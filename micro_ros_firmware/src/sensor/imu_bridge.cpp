@@ -4,6 +4,7 @@
 // 实体创建/销毁由 ros_bridge 编排，本模块只处理自己的 publisher。
 
 #include "imu_bridge.h"
+#include "ros_bridge.h"
 #include "ros_qos.h"
 #include "serial_transport.h"
 
@@ -18,6 +19,7 @@
 #include "sensor_task.h"
 #include "time_utils.h"
 #include "firmware_config.h"
+#include "firmware_runtime_config.h"
 
 static uint32_t g_publish_fail = 0U;
 uint32_t imu_bridge_publish_fail_count(void) { return g_publish_fail; }
@@ -94,15 +96,15 @@ void imu_bridge_destroy(rcl_node_t *node) {
 }
 
 void imu_bridge_poll(void) {
-  if (!g_ready || !time_clock_valid()) return;
+  if (!g_ready || !ros_bridge_is_active() || !time_clock_valid()) return;
   const uint32_t now = millis();
   imu_data_t snapshot = {};
   sensor_sample_metadata_t metadata = {};
-  if ((uint32_t)(now - g_imu_tick) >= 1000U / FIRMWARE_IMU_REPORT_HZ &&
+  if ((uint32_t)(now - g_imu_tick) >= firmware_runtime_imu_report_period_ms() &&
       sensor_task_get_imu_sample(&snapshot, &metadata) && metadata.clock_valid &&
       (!g_have_imu_sequence || metadata.sequence != g_imu_sequence)) {
     fill_imu_msg(&snapshot, &metadata);
-    serial_transport_send_begin();
+    serial_transport_send_begin_sized(512U);
     const rcl_ret_t rc = rcl_publish(&g_imu_pub, &g_imu_msg, nullptr);
     serial_transport_send_end();
     if (rc != RCL_RET_OK) ++g_publish_fail;
@@ -110,11 +112,11 @@ void imu_bridge_poll(void) {
     g_have_imu_sequence = true;
     g_imu_tick = now;
   }
-  if ((uint32_t)(now - g_temp_tick) < 1000U / FIRMWARE_TEMPERATURE_REPORT_HZ) return;
-  g_temp_tick = now;
+  if ((uint32_t)(now - g_temp_tick) < firmware_runtime_temperature_report_period_ms()) return;
   float temperature = 0;
   if (sensor_task_get_temperature(&temperature, &metadata) && metadata.clock_valid &&
       (!g_have_temp_sequence || metadata.sequence != g_temp_sequence)) {
+    g_temp_tick = now;
     // 温度来自独立读取快照，绝不借姿态发布时间刷新旧温度。
     fill_epoch_stamp(&g_temp_msg.header.stamp, metadata.epoch_ns);
     g_temp_msg.header.frame_id.data = kImuFrameId;
@@ -122,7 +124,7 @@ void imu_bridge_poll(void) {
     g_temp_msg.header.frame_id.capacity = sizeof(kImuFrameId);
     g_temp_msg.temperature = temperature;
     g_temp_msg.variance = 0.0;
-    serial_transport_send_begin();
+    serial_transport_send_begin_sized(512U);
     const rcl_ret_t rc = rcl_publish(&g_temp_pub, &g_temp_msg, nullptr);
     serial_transport_send_end();
     if (rc != RCL_RET_OK) ++g_publish_fail;

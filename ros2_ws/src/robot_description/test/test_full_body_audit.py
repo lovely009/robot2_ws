@@ -151,10 +151,10 @@ def test_urdf_mjcf_yaml_limit_consistency():
             assert tbl[jn][0] == pytest.approx(lo, abs=1e-4), f'{label}:{jn} lower'
             assert tbl[jn][1] == pytest.approx(hi, abs=1e-4), f'{label}:{jn} upper'
 
-    # Left wrist motors along -Y -> pitch >= roll; right wrist motors along -X -> roll > pitch.
+    # Left and right wrists are symmetric: roll > pitch travel on both sides.
     lw_p = base_limits['left_wrist_pitch']
     lw_r = base_limits['left_wrist_roll']
-    assert (lw_p[1] - lw_p[0]) >= (lw_r[1] - lw_r[0]) - 1e-6
+    assert (lw_r[1] - lw_r[0]) > (lw_p[1] - lw_p[0]) + 0.1
     rw_p = base_limits['right_wrist_pitch']
     rw_r = base_limits['right_wrist_roll']
     assert (rw_r[1] - rw_r[0]) > (rw_p[1] - rw_p[0]) + 0.1
@@ -192,7 +192,7 @@ def test_transmissions_cw_signs_gains_and_disabled_groups():
     from robot_transmission import Axis, Model
 
     drv_cfg = yaml.safe_load((CFG_DIR / 'motor_driver.yaml').read_text())['motor_hardware']
-    assert drv_cfg.get('disabled_groups') == ['waist']
+    assert not drv_cfg.get('disabled_groups')
     expected_excluded = [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23]
     expected_gains = {
         **{
@@ -212,14 +212,16 @@ def test_transmissions_cw_signs_gains_and_disabled_groups():
         other_cfg = yaml.safe_load((CFG_DIR / cfg_name).read_text())['motor_hardware']
         assert other_cfg.get('gravity_excluded_motor_ids') == expected_excluded
         assert other_cfg.get('gravity_joint_effort_gains') == expected_gains
+    high_stiffness_ids = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23}
     for m in drv_cfg['motors'].values():
+        mid = m['id']
         kp, kd = m['command']['kp'], m['command']['kd']
         if m['type'] == 'cerb_r58_101':
-            assert (kp, kd) == (60.0, 2.0)
+            assert (kp, kd) == ((60.0, 2.0) if mid in high_stiffness_ids else (30.0, 1.0))
         elif m['type'] == 'cerb_r48_101':
-            assert (kp, kd) == (30.0, 1.0)
+            assert (kp, kd) == ((30.0, 1.0) if mid in high_stiffness_ids else (15.0, 0.5))
         elif m['type'] == 'vaxor_2550':
-            assert (kp, kd) == (0.008, 1.0)
+            assert (kp, kd) == ((0.008, 1.0) if mid in high_stiffness_ids else (0.004, 0.5))
 
     trans = yaml.safe_load((CFG_DIR / 'transmissions.yaml').read_text())['transmissions']
     trans_hil = yaml.safe_load((CFG_DIR / 'transmissions.hil.yaml').read_text())['transmissions']
@@ -284,20 +286,32 @@ def test_motor_params_specs_and_safety_bounds():
         for act, red in zip(entry['actuators'], entry['actuator_reduction']):
             act_sign[act] = float(red)
 
+    high_stiffness_ids = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23}
     for mname, m in drv.items():
         mid = m['id']
         p = params[mid]
+        high = mid in high_stiffness_ids
         if m['type'] == 'vaxor_2550':
             assert p['torque_limit'] == pytest.approx(1.8)
             assert p['vel_limit'] == pytest.approx(4.189)
+            assert (p['kp'], p['kd']) == ((0.008, 1.0) if high else (0.004, 0.5))
+            assert 'max_spring_torque_nm' not in m['command']
         elif m['type'] == 'cerb_r48_101':
             assert p['torque_limit'] == pytest.approx(11.0)
             assert p['vel_limit'] == pytest.approx(3.14)
-            assert (p['kp'], p['kd']) == (30.0, 1.0)
+            assert (p['kp'], p['kd']) == ((30.0, 1.0) if high else (15.0, 0.5))
+            if high:
+                assert 'max_spring_torque_nm' not in m['command']
+            else:
+                assert m['command']['max_spring_torque_nm'] == pytest.approx(1.0)
         elif m['type'] == 'cerb_r58_101':
             assert p['torque_limit'] == pytest.approx(36.0)
             assert p['vel_limit'] == pytest.approx(3.14)
-            assert (p['kp'], p['kd']) == (60.0, 2.0)
+            assert (p['kp'], p['kd']) == ((60.0, 2.0) if high else (30.0, 1.0))
+            if high:
+                assert 'max_spring_torque_nm' not in m['command']
+            else:
+                assert m['command']['max_spring_torque_nm'] == pytest.approx(1.5)
 
         idx = next(i for i in range(mj.nu) if mj.joint(mj.actuator_trnid[i, 0]).name == act_to_mj[mname])
         lo, hi = mj.actuator_ctrlrange[idx]

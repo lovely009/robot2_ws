@@ -94,21 +94,75 @@ def record(sdk_dir, ip, port, seconds):
     return {'world_space': 'WS_Geo', 'joints': names, 'rest': rest, 'frames': frames}
 
 
-def submit(url, name, model, capture):
-    payload = json.dumps({'name': name, 'model': model, 'capture': capture},
-                         separators=(',', ':'), allow_nan=False).encode()
-    request = Request(url.rstrip('/') + IMPORT_PATH, data=payload,
-                      headers={'Content-Type': 'application/json'})
+def _extract_http_error(exc: HTTPError) -> str:
+    body = exc.read().decode(errors='replace')
     try:
-        with urlopen(request, timeout=1800) as response:
-            return json.load(response)
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            detail = parsed.get('detail')
+            if isinstance(detail, dict) and 'error' in detail:
+                return str(detail['error'])
+            if 'error' in parsed:
+                return str(parsed['error'])
+            if detail is not None:
+                return str(detail)
+    except (TypeError, ValueError):
+        pass
+    return body
+
+
+def submit(url, name, model, capture, *, pin=None, force=False):
+    base = url.rstrip('/')
+    client_id = f'cli-vdmocap-{int(time.time() * 1000) & 0xFFFFFF:06x}'
+    acq_payload = json.dumps(
+        {'client_id': client_id, 'label': 'record_vdmocap', 'force': bool(force), 'pin': pin},
+        separators=(',', ':'),
+    ).encode()
+    acq_req = Request(
+        base + '/api/control/lease/acquire',
+        data=acq_payload,
+        headers={'Content-Type': 'application/json', 'Origin': base},
+    )
+    try:
+        with urlopen(acq_req, timeout=10) as response:
+            lease_data = json.load(response)
+            token = lease_data['token']
     except HTTPError as exc:
-        body = exc.read().decode(errors='replace')
+        raise OSError(f'申请控制权失败 HTTP {exc.code}：{_extract_http_error(exc)}') from exc
+
+    try:
+        payload = json.dumps({'name': name, 'model': model, 'capture': capture},
+                             separators=(',', ':'), allow_nan=False).encode()
+        request = Request(
+            base + IMPORT_PATH,
+            data=payload,
+            headers={
+                'Content-Type': 'application/json',
+                'Origin': base,
+                'X-Client-Id': client_id,
+                'X-Lease-Token': token,
+            },
+        )
         try:
-            body = json.loads(body)['error']
-        except (KeyError, TypeError, ValueError):
+            with urlopen(request, timeout=1800) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            raise OSError(f'HTTP {exc.code}：{_extract_http_error(exc)}') from exc
+    finally:
+        rel_payload = json.dumps(
+            {'client_id': client_id, 'token': token},
+            separators=(',', ':'),
+        ).encode()
+        rel_req = Request(
+            base + '/api/control/lease/release',
+            data=rel_payload,
+            headers={'Content-Type': 'application/json', 'Origin': base},
+        )
+        try:
+            with urlopen(rel_req, timeout=5):
+                pass
+        except Exception:
             pass
-        raise OSError(f'HTTP {exc.code}：{body}') from exc
 
 
 def main():
@@ -121,6 +175,8 @@ def main():
     parser.add_argument('--ip', type=IPv4Address, default='192.168.1.9')
     parser.add_argument('--port', type=int, default=7000)
     parser.add_argument('--seconds', type=float, default=5, help='从播放开始录制的秒数')
+    parser.add_argument('--pin', default=None, help='工作台控制口令（如启用 --pin）')
+    parser.add_argument('--force', action='store_true', help='强占当前控制权以提交动作')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('端口须为 1–65535，录制秒数须为正数')
@@ -128,7 +184,8 @@ def main():
         capture = (json.loads(args.input.read_text(encoding='utf-8')) if args.input
                    else record(args.sdk_dir, args.ip, args.port, args.seconds))
         try:
-            result = submit(args.url, args.name, args.model, capture)
+            result = submit(args.url, args.name, args.model, capture,
+                            pin=args.pin, force=args.force)
         except (OSError, ValueError):
             if not args.input:
                 with tempfile.NamedTemporaryFile(mode='w', prefix='vdmocap-', suffix='.json',

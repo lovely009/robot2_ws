@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { installBffRouteMock } from './helpers/bff_mock';
 
 // Offline review only. IDs and bus assignments are deliberately fictional.
 const capturePrefix = process.env.UI_EVIDENCE_PHASE || 'integration-after';
@@ -9,32 +10,42 @@ const captureDirectory = process.env.UI_EVIDENCE_DIR || 'test-results/ui-evidenc
 test('整合预览仅消费模拟状态，导航与重连不产生运动授权', async ({page}) => {
   mkdirSync(captureDirectory, {recursive:true});
   test.setTimeout(90000);
-  const publishes: unknown[] = [], services: string[] = [], errors: string[] = [];
+  const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.route('**/api/**', route => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === '/api/runtime') return route.fulfill({json: {control_mode: 'bench', robot_model: 'full_body_robot'}});
-    if (path === '/api/models') return route.fulfill({json: {models: ['full_body_robot']}});
-    if (path === '/api/model-transmissions') return route.fulfill({json: {model: 'full_body_robot', groups: [], direct_joints: {}}});
-    return route.fulfill({json: {actions: [], motor_types: {}}});
+  const mock = await installBffRouteMock(page, {
+    controlMode: 'bench',
+    robotModel: 'full_body_robot',
+    models: ['full_body_robot'],
+    transmissions: { model: 'full_body_robot', groups: [], direct_joints: {} },
+    fixtures: {
+      '/motor/state': {
+        schema_version: 8, session_id: 1, sequence: 1,
+        motors: Array.from({ length: 37 }, (_, i) => ({
+          motor_id: i + 1, online: true, lifecycle: 3, temperature: 25, unified_fault_code: 0,
+        })),
+      },
+      '/motor/motion': {
+        states: Array.from({ length: 37 }, (_, i) => ({
+          motor_id: i + 1, position: i * .01, velocity: 0, effort: 0, state_age_ms: 5,
+        })),
+      },
+    },
+    onService: (service) => {
+      if (service === '/motor/get_device_info') {
+        return {
+          info: {
+            topology: Array.from({ length: 37 }, (_, i) => ({
+              motor_id: i + 1, online: true, model_name: '模拟 CERB · 非实测', bus_index: i % 3, lifecycle: 3,
+            })),
+            params: [],
+          },
+        };
+      }
+      return undefined;
+    },
   });
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => {
-    const fixtures: Record<string, unknown> = {
-      '/motor/device_info': {topology: Array.from({length:37}, (_, i) => ({motor_id:i+1, online:true, model_name:'模拟 CERB · 非实测', bus_index:i%3, lifecycle:3})), params: []},
-      '/motor/state': {schema_version: 5, session_id: 1, sequence: 1, control_states: [], statuses: Array.from({length:37}, (_, i) => ({motor_id:i+1, online:true, lifecycle:3, temperature:25, unified_fault_code:0}))},
-      '/motor/motion': {states: Array.from({length:37}, (_, i) => ({motor_id:i+1, position:i*.01, velocity:0, effort:0, state_age_ms:5}))},
-    };
-    const subscribed = new Set<string>();
-    const send = () => { for (const topic of subscribed) if (fixtures[topic]) socket.send(JSON.stringify({op:'publish', topic, msg:fixtures[topic]})); };
-    const timer = setInterval(send, 500);
-    page.once('close', () => clearInterval(timer));
-    socket.onMessage(raw => {
-      const message = JSON.parse(String(raw));
-      if (message.op === 'subscribe') { subscribed.add(message.topic); send(); }
-      if (message.op === 'publish') publishes.push(message);
-      if (message.op === 'call_service') services.push(message.service);
-    });
-  });
+  const publishes = mock.publishes;
+  const services = mock.services;
   await page.goto('/workbench/#/run');
   await expect(page.locator('.startup-status')).toHaveCount(0);
   await expect(page.locator('.motor-card')).toHaveCount(37);
@@ -65,8 +76,8 @@ test('整合预览仅消费模拟状态，导航与重连不产生运动授权',
       await page.screenshot({path:join(captureDirectory, `${capturePrefix}-device.png`)});
     }
   }
-  await page.getByRole('button', {name:'重新连接', exact:true}).click();
-  await expect(page.getByLabel('整机托管控制')).toHaveCount(0);
+  await expect(page.getByRole('region', {name:'控制权租约'})).toBeVisible();
+  await expect(page.locator('#rosUrl')).toHaveCount(0);
   await page.setViewportSize({width:390,height:844});
   await page.evaluate(() => {
     const badge=document.querySelector<HTMLElement>('[data-evidence-banner]')!;
@@ -84,13 +95,11 @@ test('整合预览仅消费模拟状态，导航与重连不产生运动授权',
   await page.getByRole('button', {name:'收起观察区', exact:true}).click();
   await page.getByRole('button', {name:'展开观察区', exact:true}).click();
   await page.getByRole('button', {name:'工作区', exact:true}).click();
-  await page.getByRole('button', {name:'连接设置', exact:true}).click();
-  await expect(page.getByLabel('rosbridge WebSocket 地址')).toBeVisible();
-  await page.getByRole('button', {name:'连接设置', exact:true}).click();
+  await expect(page.locator('#rosUrl')).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({path:join(captureDirectory, `${capturePrefix}-mobile.png`)});
   expect(publishes).toEqual([]);
-  expect(services.every(name => name.startsWith('/bench/') || name === '/bench_manager/set_parameters_atomically')).toBe(true);
+  expect(services.every(s => s.service.startsWith('/bench/') || s.service === '/bench_manager/set_parameters_atomically' || s.service === '/motor/get_device_info')).toBe(true);
   expect(errors).toEqual([]);
 });
 

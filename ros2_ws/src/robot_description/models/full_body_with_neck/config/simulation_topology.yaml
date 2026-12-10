@@ -1,0 +1,615 @@
+# 40-DOF 模型（37 轴 CAN 力矩仿真 + 3 节柔性颈部位置保持）；派生自 full_body_robot。
+simulation:
+  model: full_body_with_neck
+  mujoco_model: full_body_with_neck.torque.xml
+  control_mode: effort
+  cad_motor_evidence:
+    file: ../full_body_robot/cad/urdf/全身装配（不含头部）.csv
+    sha256: e0563d843971d6d5a34d848dec9d42ed793d98b2a73f42de0027f2bda504f739
+    motors:
+      1:
+        cad_link: base_link
+        type: cerb_r58_101
+      4:
+        cad_link: base_link
+        type: cerb_r58_101
+      5:
+        cad_link: base_link
+        type: cerb_r58_101
+      2:
+        cad_link: Joint_Link1
+        type: cerb_r58_101
+      3:
+        cad_link: Joint_Link1
+        type: cerb_r58_101
+      6:
+        cad_link: Joint_Link2
+        type: cerb_r48_101
+      7:
+        cad_link: Joint_Link2
+        type: cerb_r48_101
+      15:
+        cad_link: Joint_Link2
+        type: cerb_r48_101
+      16:
+        cad_link: Joint_Link2
+        type: cerb_r48_101
+      8:
+        cad_link: Joint_link3.2
+        type: cerb_r58_101
+      9:
+        cad_link: Joint_link3.3
+        type: cerb_r58_101
+      10:
+        cad_link: Joint_link3.4
+        type: cerb_r48_101
+      11:
+        cad_link: Joint_link3.5
+        type: cerb_r48_101
+      12:
+        cad_link: Joint_link3.6
+        type: cerb_r48_101
+      13:
+        cad_link: Joint_link3.7
+        type: vaxor_2550
+      14:
+        cad_link: Joint_link3.7
+        type: vaxor_2550
+      17:
+        cad_link: Joint_link3.2r
+        type: cerb_r58_101
+      18:
+        cad_link: Joint_link3.3r
+        type: cerb_r58_101
+      19:
+        cad_link: Joint_link3.4r
+        type: cerb_r48_101
+      20:
+        cad_link: Joint_link3.5r
+        type: cerb_r48_101
+      21:
+        cad_link: Joint_link3.6r
+        type: cerb_r48_101
+      22:
+        cad_link: Joint_link3.7r
+        type: vaxor_2550
+      23:
+        cad_link: Joint_link3.7r
+        type: vaxor_2550
+      24:
+        cad_link: Joint_link5.1
+        type: cerb_r58_101
+      25:
+        cad_link: Joint_link5.2
+        type: cerb_r58_101
+      26:
+        cad_link: Joint_link5.2
+        type: cerb_r58_101
+      27:
+        cad_link: Joint_link5.3
+        type: cerb_r48_101
+      28:
+        cad_link: Joint_link5.4
+        type: cerb_r48_101
+      29:
+        cad_link: Joint_link5.5
+        type: cerb_r48_101
+      30:
+        cad_link: Joint_link5.6
+        type: vaxor_2550
+      31:
+        cad_link: Joint_link5.1r
+        type: cerb_r58_101
+      32:
+        cad_link: Joint_link5.2r
+        type: cerb_r58_101
+      33:
+        cad_link: Joint_link5.2r
+        type: cerb_r58_101
+      34:
+        cad_link: Joint_link5.3r
+        type: cerb_r48_101
+      35:
+        cad_link: Joint_link5.4r
+        type: cerb_r48_101
+      36:
+        cad_link: Joint_link5.5r
+        type: cerb_r48_101
+      37:
+        cad_link: Joint_link5.6r
+        type: vaxor_2550
+  timing:
+    control_hz: 100
+    vaxor_feedback_hz: 50
+    command_timeout_ms: 150
+  driver_timing:
+    feedback_timeout_s: 0.5
+  profiles:
+    cerb_r58_101_01:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_02:
+      hard_lower_deg: -52.690688530497845
+      hard_upper_deg: 69.46643440569224
+      command_lower_deg: -52.690688530497845
+      command_upper_deg: 69.46643440569224
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_03:
+      hard_lower_deg: -53.285074947166564
+      hard_upper_deg: 68.3932271596327
+      command_lower_deg: -53.285074947166564
+      command_upper_deg: 68.3932271596327
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_04:
+      hard_lower_deg: -35.93247516383445
+      hard_upper_deg: 55.98204458462686
+      command_lower_deg: -35.93247516383445
+      command_upper_deg: 55.98204458462686
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_05:
+      hard_lower_deg: -55.9774036264863
+      hard_upper_deg: 35.93104276934662
+      command_lower_deg: -55.9774036264863
+      command_upper_deg: 35.93104276934662
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r48_101_06:
+      hard_lower_deg: -76.0488027392732
+      hard_upper_deg: 24.392474916325025
+      command_lower_deg: -76.0488027392732
+      command_upper_deg: 24.392474916325025
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_07:
+      hard_lower_deg: -57.000018699235795
+      hard_upper_deg: 75.00000349528622
+      command_lower_deg: -57.000018699235795
+      command_upper_deg: 75.00000349528622
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r58_101_08:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_09:
+      hard_lower_deg: -6.0000140306099805
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -6.0000140306099805
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r48_101_10:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_11:
+      hard_lower_deg: -150.99999023041428
+      hard_upper_deg: 142.00002648027882
+      command_lower_deg: -150.99999023041428
+      command_upper_deg: 142.00002648027882
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_12:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    vaxor_2550_13:
+      hard_lower_deg: -76.09693119406418
+      hard_upper_deg: 76.06249643057683
+      command_lower_deg: -76.09693119406418
+      command_upper_deg: 76.06249643057683
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+    vaxor_2550_14:
+      hard_lower_deg: -73.89700244387987
+      hard_upper_deg: 75.91851213666045
+      command_lower_deg: -73.89700244387987
+      command_upper_deg: 75.91851213666045
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+    cerb_r48_101_15:
+      hard_lower_deg: -76.04874544349369
+      hard_upper_deg: 24.392474916325025
+      command_lower_deg: -76.04874544349369
+      command_upper_deg: 24.392474916325025
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_16:
+      hard_lower_deg: -75.00000349528622
+      hard_upper_deg: 57.000018699235795
+      command_lower_deg: -75.00000349528622
+      command_upper_deg: 57.000018699235795
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r58_101_17:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_18:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 6.0000140306099805
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 6.0000140306099805
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r48_101_19:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_20:
+      hard_lower_deg: -140.99998594465745
+      hard_upper_deg: 150.99999023041428
+      command_lower_deg: -140.99998594465745
+      command_upper_deg: 150.99999023041428
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_21:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    vaxor_2550_22:
+      hard_lower_deg: -76.06249643057683
+      hard_upper_deg: 76.09693119406418
+      command_lower_deg: -76.06249643057683
+      command_upper_deg: 76.09693119406418
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+    vaxor_2550_23:
+      hard_lower_deg: -75.91868402399899
+      hard_upper_deg: 73.89700244387987
+      command_lower_deg: -75.91868402399899
+      command_upper_deg: 73.89700244387987
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+    cerb_r58_101_24:
+      hard_lower_deg: -64.99999920952942
+      hard_upper_deg: 31.999979336954045
+      command_lower_deg: -64.99999920952942
+      command_upper_deg: 31.999979336954045
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_25:
+      hard_lower_deg: -9.000021045914972
+      hard_upper_deg: 48.99998089316265
+      command_lower_deg: -9.000021045914972
+      command_upper_deg: 48.99998089316265
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_26:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r48_101_27:
+      hard_lower_deg: -133.00000543436383
+      hard_upper_deg: 133.99998867420567
+      command_lower_deg: -133.00000543436383
+      command_upper_deg: 133.99998867420567
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_28:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_29:
+      hard_lower_deg: -106.99998283224026
+      hard_upper_deg: 109.00000660770343
+      command_lower_deg: -106.99998283224026
+      command_upper_deg: 109.00000660770343
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    vaxor_2550_30:
+      hard_lower_deg: -101.0000260974098
+      hard_upper_deg: 102.99999257709345
+      command_lower_deg: -101.0000260974098
+      command_upper_deg: 102.99999257709345
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+    cerb_r58_101_31:
+      hard_lower_deg: -64.0000159696876
+      hard_upper_deg: 41.999983622710836
+      command_lower_deg: -64.0000159696876
+      command_upper_deg: 41.999983622710836
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_32:
+      hard_lower_deg: -45.999973877857656
+      hard_upper_deg: 9.000021045914972
+      command_lower_deg: -45.999973877857656
+      command_upper_deg: 9.000021045914972
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r58_101_33:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 45.0
+      plant:
+        kp: 60.0
+        kd: 2.0
+    cerb_r48_101_34:
+      hard_lower_deg: -133.99998867420567
+      hard_upper_deg: 133.00000543436383
+      command_lower_deg: -133.99998867420567
+      command_upper_deg: 133.00000543436383
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_35:
+      hard_lower_deg: -177.99999607237967
+      hard_upper_deg: 177.99999607237967
+      command_lower_deg: -177.99999607237967
+      command_upper_deg: 177.99999607237967
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    cerb_r48_101_36:
+      hard_lower_deg: -102.99999257709345
+      hard_upper_deg: 113.99998010269208
+      command_lower_deg: -102.99999257709345
+      command_upper_deg: 113.99998010269208
+      velocity_rad_s: 3.1416
+      effort_nm: 11.0
+      plant:
+        kp: 30.0
+        kd: 1.0
+    vaxor_2550_37:
+      hard_lower_deg: -102.99999257709345
+      hard_upper_deg: 101.0000260974098
+      command_lower_deg: -102.99999257709345
+      command_upper_deg: 101.0000260974098
+      velocity_rad_s: 4.189
+      effort_nm: 1.8
+      plant:
+        kp: 0.546
+        kd: 68.25
+        current_limit_a: 1.3186813186813184
+  motors:
+  - motor: motor_01
+    joint: waist_yaw
+    profile: cerb_r58_101_01
+  - motor: motor_02
+    joint: waist_flange_plus_x
+    profile: cerb_r58_101_02
+  - motor: motor_03
+    joint: waist_flange_minus_x
+    profile: cerb_r58_101_03
+  - motor: motor_04
+    joint: hips_flange_plus_x
+    profile: cerb_r58_101_04
+  - motor: motor_05
+    joint: hips_flange_minus_x
+    profile: cerb_r58_101_05
+  - motor: motor_06
+    joint: left_shoulder_flange_linkage
+    profile: cerb_r48_101_06
+  - motor: motor_07
+    joint: left_scapula_yaw
+    profile: cerb_r48_101_07
+  - motor: motor_08
+    joint: left_shoulder_pitch
+    profile: cerb_r58_101_08
+  - motor: motor_09
+    joint: left_shoulder_roll
+    profile: cerb_r58_101_09
+  - motor: motor_10
+    joint: left_shoulder_yaw
+    profile: cerb_r48_101_10
+  - motor: motor_11
+    joint: left_elbow_pitch
+    profile: cerb_r48_101_11
+  - motor: motor_12
+    joint: left_forearm_yaw
+    profile: cerb_r48_101_12
+  - motor: motor_13
+    joint: left_wrist_flange_proximal
+    profile: vaxor_2550_13
+  - motor: motor_14
+    joint: left_wrist_flange_distal
+    profile: vaxor_2550_14
+  - motor: motor_15
+    joint: right_shoulder_flange_linkage
+    profile: cerb_r48_101_15
+  - motor: motor_16
+    joint: right_scapula_yaw
+    profile: cerb_r48_101_16
+  - motor: motor_17
+    joint: right_shoulder_pitch
+    profile: cerb_r58_101_17
+  - motor: motor_18
+    joint: right_shoulder_roll
+    profile: cerb_r58_101_18
+  - motor: motor_19
+    joint: right_shoulder_yaw
+    profile: cerb_r48_101_19
+  - motor: motor_20
+    joint: right_elbow_pitch
+    profile: cerb_r48_101_20
+  - motor: motor_21
+    joint: right_forearm_yaw
+    profile: cerb_r48_101_21
+  - motor: motor_22
+    joint: right_wrist_flange_proximal
+    profile: vaxor_2550_22
+  - motor: motor_23
+    joint: right_wrist_flange_distal
+    profile: vaxor_2550_23
+  - motor: motor_24
+    joint: left_hip_pitch
+    profile: cerb_r58_101_24
+  - motor: motor_25
+    joint: left_hip_roll
+    profile: cerb_r58_101_25
+  - motor: motor_26
+    joint: left_hip_yaw
+    profile: cerb_r58_101_26
+  - motor: motor_27
+    joint: left_knee_pitch
+    profile: cerb_r48_101_27
+  - motor: motor_28
+    joint: left_shank_yaw
+    profile: cerb_r48_101_28
+  - motor: motor_29
+    joint: left_ankle_pitch
+    profile: cerb_r48_101_29
+  - motor: motor_30
+    joint: left_ankle_roll
+    profile: vaxor_2550_30
+  - motor: motor_31
+    joint: right_hip_pitch
+    profile: cerb_r58_101_31
+  - motor: motor_32
+    joint: right_hip_roll
+    profile: cerb_r58_101_32
+  - motor: motor_33
+    joint: right_hip_yaw
+    profile: cerb_r58_101_33
+  - motor: motor_34
+    joint: right_knee_pitch
+    profile: cerb_r48_101_34
+  - motor: motor_35
+    joint: right_shank_yaw
+    profile: cerb_r48_101_35
+  - motor: motor_36
+    joint: right_ankle_pitch
+    profile: cerb_r48_101_36
+  - motor: motor_37
+    joint: right_ankle_roll
+    profile: vaxor_2550_37

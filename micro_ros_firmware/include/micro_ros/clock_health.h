@@ -12,6 +12,7 @@ typedef struct {
   uint32_t failures;
   int64_t offset_ns;
   uint64_t sync_epoch_ns;
+  uint8_t jump_suspects;
   bool have_sync;
   bool stable;
 } clock_health_t;

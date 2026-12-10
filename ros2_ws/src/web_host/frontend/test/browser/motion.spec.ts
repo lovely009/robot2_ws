@@ -24,7 +24,7 @@ const preview = { times: [0, 1, 2], duration: 2,
   source_to_robot: [[0, -1, 0], [1, 0, 0], [0, 0, 1]] };
 
 test('动作库标识已保存结果，改变单位后重新核对', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.route('**/robot_sim/models/demo_robot/urdf/demo_robot.urdf', route =>
     route.fulfill({body: '<robot name="demo_robot"/>', contentType: 'text/xml'}));
   await page.route('**/api/motion/sources/status', route => route.fulfill({json: {
@@ -49,7 +49,7 @@ test('动作库标识已保存结果，改变单位后重新核对', async ({ pa
 });
 
 test('保存状态的旧响应不会覆盖新转换选项', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.route('**/robot_sim/models/demo_robot/urdf/demo_robot.urdf', route =>
     route.fulfill({body: '<robot name="demo_robot"/>', contentType: 'text/xml'}));
   let release!: () => void;
@@ -80,28 +80,39 @@ test('保存状态的旧响应不会覆盖新转换选项', async ({ page }) => 
 
 test('调试页BVH播放在控制未就绪时显示原因并保留页面', async ({ page }) => {
   const messages: unknown[] = [];
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => {
+  await page.routeWebSocket('**/ws**', socket => {
     socket.onMessage(message => messages.push(message));
   });
   await page.route('**/api/actions', route => route.fulfill({json: {actions: []}}));
+  await page.route('**/api/motion/sources/status', route => route.fulfill({json: {
+    sources: [{name: 'walk.bvh', saved: true}],
+  }}));
   await page.route('**/robot_sim/models/demo_robot/urdf/demo_robot.urdf', route =>
     route.fulfill({body: '<robot name="demo_robot"/>', contentType: 'text/xml'}));
   let submitted: Record<string, unknown> | undefined;
+  let trajectoryCalls = 0;
+  await page.route('**/api/control/trajectory', route => {
+    trajectoryCalls++;
+    return route.fulfill({json: {accepted: true, published: true}});
+  });
   await page.route('**/api/motion/jobs', route => {
     submitted = route.request().postDataJSON();
     return route.fulfill({json: {...job, state: 'done', result_cached: true}});
   });
   await page.goto('/workbench/#/run');
+  await page.getByRole('tab', { name: '动作库' }).click();
   await page.locator('#actList .act-row').filter({hasText: 'walk.bvh'})
     .getByRole('button', {name: '播放', exact: true}).click();
   await expect(page).toHaveURL(/#\/run$/);
   await expect(page.locator('#actResult')).toContainText(/未就绪|待标定|未连接/);
   expect(submitted).toBeUndefined();
-  expect(messages.map(message => JSON.parse(String(message))).filter(message => message.op === 'publish')).toEqual([]);
+  expect(trajectoryCalls).toBe(0);
+  expect(messages.map(message => JSON.parse(String(message)))
+    .filter(message => ['control:joint_target', 'sim:joint_target'].includes(message.op))).toEqual([]);
 });
 
 test('服务重启使临时任务过期时自动恢复已保存的动作', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.addInitScript(() => {
     sessionStorage.setItem('robot2.motionJob', 'expired');
     sessionStorage.setItem('robot2.motionSelection', JSON.stringify({
@@ -136,7 +147,7 @@ async function localSources(page: import('@playwright/test').Page) {
 }
 
 test('动作库记住选择，换目标模型时读取所选模型URDF', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.route('**/api/runtime', route => route.fulfill({json: {control_mode: 'readonly', robot_model: ''}}));
   await page.addInitScript(() => {
     sessionStorage.setItem('robot2.motionSource', 'walk.bvh');
@@ -165,7 +176,7 @@ test('动作库记住选择，换目标模型时读取所选模型URDF', async (
 });
 
 test('已删除的动作库记忆回退到现有动作', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.addInitScript(() => sessionStorage.setItem('robot2.motionSource', 'deleted.bvh'));
   await page.goto('/workbench/#/motion');
   await expect(page.getByLabel('动作库 BVH', { exact: true })).toHaveValue('1-4.bvh');
@@ -173,7 +184,7 @@ test('已删除的动作库记忆回退到现有动作', async ({ page }) => {
 });
 
 test('恢复旧任务期间禁止新提交，恢复完成后可以导入', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.addInitScript(() => sessionStorage.setItem('robot2.motionJob', 'old'));
   let release!: () => void;
   const restored = new Promise<void>(resolve => { release = resolve; });
@@ -200,7 +211,7 @@ test('恢复旧任务期间禁止新提交，恢复完成后可以导入', async
 test('动作工作台导入、进度、播放、导出与切页恢复', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(e.message));
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   let polls = 0;
   await page.route('**/api/motion/**', route => {
     const path = new URL(route.request().url()).pathname;
@@ -238,7 +249,7 @@ test('动作工作台导入、进度、播放、导出与切页恢复', async ({
 });
 
 test('动作导入错误明确显示且可以重新提交', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.route('**/api/motion/jobs', route => route.fulfill({ status: 400, json: { error: 'BVH 文件格式错误' } }));
   await page.goto('/workbench/#/motion');
   await localSources(page);
@@ -251,7 +262,7 @@ test('动作导入错误明确显示且可以重新提交', async ({ page }) => 
 });
 
 test('陌生模型先确认肩肘腕映射再转换', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   const sources = ['Spine3', ...['Right', 'Left'].flatMap(s => ['UpperArm', 'LowerArm', 'Hand'].map(p => s + p))];
   const links = ['r_shoulder', 'r_elbow', 'r_wrist', 'l_shoulder', 'l_elbow', 'l_wrist'];
   let submitted = false;
@@ -284,7 +295,7 @@ test('陌生模型先确认肩肘腕映射再转换', async ({ page }) => {
 });
 
 test('转换期间服务丢失任务后可重新导入', async ({ page }) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.route('**/api/motion/**', route => new URL(route.request().url()).pathname.includes('/sources')
     ? route.fallback() : route.request().method() === 'POST'
       ? route.fulfill({ json: job })
@@ -306,7 +317,7 @@ const visualUrdf = `<robot name="fixture">
 </robot>`;
 
 async function modelPreview(page: import('@playwright/test').Page, urdf: string, ignoreLimits = false) {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   const data = { ...preview, source: { ...preview.source, frames: preview.source.frames.map(() => preview.source.frames[0]) },
     robot: { ...preview.robot, frames: preview.robot.frames.map(() => preview.robot.frames[0]),
       urdf, ignore_limits: ignoreLimits, joint_names: ['swivel'], joint_positions: [[0], [1], [1.5]] } };
@@ -351,7 +362,7 @@ test('明确选择几何预览后，零限位 CAD 实体也能播放', async ({p
 });
 
 test('实时跟随在流结束前更新姿态，停止和离开页面都会取消接收', async ({page}) => {
-  await page.routeWebSocket('ws://127.0.0.1:9090', socket => socket.close());
+  await page.routeWebSocket('**/ws**', socket => socket.close());
   await page.addInitScript(() => {
     const originalFetch = window.fetch;
     const probe = { stops: 0, send: (_value: object) => {} };

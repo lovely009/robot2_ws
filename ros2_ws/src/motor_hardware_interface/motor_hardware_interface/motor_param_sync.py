@@ -22,6 +22,8 @@ FIELD_INDEX = {
     'node_id': 7,
     'kp_max': 8,
     'kd_max': 9,
+    'p_max': 10,
+    'v_max': 11,
 }
 COMPARE_FIELDS = (
     'pos_min', 'pos_max', 'vel_limit', 'torque_limit',
@@ -92,17 +94,32 @@ def _entry_actual_value(entry, field):
     return float(getattr(entry, f'rec_{field}', math.nan))
 
 
+def _has_device_params(target, topo_entry=None):
+    """VAXOR 仅软件限位，无驱动板参数对象；优先依据拓扑协议与能力位判断。"""
+    if topo_entry is not None:
+        protocol = getattr(topo_entry, 'protocol', None)
+        cap_flags = getattr(topo_entry, 'capability_flags', None)
+        if protocol is not None and int(protocol) == 0:
+            return False
+        if cap_flags is not None and (int(cap_flags) & 0x08) == 0:
+            return False
+    return not str(target.get('template', '')).lower().startswith('vaxor')
+
+
 def diff_device_info(desired, device_info_msg, tol=1e-3):
-    """比对目标参数表与 MotorDeviceInfo，返回差异列表。"""
+    """比对目标参数表与 MotorDeviceInfo，返回差异列表（跳过无驱动板参数的 VAXOR）。"""
     actual_by_id = {int(e.motor_id): e for e in getattr(device_info_msg, 'params', [])}
+    topo_by_id = {int(t.motor_id): t for t in getattr(device_info_msg, 'topology', [])}
     diffs = []
     for mid in sorted(desired):
         target = desired[mid]
+        if not _has_device_params(target, topo_by_id.get(mid)):
+            continue
         entry = actual_by_id.get(mid)
         if entry is None:
             diffs.append(ParamDiff(mid, 'missing', 1.0, 0.0))
             continue
-        fields = list(COMPARE_FIELDS) + [k for k in ('kp_max', 'kd_max') if k in target]
+        fields = list(COMPARE_FIELDS) + [k for k in ('kp_max', 'kd_max', 'p_max', 'v_max') if k in target]
         for field in fields:
             expected = float(1 if target[field] else 0) if field == 'limit_protect' else float(target[field])
             actual = _entry_actual_value(entry, field)
@@ -114,13 +131,15 @@ def diff_device_info(desired, device_info_msg, tol=1e-3):
 def build_param_set_batches(desired, diffs, session_id, start_request_id=1, max_batch=MAX_BATCH):
     """将差异展开为稀疏 (motor_id, field, value) 目标，生成不超过 max_batch(16) 条/批的 ConfigRequest(PARAM_SET)。"""
     from builtin_interfaces.msg import Time
-    from can_bridge_msgs.msg import ConfigRequest, ParamSetTarget
+    from firmware_msgs.msg import ConfigRequest, ParamSetTarget
     from std_msgs.msg import Header
 
     fields_by_motor = {}
     for d in diffs:
         if d.field == 'missing':
-            fields_by_motor[d.motor_id] = list(COMPARE_FIELDS)
+            fields_by_motor[d.motor_id] = list(COMPARE_FIELDS) + [
+                k for k in ('kp_max', 'kd_max', 'p_max', 'v_max') if k in desired[d.motor_id]
+            ]
         elif d.field in FIELD_INDEX:
             fields_by_motor.setdefault(d.motor_id, [])
             if d.field not in fields_by_motor[d.motor_id]:
@@ -146,7 +165,6 @@ def build_param_set_batches(desired, diffs, session_id, start_request_id=1, max_
             session_id=int(session_id),
             request_id=req_id,
             kind=ConfigRequest.CONFIG_KIND_PARAM_SET,
-            count=len(chunk),
             targets=chunk,
             command=0,
             motor_id=MOTOR_ID_NONE,
@@ -158,7 +176,7 @@ def build_param_set_batches(desired, diffs, session_id, start_request_id=1, max_
 def build_system_command_request(command, session_id, request_id, motor_id=MOTOR_ID_NONE):
     """构造单条 ConfigRequest(SYSTEM_COMMAND)。"""
     from builtin_interfaces.msg import Time
-    from can_bridge_msgs.msg import ConfigRequest
+    from firmware_msgs.msg import ConfigRequest
     from std_msgs.msg import Header
 
     return ConfigRequest(
@@ -166,7 +184,6 @@ def build_system_command_request(command, session_id, request_id, motor_id=MOTOR
         session_id=int(session_id),
         request_id=int(request_id),
         kind=ConfigRequest.CONFIG_KIND_SYSTEM_COMMAND,
-        count=0,
         targets=[],
         command=int(command),
         motor_id=int(motor_id),
@@ -197,8 +214,8 @@ def main(argv=None):  # pragma: no cover - ROS 2 CLI
 
     import rclpy
     from rclpy.node import Node
-    from can_bridge_msgs.msg import SystemCommand
-    from can_bridge_msgs.srv import ExecuteConfig, GetDeviceInfo
+    from firmware_msgs.msg import ConfigRequest, ConfigResult
+    from firmware_msgs.srv import ExecuteConfig, GetDeviceInfo
 
     rclpy.init()
     node = Node('motor_param_sync')
@@ -221,22 +238,29 @@ def main(argv=None):  # pragma: no cover - ROS 2 CLI
 
         if not cfg_cli.wait_for_service(timeout_sec=5.0):
             raise RuntimeError('/motor/execute_config 服务不可用')
-        req_id = 1
-        batches = build_param_set_batches(desired, diffs, info.session_id, start_request_id=req_id)
+        batches = build_param_set_batches(desired, diffs, info.session_id, start_request_id=0)
         for batch in batches:
+            batch.request_id = 0
             res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=batch, timeout_ms=5000))
-            print(f'[PARAM_SET] req={batch.request_id} count={batch.count} status={res.result.status} err={res.result.error_code} ok={res.result.completed_targets}')
-            req_id += 1
+            print(f'[PARAM_SET] req={batch.request_id} count={len(batch.targets)} status={res.result.status} err={res.result.error_code} ok={res.result.completed_targets}')
+            if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                print(f'[ERROR] PARAM_SET 失败 (status={res.result.status}, err={res.result.error_code})，已中止后续保存', file=sys.stderr)
+                return 1
         if args.save_device:
             for mid in sorted({d.motor_id for d in diffs}):
-                req = build_system_command_request(SystemCommand.COMMAND_SAVE_DEVICE, info.session_id, req_id, mid)
+                req = build_system_command_request(ConfigRequest.COMMAND_SAVE_DEVICE, info.session_id, 0, mid)
                 res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=req, timeout_ms=5000))
                 print(f'[SAVE_DEVICE] motor={mid} status={res.result.status}')
-                req_id += 1
+                if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                    print(f'[ERROR] SAVE_DEVICE 失败 (motor={mid}, status={res.result.status})', file=sys.stderr)
+                    return 1
         if args.sync_w25:
-            req = build_system_command_request(SystemCommand.COMMAND_SYNC_W25, info.session_id, req_id, MOTOR_ID_NONE)
+            req = build_system_command_request(ConfigRequest.COMMAND_SYNC_W25, info.session_id, 0, MOTOR_ID_NONE)
             res = _call_sync(node, cfg_cli, ExecuteConfig.Request(request=req, timeout_ms=5000))
             print(f'[SYNC_W25] status={res.result.status} err={res.result.error_code} ok={res.result.completed_targets}')
+            if res.result.status != ConfigResult.STATUS_SUCCEEDED:
+                print(f'[ERROR] SYNC_W25 失败 (status={res.result.status}, err={res.result.error_code})', file=sys.stderr)
+                return 1
         return 0
     finally:
         node.destroy_node()

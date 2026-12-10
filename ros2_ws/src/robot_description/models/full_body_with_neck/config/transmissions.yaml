@@ -1,0 +1,557 @@
+transmissions:
+  direct_motor_01:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_01
+    joints:
+    - waist_yaw
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_08:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_08
+    joints:
+    - left_shoulder_pitch
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_09:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_09
+    joints:
+    - left_shoulder_roll
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_10:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_10
+    joints:
+    - left_shoulder_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_11:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_11
+    joints:
+    - left_elbow_pitch
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_12:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_12
+    joints:
+    - left_forearm_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_17:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_17
+    joints:
+    - right_shoulder_pitch
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_18:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_18
+    joints:
+    - right_shoulder_roll
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_19:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_19
+    joints:
+    - right_shoulder_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_20:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_20
+    joints:
+    - right_elbow_pitch
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_21:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_21
+    joints:
+    - right_forearm_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_24:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_24
+    joints:
+    - left_hip_pitch
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_25:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_25
+    joints:
+    - left_hip_roll
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_26:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_26
+    joints:
+    - left_hip_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_27:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_27
+    joints:
+    - left_knee_pitch
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_28:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_28
+    joints:
+    - left_shank_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_29:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_29
+    joints:
+    - left_ankle_pitch
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_30:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_30
+    joints:
+    - left_ankle_roll
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_31:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_31
+    joints:
+    - right_hip_pitch
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_32:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_32
+    joints:
+    - right_hip_roll
+    actuator_reduction:
+    - 1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_33:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_33
+    joints:
+    - right_hip_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_34:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_34
+    joints:
+    - right_knee_pitch
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_35:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_35
+    joints:
+    - right_shank_yaw
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_36:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_36
+    joints:
+    - right_ankle_pitch
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  direct_motor_37:
+    plugin: transmission_interface/SimpleTransmission
+    actuators:
+    - motor_37
+    joints:
+    - right_ankle_roll
+    actuator_reduction:
+    - -1
+    joint_reduction:
+    - 1
+    joint_offset:
+    - 0
+  waist:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_02
+    - motor_03
+    joints:
+    - waist_pitch
+    - waist_roll
+    actuator_reduction:
+    - 1
+    - -1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '0'
+      joint1_origin: 0.085830757270000002 1.598231508e-13 1.100417778
+      joint1_axis: -2.9245016065045106e-15 1 2.2795718549048604e-15
+      joint2_origin: 0.085830757270000002 1.598231508e-13 1.100417778
+      joint2_axis: 1 1.9833500397600005e-09 3.2492467706905025e-15
+      motor1_bounds: -1.01963 1.31242
+      motor1_origin: 0.069348040951947673 -0.050999999049840178 1.0532132750571772
+      motor1_axis: 2.2204460575221187e-16 -1 0
+      motor1_ball: 0.11900732346330153 -0.050999999049840178 1.0590249791412623
+      motor1_platform: 0.12612323140199999 -0.050999999049255243 1.1004177780081763
+      motor1_length: '0.041999999331295626'
+      motor2_bounds: -1.03 1.29369
+      motor2_origin: 0.069346225916819257 0.050999999050159853 1.053213329586042
+      motor2_axis: 2.2204460575221187e-16 -1 0
+      motor2_ball: 0.11900732468749151 0.050999999050159853 1.0590249826540621
+      motor2_platform: 0.12612323438799999 0.050999999050744836 1.1004177809070266
+      motor2_length: '0.041999999024719167'
+  hips:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_04
+    - motor_05
+    joints:
+    - pelvis_roll
+    - pelvis_pitch
+    actuator_reduction:
+    - 1
+    - 1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '0'
+      joint1_origin: 0.02533228106356316 1.5986161786235994e-13 0.92717753037636019
+      joint1_axis: 0.94408902036373843 7.3206029129925788e-17 -0.32969064534596199
+      joint2_origin: 0.02533228106356316 1.5986161786235994e-13 0.92717753037636019
+      joint2_axis: -1.4015857281983412e-10 1 1.8855419148330372e-11
+      motor1_bounds: -0.72714 1.07707
+      motor1_origin: 0.049686766523563172 -0.071999335429840175 1.0261836116863603
+      motor1_axis: 0.32969064529370901 -2.0962987364959276e-16 0.94408902038198583
+      motor1_ball: 0.057889761400563178 -0.10474185645984019 1.0233189976343604
+      motor1_platform: 0.11160251872776641 -0.07151999323927169 1.0079486533401243
+      motor1_length: '0.064999999840465714'
+      motor2_bounds: -1.07699 0.727115
+      motor2_origin: 0.049686766283563145 0.071999335430159864 1.0261836110063602
+      motor2_axis: 0.32969064529370901 -2.0962987364959276e-16 0.94408902038198583
+      motor2_ball: 0.057890377933563136 0.10474297032015986 1.0233187815673603
+      motor2_platform: 0.1116025149766921 0.071520008160728385 1.007948652645724
+      motor2_length: '0.064999998026573858'
+  left_shoulder:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_07
+    - motor_06
+    joints:
+    - left_scapula_yaw
+    - left_scapula_roll
+    actuator_reduction:
+    - 1
+    - -1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '1'
+      joint1_origin: 0.025830765212000499 0.058999744878519812 1.3111177768268039
+      joint1_axis: -4.9960036108132025e-16 1.479999989228986e-08 1
+      joint2_origin: 0.054330765202000503 0.06399974523695981 1.3314177767528039
+      joint2_axis: 1 1.9999999434361371e-09 0
+      motor1_bounds: -1.09484 1.409
+      motor2_bounds: -1.4273 0.525729
+      motor2_origin: 0.048330757079599981 0.095200001826959813 1.22891777659104
+      motor2_axis: -2.000000165480742e-09 1 -1.4800000058823315e-08
+      motor2_ball: 0.067963432209600494 0.095199743345825136 1.2327333154150437
+      motor2_platform: 0.025330766715000473 0.097499746287959793 1.3239177750170039
+      motor2_length: '0.10068485414206944'
+  left_wrist:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_13
+    - motor_14
+    joints:
+    - left_wrist_pitch
+    - left_wrist_roll
+    actuator_reduction:
+    - 1
+    - -1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '0'
+      joint1_origin: 0.021330764899265067 0.23738069291284436 0.87165018063846156
+      joint1_axis: -1.0790991045172468e-07 0.98480775554193756 0.17364816332008695
+      joint2_origin: 0.021330764899265067 0.23738069291284436 0.87165018063846156
+      joint2_axis: 0.99999999999999412 1.099157137462573e-07 -1.8342063984038811e-09
+      motor1_bounds: -1.42814 1.42754
+      motor1_origin: 0.0013307650389253693 0.21923463111684896 0.97151633864432596
+      motor1_axis: -1 2.7589213367598748e-09 6.2326626253223038e-10
+      motor1_ball: 0.0013307650668302803 0.22885763695724054 0.97384179738532617
+      motor1_platform: 0.0013307648950923196 0.24746657405991768 0.87406225113617553
+      motor1_length: '0.1015000019200876'
+      motor2_bounds: -1.38975 1.42503
+      motor2_origin: 0.041330764389633443 0.22531231671293178 0.9370480689202394
+      motor2_axis: -0.99999999999999989 1.5532979855010509e-08 2.8756825173612713e-09
+      motor2_ball: 0.041330764546086599 0.2350409632053593 0.93888203762566758
+      motor2_platform: 0.041330764945092656 0.24746657377654624 0.87406225108580737
+      motor2_length: '0.066000003978331959'
+  right_shoulder:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_16
+    - motor_15
+    joints:
+    - right_scapula_yaw
+    - right_scapula_roll
+    actuator_reduction:
+    - 1
+    - 1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '1'
+      joint1_origin: 0.025830765448000517 -0.059000255121480188 1.3111177785732038
+      joint1_axis: -4.9960036108132025e-16 1.479999989228986e-08 1
+      joint2_origin: 0.058630765458000528 -0.064000254754440197 1.3314177786472039
+      joint2_axis: 1 1.9999999434361371e-09 0
+      motor1_bounds: -1.409 1.09484
+      motor2_bounds: -1.4273 0.525729
+      motor2_origin: 0.048330757460400012 -0.095199998173040201 1.2289177794089601
+      motor2_axis: -2.000000165480742e-09 1 -1.4800000058823315e-08
+      motor2_ball: 0.067963432590400524 -0.09520025731578638 1.2327333182329638
+      motor2_platform: 0.025330767105000505 -0.097500254012040211 1.3239177779040039
+      motor2_length: '0.10068485405805744'
+  right_wrist:
+    plugin: robot_transmission/ParallelLinkageTransmission
+    actuators:
+    - motor_22
+    - motor_23
+    joints:
+    - right_wrist_pitch
+    - right_wrist_roll
+    actuator_reduction:
+    - -1
+    - 1
+    joint_reduction:
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    parameters:
+      direct_first: '0'
+      joint1_origin: 0.01933076583577676 -0.23736385127928125 0.87174866842223486
+      joint1_axis: -1.9131567996349179e-09 0.98480775044519231 -0.17364819222519975
+      joint2_origin: 0.01933076583577676 -0.23736385127928125 0.87174866842223486
+      joint2_axis: 1 1.8688208190546472e-09 1.3338117941759063e-10
+      motor1_bounds: -1.42754 1.42814
+      motor1_origin: 0.039330765331014962 -0.21921778664233582 0.97161482600835125
+      motor1_axis: -0.99999999999999989 -1.926408462086035e-08 2.9815958296789749e-09
+      motor1_ball: 0.039330765523821483 -0.22884079281869835 0.97394028604887672
+      motor1_platform: 0.039330765724303766 -0.24744973244232077 0.87416074027043689
+      motor1_length: '0.10150000191954381'
+      motor2_bounds: -1.42503 1.38975
+      motor2_origin: -0.00066923396908788284 -0.22529547287188476 0.93714655731901897
+      motor2_axis: -1 -6.4900235099988655e-09 7.2919451918740818e-10
+      motor2_ball: -0.00066923390476366154 -0.2350241196957496 0.93898052259529474
+      motor2_platform: -0.00066923412569628617 -0.24744973226046196 0.87416074022007551
+      motor2_length: '0.066000000263478187'
+  neck_rbf:
+    plugin: robot_transmission/NeckRbfTransmission
+    actuators:
+    - neck_servo_1
+    - neck_servo_2
+    - neck_servo_3
+    - neck_servo_4
+    - neck_servo_5
+    - neck_servo_6
+    - neck_servo_7
+    - neck_servo_8
+    joints:
+    - neck_yaw
+    - neck_pitch
+    - neck_roll
+    actuator_reduction:
+    - 1
+    - 1
+    - 1
+    - 1
+    - 1
+    - 1
+    - 1
+    - 1
+    joint_reduction:
+    - 1
+    - 1
+    - 1
+    joint_offset:
+    - 0
+    - 0
+    - 0
+    parameters:
+      sigma: '33.329218622'
+      centers: 0.025263 -0.036028 -0.030684 -30.150395 -0.586403 -0.785759 -0.295504
+        -29.657189 0.165610 0.590711 29.879420 -0.152461 29.662087 -0.292579 0.374622
+        0.134687 -0.626438 -24.803356 -0.223046 -0.483127 24.656053
+      weights: 276.446263 -16.088706 -53.748551 572.679152 -512.596661 -157.672465
+        902.416347 563.393432 -30.876576 -150.270548 283.720906 -154.231891 -67.996508
+        7.783135 197.202330 -51.224964 184.311236 -6.237666 -5.230208 -54.448544 190.268098
+        62.052323 220.316612 -120.342729 171.799807 -4.531632 -6.276958 -60.631064
+        191.215804 61.968402 193.816905 -124.286566 -34.062898 -152.221018 287.774850
+        -156.825535 -70.196882 7.456840 195.463786 -51.598005 -282.815069 165.421774
+        -254.658740 -72.141118 135.166280 9.225870 -854.134782 -107.595395 -284.802762
+        163.927796 -251.581300 -74.401000 134.139870 9.185895 -855.081198 -108.345773
+      linear: 2003.621931 2027.067190 2113.058862 1868.765199 2208.619127 2102.595937
+        1903.165794 1884.708283 -24.586926 -21.189412 2.063753 2.679950 -5.517657
+        -3.507771 1.958944 1.150116 1.960801 2.104810 -8.711389 12.108096 -4.440439
+        3.641053 -20.880246 -19.401570 -1.031311 -0.196074 20.070075 22.022192 3.518406
+        2.836670 1.987834 0.161940
+      joint_to_rbf_index: 2 1 0
+      joint_signs: 1 1 1
+      rot_min_deg: -30.150395 -29.657189 -24.803356
+      rot_max_deg: 29.662087 29.879420 24.656053
+      rot_margin_deg: '5.0'
+      max_inverse_residual_raw: '250.0'

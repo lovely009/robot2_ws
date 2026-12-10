@@ -21,14 +21,17 @@ typedef struct {
 // 失败由 sensor_task 延后重试，避免阻塞其他任务。
 bool imu_try_init(void);
 
-// 读一次传感器并更新姿态；须在 sensor_task 的 EXTI 信号量唤醒后调用。
+// 读一次传感器并按显式 dt_s 更新姿态；须在 sensor_task 的 EXTI 信号量唤醒后调用。
 // 本次传输失败时返回 false，调用方不得发布该样本。
+bool imu_update_dt(float dt_s);
 bool imu_update(void);
 
 // 拷贝当前数据（供发布层读取）
 void imu_get_data(imu_data_t *out);
 
 bool imu_ready(void);
+bool imu_gyro_calibrated(void);
+void imu_get_gyro_bias_rad_s(float out[3]);
 
 #ifdef __cplusplus
 }

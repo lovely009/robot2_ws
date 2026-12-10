@@ -3,13 +3,53 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
-from urllib.parse import urlsplit
+import tempfile
 
 from .motion import MotionJobs
 from .motion_cache import FILES, digest, result_key
 
 _CATALOG_CACHE_LIMIT = 8
+_CATALOG_CACHE_FILE = 'catalog_cache.json'
+
+
+def _read_disk_catalog_cache(cache_dir: Path) -> dict:
+    path = cache_dir / _CATALOG_CACHE_FILE
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return {}
+    entries = data.get('entries')
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        fp: sources
+        for fp, sources in entries.items()
+        if isinstance(fp, str) and isinstance(sources, list)
+    }
+
+
+def _write_disk_catalog_cache(cache_dir: Path, entries: dict) -> None:
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        trimmed = dict(list(entries.items())[-_CATALOG_CACHE_LIMIT:])
+        payload = json.dumps({'version': 1, 'entries': trimmed}, ensure_ascii=False)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=cache_dir, delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+            os.replace(temporary, cache_dir / _CATALOG_CACHE_FILE)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class _CatalogJobs(MotionJobs):
@@ -104,8 +144,23 @@ def source_statuses(jobs, request):
         if cached is not None:
             return copy.deepcopy(cached)
 
+    disk_entries = _read_disk_catalog_cache(jobs.cache.directory)
+    disk_cached = disk_entries.get(fingerprint)
+    if disk_cached is not None:
+        with jobs.lock:
+            cache = getattr(jobs, '_catalog_cache', None)
+            if cache is None:
+                cache = {}
+                jobs._catalog_cache = cache
+            cache.pop(fingerprint, None)
+            cache[fingerprint] = copy.deepcopy(disk_cached)
+            while len(cache) > _CATALOG_CACHE_LIMIT:
+                cache.pop(next(iter(cache)))
+        return copy.deepcopy(disk_cached)
+
     inspector = _CatalogJobs(jobs.actions_dir, jobs.profiles_dir, jobs.models_root,
                              jobs.cache.directory)
+    inspector._robot_cache = {}
     digest_cache = {}
     try:
         sources = []
@@ -134,46 +189,7 @@ def source_statuses(jobs, request):
         cache[fingerprint] = copy.deepcopy(sources)
         while len(cache) > _CATALOG_CACHE_LIMIT:
             cache.pop(next(iter(cache)))
+        disk_entries.pop(fingerprint, None)
+        disk_entries[fingerprint] = copy.deepcopy(sources)
+    _write_disk_catalog_cache(jobs.cache.directory, disk_entries)
     return sources
-
-
-def handle_motion_catalog(handler, jobs):
-    if urlsplit(handler.path).path != '/api/motion/sources/status':
-        return False
-
-    def send(code, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        handler.send_response(code)
-        handler.send_header('Content-Type', 'application/json; charset=utf-8')
-        handler.send_header('Content-Length', str(len(body)))
-        handler.send_header('Cache-Control', 'no-store')
-        handler.end_headers()
-        handler.wfile.write(body)
-
-    try:
-        if handler.command != 'POST':
-            send(405, {'error': '请提交目标模型和转换选项'})
-            return True
-        from .bff.security import same_origin
-        origin = handler.headers.get('Origin')
-        if origin is not None and not same_origin(origin, handler.headers.get('Host', '')):
-            send(403, {'error': '只接受同源动作请求'})
-            return True
-        if handler.headers.get_content_type() != 'application/json':
-            send(415, {'error': '动作请求必须为 application/json'})
-            return True
-        length = int(handler.headers.get('Content-Length', '0'))
-        if not 0 < length <= 24 * 1024 * 1024:
-            send(413, {'error': '模型文件不能超过 24 MB'})
-            return True
-        request = json.loads(handler.rfile.read(length))
-        if not isinstance(request, dict):
-            raise ValueError('动作请求必须是 JSON 对象')
-        # Library identity always comes from the source tree.
-        request.pop('bvh_text', None)
-        send(200, {'sources': source_statuses(jobs, request)})
-    except ImportError:
-        send(503, {'error': '转换组件未就绪，请构建 bvh_broadcaster 并加载 ROS 工作区环境'})
-    except Exception as exc:
-        send(400, {'error': str(exc)})
-    return True

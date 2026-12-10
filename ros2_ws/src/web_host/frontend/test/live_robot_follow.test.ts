@@ -109,13 +109,13 @@ describe('live_robot_follow', () => {
     const controlJoints = state.modelJoints.map((j: any) => j.name);
 
     const noLease = detectLiveFollowTarget(state, 'full_body_robot', 'full_body_robot', controlJoints, {
-      isBff: true, isOwner: false, now,
+      isOwner: false, now,
     });
     expect(noLease.ready).toBe(false);
     expect(noLease.reason).toContain('控制权');
 
     const mismatch = detectLiveFollowTarget(state, 'full_body_robot', 'other_model', controlJoints, {
-      isBff: true, isOwner: true, now,
+      isOwner: true, now,
     });
     expect(mismatch.ready).toBe(false);
 
@@ -123,7 +123,7 @@ describe('live_robot_follow', () => {
     state.controlStates.byId.get(14).policy_enabled = false;
     state.controlStates.byId.get(14).control_lifecycle = 2;
     const partial = detectLiveFollowTarget(state, 'full_body_robot', 'full_body_robot', controlJoints, {
-      isBff: true, isOwner: true, now,
+      isOwner: true, now,
     });
     expect(partial.ready).toBe(true);
     expect(partial.mode).toBe('host');
@@ -160,7 +160,7 @@ describe('live_robot_follow', () => {
       'full_body_robot',
       'full_body_robot',
       ['left_shoulder_pitch', 'waist_yaw'],
-      { isBff: true, isOwner: true, now },
+      { isOwner: true, now },
     );
     expect(res.ready).toBe(true);
     expect(res.mode).toBe('sim_external');

@@ -36,6 +36,7 @@
     "protocols": [
       "blackmagic",
       "cmsis-dap",
+      "dfu",
       "jlink",
       "stlink"
     ]

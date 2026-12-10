@@ -11,8 +11,20 @@
  * MPU 区域须与链接脚本一致，见 ConfigureMpuNonCacheRegions()。
  */
 
+#include "fatal_error.h"
 #include "pins_arduino.h"
 #include "stm32h7xx_hal.h"
+
+#include <stdint.h>
+
+extern "C" {
+extern uint8_t __itcm_start__;
+extern uint8_t __itcm_end__;
+extern uint8_t __ram_d2_start__;
+extern uint8_t __ram_d2_end__;
+extern uint8_t __ram_d3_start__;
+extern uint8_t __ram_d3_end__;
+}
 
 #ifndef DM_MC_EXPECTED_SYSCLK_HZ
 #define DM_MC_EXPECTED_SYSCLK_HZ 480000000U
@@ -42,15 +54,47 @@ constexpr uint32_t kExpectedPclk2Hz = 120000000U;
   }
 }
 
-// MPU 非缓存区域：为 DMA/BDMA 缓冲池建立非缓存内存，并在此前后正确
-// 保存/恢复 D-Cache 状态（Arduino 核心可能已开启 D-Cache）。
-// 与链接脚本 stm32h723vgt6.ld 的对应关系（改动必须两处同步）：
-//   D2 SRAM  0x30000000 / 32 KiB -> .dma_noinit （DMA1/DMA2 缓冲池）
-//   D3 SRAM4 0x38000000 / 16 KiB -> .bdma_noinit（BDMA 缓冲池）
-// 必须在任何 DMA 缓冲被 CPU 写入之前调用；缓冲地址与时钟无关，
-// 由 SystemClock_Config() 在时钟树配置前调用即可。
+// 阻止 GCC -O2 (-fdelete-null-pointer-checks) 对位于 0x00000000 的 ITCM 链接符号
+// 做“对象地址必非空”假设，防止 `itcm_start != 0` 被折叠为恒真并裁掉整个时钟/MPU配置。
+inline uintptr_t LinkerSymbolAddr(const void *sym)
+{
+  uintptr_t addr = reinterpret_cast<uintptr_t>(sym);
+  asm("" : "+r"(addr));
+  return addr;
+}
+
+// MPU 区域配置：
+//   Region 3: 0x60000000 / 512 MiB -> NO_ACCESS + XN（屏蔽未映射 FMC/OCTOSPI2，防 M7 投机预取）
+//   Region 4: 0x80000000 / 512 MiB -> NO_ACCESS + XN（屏蔽未映射 FMC/OCTOSPI1，防 M7 投机预取）
+//   Region 5: ITCM     0x00000000 / 64 KiB -> 只读 + 可执行（防空指针写 0x0 踩坏向量表与热代码）
+//   Region 6: D2 SRAM  0x30000000 / 32 KiB -> .dma_noinit （DMA1/DMA2 非缓存缓冲池）
+//   Region 7: D3 SRAM4 0x38000000 / 16 KiB -> .bdma_noinit（BDMA 非缓存缓冲池）
+// 与链接脚本 stm32h723vgt6.ld 一一对应（改动必须两处同步）；在任何 DMA 缓冲写入前由
+// SystemClock_Config() 调用，并正确保存/恢复 D-Cache 状态。
 void ConfigureMpuNonCacheRegions()
 {
+  // D2 SRAM1/2 时钟复位默认关闭：先于任何 .dma_noinit 访问与 MPU 区域配置打开，避免早期 BusFault。
+  __HAL_RCC_D2SRAM1_CLK_ENABLE();
+  __HAL_RCC_D2SRAM2_CLK_ENABLE();
+
+  // 校验芯片选项字节 TCM_AXI_SHARED == 00（出厂默认 64 KiB ITCM + 320 KiB AXI SRAM）。
+  if ((FLASH->OPTSR2_CUR & FLASH_OPTSR2_TCM_AXI_SHARED_Msk) != 0U) {
+    ClockFatal();
+  }
+
+  // 运行期校验链接脚本导出的 ITCM/DMA/BDMA 区域地址与尺寸，防止链接脚本改动后 MPU 脱节。
+  const uintptr_t itcm_start = LinkerSymbolAddr(&__itcm_start__);
+  const uintptr_t itcm_size = LinkerSymbolAddr(&__itcm_end__) - itcm_start;
+  const uintptr_t d2_start = LinkerSymbolAddr(&__ram_d2_start__);
+  const uintptr_t d2_size = LinkerSymbolAddr(&__ram_d2_end__) - d2_start;
+  const uintptr_t d3_start = LinkerSymbolAddr(&__ram_d3_start__);
+  const uintptr_t d3_size = LinkerSymbolAddr(&__ram_d3_end__) - d3_start;
+  if (itcm_start != 0x00000000U || itcm_size != 64U * 1024U ||
+      d2_start != 0x30000000U || d2_size != 32U * 1024U ||
+      d3_start != 0x38000000U || d3_size != 16U * 1024U) {
+    ClockFatal();
+  }
+
 #if defined(__MPU_PRESENT) && (__MPU_PRESENT == 1U)
   const bool dcache_was_enabled = (SCB->CCR & SCB_CCR_DC_Msk) != 0U;
 
@@ -60,6 +104,41 @@ void ConfigureMpuNonCacheRegions()
   }
 
   HAL_MPU_Disable();
+
+  // 屏蔽未使用的外部存储映射空间（OCTOSPI2 仅走间接寄存器模式），防止 Cortex-M7 投机预取。
+  MPU_Region_InitTypeDef ext_guard = {};
+  ext_guard.Enable = MPU_REGION_ENABLE;
+  ext_guard.AccessPermission = MPU_REGION_NO_ACCESS;
+  ext_guard.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  ext_guard.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+  ext_guard.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+  ext_guard.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+  ext_guard.TypeExtField = MPU_TEX_LEVEL0;
+  ext_guard.SubRegionDisable = 0x00U;
+  ext_guard.Size = MPU_REGION_SIZE_512MB;
+
+  ext_guard.Number = MPU_REGION_NUMBER3;
+  ext_guard.BaseAddress = 0x60000000U;
+  HAL_MPU_ConfigRegion(&ext_guard);
+
+  ext_guard.Number = MPU_REGION_NUMBER4;
+  ext_guard.BaseAddress = 0x80000000U;
+  HAL_MPU_ConfigRegion(&ext_guard);
+
+  // ITCM 0x00000000 / 64 KiB：只读 + 可执行，保护中断向量表与热代码免遭空指针写破坏。
+  MPU_Region_InitTypeDef itcm = {};
+  itcm.Enable = MPU_REGION_ENABLE;
+  itcm.Number = MPU_REGION_NUMBER5;
+  itcm.BaseAddress = 0x00000000U;
+  itcm.Size = MPU_REGION_SIZE_64KB;
+  itcm.AccessPermission = MPU_REGION_PRIV_RO;
+  itcm.DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE;
+  itcm.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+  itcm.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+  itcm.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+  itcm.TypeExtField = MPU_TEX_LEVEL1;
+  itcm.SubRegionDisable = 0x00U;
+  HAL_MPU_ConfigRegion(&itcm);
 
   MPU_Region_InitTypeDef region = {};
   region.Enable = MPU_REGION_ENABLE;
@@ -85,6 +164,14 @@ void ConfigureMpuNonCacheRegions()
 
   // 显式区域之外，特权代码继续使用架构默认内存映射。
   HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+
+  // 开启独立 MemManage / BusFault / UsageFault 向量：使 ITCM 只读 MPU 抓到空指针写时
+  // 精准进 MemManage_Handler 并记录 MMFAR，而非笼统升级为 HardFault。
+  SCB->SHCSR |= SCB_SHCSR_MEMFAULTENA_Msk |
+                SCB_SHCSR_BUSFAULTENA_Msk |
+                SCB_SHCSR_USGFAULTENA_Msk;
+  __DSB();
+  __ISB();
 
   if (dcache_was_enabled) {
     SCB_EnableDCache();

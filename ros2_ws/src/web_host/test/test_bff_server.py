@@ -14,7 +14,6 @@ import websockets
 
 from web_host.bff.app import create_app
 from web_host.bff.lease import ControlLeaseManager
-from web_host.bff.recorder import RosbagRecorder
 from web_host.bff.ros_gateway import MockRosGateway, RosGatewayThread
 
 
@@ -30,7 +29,6 @@ def test_lease_lifecycle_pin_preemption_and_disconnect(tmp_path):
         ros_gateway=gw,
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         pin='2468',
         lease_ttl_s=2.0,
     )
@@ -109,7 +107,6 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
         ros_gateway=gw,
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         control_mode='bench',
     )
     with TestClient(app) as client:
@@ -186,23 +183,57 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
             assert any(p.topic == '/control/joint_target' and p.payload['positions'] == [0.3] and p.payload['frame_id'] == 'ws-frame-1' for p in gw.publishes)
             assert any(p.topic == '/robot_sim/joint_position_target' and p.payload['positions'] == [0.4] and p.payload['frame_id'] == 'sim-session-9' for p in gw.publishes)
 
-    # Readonly mode blocks writes even with valid lease token
+    # Readonly mode blocks lease acquisition and writes
     ro_app = create_app(
         ros_gateway=MockRosGateway(),
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         control_mode='readonly',
     )
     with TestClient(ro_app) as ro_client:
-        acq = ro_client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
+        acq_ro = ro_client.post('/api/control/lease/acquire', json={'client_id': 'c1'})
+        assert acq_ro.status_code == 403
+        assert acq_ro.json()['detail']['code'] == 'readonly_mode'
         r = ro_client.post(
             '/api/control/joint-target',
             json={'names': ['j1'], 'positions': [0.1]},
-            headers={'X-Client-Id': 'c1', 'X-Lease-Token': acq['token']},
+            headers={'X-Client-Id': 'c1', 'X-Lease-Token': 'fake'},
         )
         assert r.status_code == 403
         assert r.json()['detail']['code'] == 'readonly_mode'
+
+    # Unauthenticated lease release and WS client_id hijacking are rejected/isolated
+    sec_gw = MockRosGateway()
+    sec_app = create_app(
+        ros_gateway=sec_gw,
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        control_mode='bench',
+        pin='4321',
+    )
+    with TestClient(sec_app) as client:
+        owner = client.post(
+            '/api/control/lease/acquire',
+            json={'client_id': 'op1', 'pin': '4321'},
+        ).json()
+        # Omitting token -> 422 validation error; wrong token -> 403
+        assert client.post('/api/control/lease/release', json={'client_id': 'op1'}).status_code == 422
+        assert client.post('/api/control/lease/release', json={'client_id': 'op1', 'token': 'wrong'}).status_code == 403
+        assert client.get('/api/control/lease').json()['owner_id'] == 'op1'
+        # Duplicate WS client_id must receive a fresh id and not disconnect/hijack op1
+        with client.websocket_connect('/ws?client_id=op1') as ws1:
+            hello1 = ws1.receive_json()
+            assert hello1['client_id'] == 'op1'
+            with client.websocket_connect('/ws?client_id=op1') as ws2:
+                hello2 = ws2.receive_json()
+                assert hello2['client_id'] != 'op1'
+            # Closing ws2 must NOT revoke op1 lease or send stop
+            assert client.get('/api/control/lease').json()['owner_id'] == 'op1'
+            assert sec_gw.stop_count == 0
+        # Valid release with token succeeds
+        rel = client.post('/api/control/lease/release', json={'client_id': 'op1', 'token': owner['token']})
+        assert rel.status_code == 200
+        assert rel.json()['owner_id'] is None
 
 
 def test_diagnostics_omits_sim_position_when_sim_disabled(tmp_path):
@@ -210,7 +241,6 @@ def test_diagnostics_omits_sim_position_when_sim_disabled(tmp_path):
         ros_gateway=MockRosGateway(enable_sim=False),
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         control_mode='bench',
     )
     with TestClient(app) as client:
@@ -225,7 +255,6 @@ def test_sim_joint_target_returns_published_false_when_sim_disabled(tmp_path):
         ros_gateway=RosGatewayThread(node_name='web_host_bff_no_sim', enable_sim=False),
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         control_mode='bench',
     )
     with TestClient(app) as client:
@@ -273,7 +302,6 @@ def test_unified_same_origin_and_static_cache_headers(tmp_path):
         ros_gateway=MockRosGateway(),
         web_root=web_root,
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
     )
     with TestClient(app) as client:
         # Cross-origin and malformed origins rejected across all mutating endpoints
@@ -319,55 +347,27 @@ def test_unified_same_origin_and_static_cache_headers(tmp_path):
         assert client.get('/workbench/%2e%2e/%2e%2e/etc/passwd').status_code == 404
 
 
-def test_rosbag_recorder_lifecycle_and_download(tmp_path):
-    pytest.importorskip('rclpy')
-    from rclpy.serialization import serialize_message
-    from sensor_msgs.msg import JointState
-
+def test_recordings_routes_removed_and_unit_log_forwards_unit_name(tmp_path):
     gw = MockRosGateway()
-    gw.start()
-    rec_dir = tmp_path / 'recordings'
-    recorder = RosbagRecorder(rec_dir, gw)
+    seen_unit_log: list[dict] = []
 
+    def _unit_log_handler(req):
+        seen_unit_log.append(req)
+        return {'ok': True, 'error': '', 'text': 'line1'}
+
+    gw.register_service_handler('/bench/get_unit_log', _unit_log_handler)
     app = create_app(
         ros_gateway=gw,
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=rec_dir,
     )
     with TestClient(app) as client:
-        r_start = client.post('/api/recordings/start', json={'name': 'test_bag_01'})
-        assert r_start.status_code == 200
-        assert r_start.json()['active'] is True
-
-        # Double start -> 409
-        assert client.post('/api/recordings/start', json={'name': 'test_bag_02'}).status_code == 409
-
-        msg = JointState()
-        msg.name = ['joint_1']
-        msg.position = [0.42]
-        raw = serialize_message(msg)
-        gw.inject_channel('telemetry:joints', {'names': ['joint_1'], 'positions': [0.42]}, raw_bytes=raw)
-
-        r_stop = client.post('/api/recordings/stop')
-        assert r_stop.status_code == 200
-        info = r_stop.json()
-        assert info['name'] == 'test_bag_01'
-        assert info['message_count'] == 1
-        assert info['size_bytes'] > 0
-
-        r_list = client.get('/api/recordings')
-        assert r_list.status_code == 200
-        assert len(r_list.json()['recordings']) == 1
-
-        r_dl = client.get('/api/recordings/test_bag_01/download')
-        assert r_dl.status_code == 200
-        assert len(r_dl.content) > 0
-
-        assert client.get('/api/recordings/..%2Fetc/download').status_code in (400, 404)
-        assert client.delete('/api/recordings/test_bag_01').status_code == 200
-        assert client.get('/api/recordings').json()['recordings'] == []
-    assert recorder.storage_format in ('mcap', 'sqlite3')
+        assert client.get('/api/recordings').status_code == 404
+        assert client.post('/api/recordings/start', json={'name': 'bag'}).status_code in (404, 405)
+        r = client.post('/api/bench/unit-log', json={'unit': 'bench-simulation.service', 'lines': 40})
+        assert r.status_code == 200
+        assert r.json()['result']['text'] == 'line1'
+        assert seen_unit_log == [{'unit_name': 'bench-simulation.service', 'lines': 40}]
 
 
 def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
@@ -385,7 +385,6 @@ def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
         ros_gateway=gw,
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
-        recordings_dir=tmp_path / 'rec',
         broadcast_hz=40.0,
     )
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
@@ -646,3 +645,179 @@ def test_ros_gateway_publish_trajectory_preserves_nanoseconds():
     pts = published[0].points
     assert (pts[0].time_from_start.sec, pts[0].time_from_start.nanosec) == (2, 518_160_000)
     assert (pts[1].time_from_start.sec, pts[1].time_from_start.nanosec) == (2, 536_000_000)
+
+
+def test_package_import_defers_service_dependencies_and_preserves_main(monkeypatch):
+    import importlib.util
+    import sys
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    source = Path(__file__).resolve().parents[1] / 'web_host' / '__init__.py'
+    spec = importlib.util.spec_from_file_location('web_host', source)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'rclpy', None)
+    monkeypatch.setitem(sys.modules, 'web_host.bff.main', None)
+    spec.loader.exec_module(module)
+
+    bff_pkg = ModuleType('web_host.bff')
+    bff_main = ModuleType('web_host.bff.main')
+    bff_main.main = Mock(return_value=0)
+    monkeypatch.setitem(sys.modules, 'web_host.bff', bff_pkg)
+    monkeypatch.setitem(sys.modules, 'web_host.bff.main', bff_main)
+    assert module.main(args=['--port', '8080']) == 0
+    bff_main.main.assert_called_once_with(['--port', '8080'])
+
+
+def test_root_redirects_to_workbench_and_retired_direct_can_is_404(tmp_path):
+    web_root = tmp_path / 'web'
+    (web_root / 'workbench').mkdir(parents=True)
+    (web_root / 'workbench' / 'index.html').write_text('<html></html>', encoding='utf-8')
+    app = create_app(
+        ros_gateway=MockRosGateway(),
+        web_root=web_root,
+        motion_data_dir=tmp_path / 'data',
+    )
+    with TestClient(app) as client:
+        r_root = client.get('/', follow_redirects=False)
+        assert r_root.status_code == 302
+        assert r_root.headers['location'] == '/workbench/'
+
+        r_idx = client.get('/index.html?model=arm', follow_redirects=False)
+        assert r_idx.status_code == 302
+        assert r_idx.headers['location'] == '/workbench/?model=arm'
+
+        r_retired_get = client.get('/api/device-can/heartbeat')
+        assert r_retired_get.status_code == 404
+
+        r_retired_post = client.post(
+            '/api/device-can/heartbeat',
+            json={'session': 'token'},
+            headers={'Origin': 'http://testserver'},
+        )
+        assert r_retired_post.status_code in (404, 405)
+
+
+def test_graceful_bff_server_ignores_repeat_sigint_and_does_not_reraise(tmp_path: Path):
+    import signal
+    from types import SimpleNamespace
+    import uvicorn
+    from web_host.bff.main import _GracefulBffServer
+
+    shutdown_calls = 0
+
+    def begin_shutdown() -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+
+    dummy_app = SimpleNamespace(state=SimpleNamespace(begin_shutdown=begin_shutdown))
+    server = _GracefulBffServer(uvicorn.Config(dummy_app, host='127.0.0.1', port=0))
+    prev_handler = signal.getsignal(signal.SIGINT)
+    reraised = False
+    try:
+        with server.capture_signals():
+            installed = signal.getsignal(signal.SIGINT)
+            assert callable(installed)
+            installed(signal.SIGINT, None)
+            installed(signal.SIGINT, None)
+            assert server.should_exit is True
+            assert server.force_exit is False
+            assert shutdown_calls == 1
+    except KeyboardInterrupt:
+        reraised = True
+    assert reraised is False
+    assert signal.getsignal(signal.SIGINT) is prev_handler
+
+
+def test_ros_gateway_thread_starts_and_stops_cleanly_without_hijacking_sigint():
+    import os
+    import signal
+    import pytest
+    from web_host.bff.ros_gateway import RosGatewayThread
+
+    prev_env = os.environ.get('ROS_DOMAIN_ID')
+    os.environ['ROS_DOMAIN_ID'] = '77'
+    prev_handler = signal.getsignal(signal.SIGINT)
+    gateway = RosGatewayThread(node_name='test_bff_sigint_safe', enable_sim=False)
+    try:
+        try:
+            gateway.start()
+        except Exception as exc:
+            pytest.skip(f'rclpy unavailable in test environment: {exc}')
+        assert signal.getsignal(signal.SIGINT) is prev_handler
+    finally:
+        gateway.stop()
+        if prev_env is None:
+            os.environ.pop('ROS_DOMAIN_ID', None)
+        else:
+            os.environ['ROS_DOMAIN_ID'] = prev_env
+    assert signal.getsignal(signal.SIGINT) is prev_handler
+
+
+def test_catalog_model_transmissions_and_motor_params_endpoints(tmp_path: Path):
+    cfg = tmp_path / 'models' / 'demo_robot' / 'config'
+    cfg.mkdir(parents=True)
+    (cfg / 'motor_driver.yaml').write_text(
+        'motor_hardware:\n'
+        '  transmissions_file: transmissions.yaml\n'
+        '  motors:\n'
+        '    m1:\n'
+        '      id: 1\n'
+        '      joint: waist_yaw\n'
+        '      command: {kp: 30, kd: 1}\n',
+        encoding='utf-8',
+    )
+    (cfg / 'transmissions.yaml').write_text(
+        'transmissions:\n'
+        '  direct_m1:\n'
+        '    plugin: transmission_interface/SimpleTransmission\n'
+        '    actuators: [m1]\n'
+        '    joints: [waist_yaw]\n'
+        '    actuator_reduction: [1]\n'
+        '    joint_reduction: [1]\n',
+        encoding='utf-8',
+    )
+    (cfg / 'motor_params.yaml').write_text(
+        'schema_version: 1\n'
+        'templates:\n'
+        '  cerb_r48_101:\n'
+        '    pos_min: -3.14\n'
+        '    pos_max: 3.14\n'
+        'motors:\n'
+        '  - id: 1\n'
+        '    joint: waist_yaw\n'
+        '    template: cerb_r48_101\n'
+        '    overrides: {pos_max: 2.5}\n',
+        encoding='utf-8',
+    )
+
+    app = create_app(
+        ros_gateway=MockRosGateway(),
+        web_root=tmp_path / 'web',
+        model_dir=str(tmp_path),
+        motion_data_dir=tmp_path / 'data',
+        control_mode='bench',
+    )
+    with TestClient(app) as client:
+        r_tx = client.get('/api/model-transmissions', params={'model': 'demo_robot'})
+        assert r_tx.status_code == 200
+        tx_body = r_tx.json()
+        assert tx_body['direct_joints'] == {'1': 'waist_yaw'}
+        assert tx_body['policy_defaults'] == {'1': {'kp': 30.0, 'kd': 1.0}}
+
+        r_tx_missing = client.get('/api/model-transmissions', params={'model': 'missing'})
+        assert r_tx_missing.status_code == 404
+
+        r_mp = client.get('/api/motor-params', params={'model': 'demo_robot'})
+        assert r_mp.status_code == 200
+        mp_body = r_mp.json()
+        assert mp_body['schema_version'] == 1
+        assert isinstance(mp_body['templates'], dict)
+        assert isinstance(mp_body['motors'], list)
+        assert len(mp_body['motors']) == 1
+        assert mp_body['motors'][0]['id'] == 1
+        assert mp_body['motors'][0]['joint'] == 'waist_yaw'
+        assert mp_body['motors'][0]['pos_max'] == 2.5
+
+        r_mp_missing = client.get('/api/motor-params', params={'model': 'missing'})
+        assert r_mp_missing.status_code == 404

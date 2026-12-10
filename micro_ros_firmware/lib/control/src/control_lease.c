@@ -62,7 +62,9 @@ bool control_lease_submit(control_lease_state_t *state, uint64_t session_id,
   } else {
     // The consumer must discard every old pending command and reset the kernel
     // before consuming intent bearing this newly accepted id.
-    state->revoke_pending = true;
+    if (state->active) {
+      state->revoke_pending = true;
+    }
   }
   state->lease_id = lease_id;
   state->sequence = sequence;

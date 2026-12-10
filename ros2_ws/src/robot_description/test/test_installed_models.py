@@ -12,7 +12,8 @@ import yaml
 SHARE = Path(get_package_share_directory('robot_description'))
 SOURCE = Path(__file__).resolve().parents[1]
 MODELS = sorted(path.name for path in (SOURCE / 'models').iterdir()
-                if (path / 'urdf' / f'{path.name}.urdf').is_file())
+                if (path / 'urdf' / f'{path.name}.urdf').is_file()
+                and not (path / 'COLCON_IGNORE').exists())
 PREFIX = 'package://robot_description/'
 
 

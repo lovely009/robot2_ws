@@ -122,14 +122,16 @@ class GravityFeedforwardManager:
         transmission = Model.load(str(self._models_root / model / 'config' / 'motor_driver.yaml'))
         allowed_joints = set(transmission.joint_names)
         hil_aux_joints = set()
-        hil_driver = self._models_root / model / 'config' / 'motor_driver.hil.yaml'
-        if hil_driver.is_file():
-            hil_doc = yaml.safe_load(hil_driver.read_text(encoding='utf-8')) or {}
-            for motor in (hil_doc.get('motor_hardware') or {}).get('motors', {}).values():
-                joint = motor.get('joint')
-                if isinstance(joint, str) and joint:
-                    hil_aux_joints.add(joint)
-            hil_aux_joints -= allowed_joints
+        for candidate_name in ('motor_driver.hil.yaml', 'motor_driver.simulation.yaml'):
+            hil_driver = self._models_root / model / 'config' / candidate_name
+            if hil_driver.is_file():
+                hil_doc = yaml.safe_load(hil_driver.read_text(encoding='utf-8')) or {}
+                for motor in (hil_doc.get('motor_hardware') or {}).get('motors', {}).values():
+                    joint = motor.get('joint')
+                    if isinstance(joint, str) and joint:
+                        hil_aux_joints.add(joint)
+                hil_aux_joints -= allowed_joints
+                break
         controlled = set(control['joint_names'])
         if not controlled or not controlled <= (allowed_joints | hil_aux_joints):
             raise ValueError('/control/status joint_names do not match the transmission model')

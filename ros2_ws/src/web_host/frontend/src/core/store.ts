@@ -1,6 +1,7 @@
 // 共享状态：所有跨屏数据都住在这里。面板只读它、只通过 ui 动作改它。
 // 订阅由 Vue 工作台全局建立并写这里，与屏是否可见无关——所以切屏不丢曲线缓冲与事件列表。
 import { createControlStateCache, describeMotorState, type ControlStateCache } from './motor_state';
+import { bffClient } from '../api/bff_client';
 
 export function applyAgentWireStatus(
   state: any,
@@ -110,15 +111,12 @@ export interface WorkbenchStore {
   lastError: number;
   lastErrorMotor: number;
   sysStatus: {
-    refresh_seq: number;
-    set_zero_seq: number;
-    clear_fault_seq: number;
-    save_seq: number;
-    save_in_progress: boolean;
     seen: boolean;
   };
+  neckState: { at: number; data: any | null };
   policy: Map<number, any>;
   springTorqueLimits: Map<number, number>;
+  policyGainOverrides: Map<number, { kp: number; kd: number }>;
   events: any[];
   imu: { count: number; last: number; roll: number; pitch: number; yaw: number; q: any };
   temp: number | undefined;
@@ -129,7 +127,6 @@ export interface WorkbenchStore {
   selectedId: number;
   chartBuf: Map<number, Record<string, ChartChannelBuffer | { t: number[]; values: number[] }>>;
   chart: { running: boolean; windowMs: number };
-  history: any[];
   paramCache: Map<number, any>;
   firmwareReport: { seq: number; at: number; values: number[] | null; unsaved: boolean };
   configResults: Map<number, any>;
@@ -164,11 +161,12 @@ export const store: WorkbenchStore = {
   lastError: 0,
   lastErrorMotor: -1,
   sysStatus: {
-    refresh_seq: 0, set_zero_seq: 0, clear_fault_seq: 0,
-    save_seq: 0, save_in_progress: false, seen: false,
+    seen: false,
   },
+  neckState: { at: 0, data: null },
   policy: new Map(),
   springTorqueLimits: loadSpringTorqueLimits(),
+  policyGainOverrides: loadPolicyGainOverrides(),
   events: [],
   imu: { count: 0, last: 0, roll: 0, pitch: 0, yaw: 0, q: null },
   temp: undefined,
@@ -179,7 +177,6 @@ export const store: WorkbenchStore = {
   selectedId: 0,
   chartBuf: new Map(),
   chart: { running: true, windowMs: 10000 },
-  history: [],
   paramCache: new Map(),
   firmwareReport: { seq: 0, at: 0, values: null, unsaved: false },
   configResults: new Map(),
@@ -210,13 +207,11 @@ export function orderedMotorIds(): number[] {
 }
 
 let dirty = new Set<string>();
-let dirtyListener: ((batch: Set<string>) => void) | null = null;
 let lastAgeCheck = 0;
 
 export function markDirty(...keys: string[]): void {
   for (const k of keys) dirty.add(k);
 }
-export function onDirty(fn: ((batch: Set<string>) => void) | null): void { dirtyListener = fn; }
 
 // 单一驱动入口：由 runtime.ts 的唯一 rAF 调度调用，不再自建第二个 rAF 循环。
 export function consumeDirty(now = Date.now()): Set<string> | null {
@@ -230,34 +225,14 @@ export function consumeDirty(now = Date.now()): Set<string> | null {
   return batch;
 }
 
-export function runRenderLoop(): () => void {
-  let active = true;
-  let frameId = 0;
-  const frame = () => {
-    if (!active) return;
-    const batch = consumeDirty(Date.now());
-    if (batch && dirtyListener) dirtyListener(batch);
-    frameId = requestAnimationFrame(frame);
-  };
-  frameId = requestAnimationFrame(frame);
-  return () => { active = false; cancelAnimationFrame(frameId); };
-}
-
 export const DIRTY = {
   CONN: 'conn', TOPOLOGY: 'topology', MOTION: 'motion', STATUS: 'status',
-  EVENTS: 'events', HISTORY: 'history', PARAMS: 'params', TRAJ: 'traj',
+  EVENTS: 'events', PARAMS: 'params', TRAJ: 'traj',
   IMU: 'imu', POLICY: 'policy', SELECTED: 'selected', TF: 'tf', MODEL: 'model',
-  BENCH: 'bench', COMMAND: 'command',
+  BENCH: 'bench', COMMAND: 'command', NECK: 'neck',
 } as const;
 
 export function writesAllowed(): boolean { return store.conn.connected; }
-
-export function syncWriteButtons(ids: string[], allow: boolean): void {
-  for (const id of ids) {
-    const el = document.getElementById(id) as HTMLButtonElement | null;
-    if (el) el.disabled = !allow;
-  }
-}
 
 const object = (value: any): value is Record<string, any> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -463,10 +438,7 @@ export async function loadModelTransmissions(name = MODEL) {
   jointMapSource.error = '';
   markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY);
   try {
-    const resp = await fetch(
-      `/api/model-transmissions?model=${encodeURIComponent(name)}`, { cache: 'no-store' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
+    const data = await bffClient.getModelTransmissions(name);
     if (generation !== modelLoadGeneration || name !== MODEL) return store.modelTransmissions;
     if (data.model !== name || !Array.isArray(data.groups)) {
       throw new Error('接口返回的传动组无效');
@@ -485,6 +457,8 @@ export async function loadModelTransmissions(name = MODEL) {
       disabled_motor_ids: Array.isArray(data.disabled_motor_ids) ? [...data.disabled_motor_ids] : [],
       gravity_excluded_groups: Array.isArray(data.gravity_excluded_groups) ? [...data.gravity_excluded_groups] : [],
       gravity_excluded_motor_ids: Array.isArray(data.gravity_excluded_motor_ids) ? [...data.gravity_excluded_motor_ids] : [],
+      neck_motor_ids: Array.isArray(data.neck_motor_ids) ? [...data.neck_motor_ids] : [],
+      neck_servo_map: data.neck_servo_map && typeof data.neck_servo_map === 'object' ? { ...data.neck_servo_map } : {},
     };
     store.selectedGroup = selectedForModel(groups);
     jointMapSource.kind = data.hardware_ready === false ? 'topology' : 'api';
@@ -564,17 +538,8 @@ export function selectJoint(name: string): void {
 }
 
 export async function availableModels(): Promise<string[]> {
-  const resp = await fetch('/api/models', { cache: 'no-store' });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const data = await resp.json();
+  const data = await bffClient.getModels();
   return Array.isArray(data && data.models) ? data.models : [];
-}
-
-export function targetOf(id: number): number {
-  const h = store.history[0];
-  if (!h) return NaN;
-  const t = h.targets.find((x: any) => x.id === id);
-  return t ? t.pos : NaN;
 }
 
 export function paramRowIds(showAll: boolean): number[] {
@@ -584,7 +549,7 @@ export function paramRowIds(showAll: boolean): number[] {
 
 export function paramReadState(id: number) {
   const entry = store.paramCache.get(id);
-  const fields = ['pos_min', 'pos_max', 'vel_limit', 'torque_limit', 'limit_protect', 'direction', 't_max', 'node_id', 'kp_max', 'kd_max'];
+  const fields = ['pos_min', 'pos_max', 'vel_limit', 'torque_limit', 'limit_protect', 'direction', 't_max', 'node_id', 'kp_max', 'kd_max', 'p_max', 'v_max'];
   const count = (source: string) => fields.filter(field => Number.isFinite(entry?.[source]?.[field])).length;
   const device = count('dev'), record = count('rec'), usable = count('pick');
   return { device, record, usable, verified: entry?.state === 2 && device === fields.length };
@@ -604,7 +569,7 @@ export function motorHasDeviceParams(id: number): boolean {
   return !/^vaxor/i.test(String(topo.model_name));
 }
 
-const SPRING_TORQUE_STORAGE_KEY = 'robot2.springTorqueLimits';
+const SPRING_TORQUE_STORAGE_KEY = 'robot2.springTorqueLimits.v2';
 
 function loadSpringTorqueLimits(): Map<number, number> {
   const map = new Map<number, number>();
@@ -616,7 +581,7 @@ function loadSpringTorqueLimits(): Map<number, number> {
       for (const [k, v] of Object.entries(parsed)) {
         const id = Number(k);
         const val = Number(v);
-        if (Number.isInteger(id) && id >= 1 && id <= 64 && Number.isFinite(val) && val > 0) {
+        if (Number.isInteger(id) && id >= 1 && id <= 64 && Number.isFinite(val) && val >= 0) {
           map.set(id, val);
         }
       }
@@ -629,22 +594,34 @@ function saveSpringTorqueLimits(): void {
   try {
     const obj: Record<string, number> = {};
     for (const [id, val] of store.springTorqueLimits.entries()) {
-      if (Number.isFinite(val) && val > 0) obj[String(id)] = val;
+      if (Number.isFinite(val) && val >= 0) obj[String(id)] = val;
     }
     globalThis.localStorage?.setItem(SPRING_TORQUE_STORAGE_KEY, JSON.stringify(obj));
   } catch { /* ignore storage errors */ }
 }
 
-export function getSpringTorqueLimit(id: number): number {
-  const val = Number(store.springTorqueLimits.get(id) ?? 0);
+export function getDefaultSpringTorqueLimit(id: number): number {
+  const runtime = store.transmissionStatus?.data;
+  const runtimeVal = runtime?.model === MODEL
+    ? runtime?.policy_defaults?.[id]?.max_spring_torque_nm
+    : undefined;
+  const modelVal = store.modelTransmissions?.policy_defaults?.[id]?.max_spring_torque_nm;
+  const val = Number(runtimeVal ?? modelVal ?? 0);
   return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function getSpringTorqueLimit(id: number): number {
+  if (store.springTorqueLimits.has(id)) {
+    const val = Number(store.springTorqueLimits.get(id) ?? 0);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }
+  return getDefaultSpringTorqueLimit(id);
 }
 
 export function setSpringTorqueLimit(id: number, value: number): void {
   if (!Number.isInteger(id) || id < 1 || id > 64) return;
   const clean = Number.isFinite(value) && value > 0 ? Number(value) : 0;
-  if (clean > 0) store.springTorqueLimits.set(id, clean);
-  else store.springTorqueLimits.delete(id);
+  store.springTorqueLimits.set(id, clean);
   saveSpringTorqueLimits();
   markDirty(DIRTY.POLICY, DIRTY.STATUS);
 }
@@ -653,9 +630,88 @@ export function setAllSpringTorqueLimits(ids: number[], value: number): void {
   const clean = Number.isFinite(value) && value > 0 ? Number(value) : 0;
   for (const id of ids) {
     if (!Number.isInteger(id) || id < 1 || id > 64) continue;
-    if (clean > 0) store.springTorqueLimits.set(id, clean);
-    else store.springTorqueLimits.delete(id);
+    store.springTorqueLimits.set(id, clean);
   }
   saveSpringTorqueLimits();
+  markDirty(DIRTY.POLICY, DIRTY.STATUS);
+}
+
+export function resetSpringTorqueLimits(ids?: number[]): void {
+  if (ids) {
+    for (const id of ids) store.springTorqueLimits.delete(id);
+  } else {
+    store.springTorqueLimits.clear();
+  }
+  saveSpringTorqueLimits();
+  markDirty(DIRTY.POLICY, DIRTY.STATUS);
+}
+
+const POLICY_GAIN_STORAGE_KEY = 'robot2.policyGainOverrides.v2';
+
+function loadPolicyGainOverrides(): Map<number, { kp: number; kd: number }> {
+  const map = new Map<number, { kp: number; kd: number }>();
+  try {
+    const raw = globalThis.localStorage?.getItem(POLICY_GAIN_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        const id = Number(k);
+        const kp = Number((v as any)?.kp);
+        const kd = Number((v as any)?.kd);
+        if (Number.isInteger(id) && id >= 1 && id <= 64 &&
+            Number.isFinite(kp) && kp >= 0 && Number.isFinite(kd) && kd >= 0) {
+          map.set(id, { kp, kd });
+        }
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  return map;
+}
+
+function savePolicyGainOverrides(): void {
+  try {
+    const obj: Record<string, { kp: number; kd: number }> = {};
+    for (const [id, val] of store.policyGainOverrides.entries()) {
+      if (Number.isFinite(val.kp) && val.kp >= 0 && Number.isFinite(val.kd) && val.kd >= 0) {
+        obj[String(id)] = { kp: val.kp, kd: val.kd };
+      }
+    }
+    globalThis.localStorage?.setItem(POLICY_GAIN_STORAGE_KEY, JSON.stringify(obj));
+  } catch { /* ignore storage errors */ }
+}
+
+export function getDefaultPolicyGains(id: number): { kp: number; kd: number } | null {
+  const runtime = store.transmissionStatus?.data;
+  const raw = (runtime?.model === MODEL ? runtime?.policy_defaults?.[id] : undefined)
+    ?? store.modelTransmissions?.policy_defaults?.[id];
+  const kp = Number(raw?.kp);
+  const kd = Number(raw?.kd);
+  return Number.isFinite(kp) && kp >= 0 && Number.isFinite(kd) && kd >= 0 ? { kp, kd } : null;
+}
+
+export function getPolicyGains(id: number): { kp: number; kd: number } | null {
+  const ov = store.policyGainOverrides.get(id);
+  if (ov && Number.isFinite(ov.kp) && ov.kp >= 0 && Number.isFinite(ov.kd) && ov.kd >= 0) {
+    return { kp: ov.kp, kd: ov.kd };
+  }
+  return getDefaultPolicyGains(id);
+}
+
+export function setPolicyGains(id: number, kp: number, kd: number): void {
+  if (!Number.isInteger(id) || id < 1 || id > 64) return;
+  if (!Number.isFinite(kp) || kp < 0 || !Number.isFinite(kd) || kd < 0) return;
+  store.policyGainOverrides.set(id, { kp: Number(kp), kd: Number(kd) });
+  savePolicyGainOverrides();
+  markDirty(DIRTY.POLICY, DIRTY.STATUS);
+}
+
+export function resetPolicyGains(ids?: number[]): void {
+  if (ids) {
+    for (const id of ids) store.policyGainOverrides.delete(id);
+  } else {
+    store.policyGainOverrides.clear();
+  }
+  savePolicyGainOverrides();
   markDirty(DIRTY.POLICY, DIRTY.STATUS);
 }

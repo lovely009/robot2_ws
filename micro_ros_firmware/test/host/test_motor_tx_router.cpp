@@ -307,10 +307,108 @@ static void test_unbatchable_p1_never_exceeds_hardware_fifo_budget(uint8_t bus, 
   }
 
   const motor_tx_router_stats_t stats =
-      motor_tx_router_pump(&router, &scheduler, bus, capture_submit, &capture);
+      motor_tx_router_pump_budget(&router, &scheduler, bus, budget, capture_submit, &capture);
   assert(stats.p1_logical_frames == budget - CAN_TX_P2_PUMP_QUOTA);
   assert(stats.p2_logical_frames == CAN_TX_P2_PUMP_QUOTA);
   assert(stats.physical_attempts == budget);
+}
+
+static void test_p2_rejection_requeues_in_fifo_order() {
+  can_tx_scheduler_t scheduler = {};
+  can_tx_scheduler_init(&scheduler);
+  motor_tx_router_t router = {};
+  motor_tx_router_init(&router);
+  submit_capture_t capture = {};
+  capture.reject_p0_ids[0] = 0x601U;
+  capture.reject_p0_count = 1U;
+
+  const can_tx_frame_t first = make_frame(0x601U, 1U);
+  const can_tx_frame_t second = make_frame(0x602U, 2U);
+  assert(can_tx_scheduler_submit_p2(&scheduler, &first));
+  assert(can_tx_scheduler_submit_p2(&scheduler, &second));
+
+  motor_tx_router_stats_t stats =
+      motor_tx_router_pump(&router, &scheduler, 0U, capture_submit, &capture);
+  assert(stats.p2_logical_frames == 2U);
+  assert(stats.hardware_rejections == 1U);
+  assert(scheduler.p2.count == 2U);
+
+  const size_t before = capture.count;
+  stats = motor_tx_router_pump(&router, &scheduler, 0U, capture_submit, &capture);
+  assert(stats.p2_logical_frames == 2U);
+  assert(stats.hardware_rejections == 0U);
+  assert(capture.frames[before].can_id == first.can_id);
+  assert(capture.frames[before + 1U].can_id == second.can_id);
+}
+
+static void test_p1_lookahead_starts_from_scheduler_cursor() {
+  can_tx_scheduler_t scheduler = {};
+  can_tx_scheduler_init(&scheduler);
+  motor_tx_router_t router = {};
+  motor_tx_router_init(&router);
+  submit_capture_t capture = {};
+  capture.expected_bus = FIRMWARE_CAN4_INDEX;
+
+  scheduler.p1.cursor = 5U;
+  const can_tx_frame_t s0 = make_frame(0x500U, 0U);
+  const can_tx_frame_t s1 = make_frame(0x501U, 1U);
+  const can_tx_frame_t s5 = make_frame(0x505U, 5U);
+  const can_tx_frame_t s6 = make_frame(0x506U, 6U);
+  assert(can_tx_scheduler_submit_p1(&scheduler, 0U, &s0));
+  assert(can_tx_scheduler_submit_p1(&scheduler, 1U, &s1));
+  assert(can_tx_scheduler_submit_p1(&scheduler, 5U, &s5));
+  assert(can_tx_scheduler_submit_p1(&scheduler, 6U, &s6));
+
+  // FIRMWARE_CAN4_INDEX has physical_budget == 4: 4 slots fit in one pump,
+  // starting at cursor=5 -> 5, 6, 0, 1.
+  const motor_tx_router_stats_t stats = motor_tx_router_pump(
+      &router, &scheduler, FIRMWARE_CAN4_INDEX, capture_submit, &capture);
+  assert(stats.p1_logical_frames == 4U);
+  assert(capture.count == 4U);
+  assert(capture.frames[0].can_id == 0x505U);
+  assert(capture.frames[1].can_id == 0x506U);
+  assert(capture.frames[2].can_id == 0x500U);
+  assert(capture.frames[3].can_id == 0x501U);
+}
+
+static bool reject_all_p1(void *context, uint8_t bus_index,
+    const can_tx_frame_t *frame) {
+  (void)bus_index;
+  auto *capture = static_cast<submit_capture_t *>(context);
+  assert(capture->count < sizeof(capture->frames) / sizeof(capture->frames[0]));
+  capture->frames[capture->count++] = *frame;
+  return false;
+}
+
+static void test_p1_hardware_reject_requeues_and_rewinds_cursor() {
+  can_tx_scheduler_t scheduler = {};
+  can_tx_scheduler_init(&scheduler);
+  motor_tx_router_t router = {};
+  motor_tx_router_init(&router);
+  submit_capture_t capture = {};
+  capture.expected_bus = 0U;
+
+  can_tx_frame_t s0 = make_frame(0x500U, 0xAAU);
+  can_tx_frame_t s1 = make_frame(0x501U, 0xBBU);
+  s0.tx_slot = 0U;
+  s1.tx_slot = 1U;
+  assert(can_tx_scheduler_submit_p1(&scheduler, 0U, &s0));
+  assert(can_tx_scheduler_submit_p1(&scheduler, 1U, &s1));
+
+  const motor_tx_router_stats_t rej = motor_tx_router_pump(
+      &router, &scheduler, 0U, reject_all_p1, &capture);
+  assert(rej.hardware_rejections == 1U);
+  assert(scheduler.p1.dirty[0U]);
+  assert(scheduler.p1.dirty[1U]);
+  assert(scheduler.p1.cursor == 0U);
+
+  capture.count = 0U;
+  const motor_tx_router_stats_t ok = motor_tx_router_pump(
+      &router, &scheduler, 0U, capture_submit, &capture);
+  assert(ok.p1_logical_frames == 2U);
+  assert(capture.count == 2U);
+  assert(capture.frames[0].can_id == 0x500U);
+  assert(capture.frames[1].can_id == 0x501U);
 }
 
 int main() {
@@ -324,6 +422,9 @@ int main() {
   test_p1_batch_does_not_cross_an_unbatchable_frame();
   test_unbatchable_p1_never_exceeds_hardware_fifo_budget(0U, MOTOR_TX_ROUTER_PHYSICAL_BUDGET);
   test_unbatchable_p1_never_exceeds_hardware_fifo_budget(FIRMWARE_CAN4_INDEX, 4U);
+  test_p2_rejection_requeues_in_fifo_order();
+  test_p1_lookahead_starts_from_scheduler_cursor();
+  test_p1_hardware_reject_requeues_and_rewinds_cursor();
   std::printf("test_motor_tx_router: all passed\n");
   return 0;
 }

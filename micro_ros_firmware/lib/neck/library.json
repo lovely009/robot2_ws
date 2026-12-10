@@ -1,0 +1,6 @@
+{
+  "name": "neck",
+  "version": "1.0.0",
+  "description": "HLS3640M 8轴串行舵机协议编解码与纯C安全控制核心",
+  "build": { "includeDir": "include", "srcDir": "src" }
+}

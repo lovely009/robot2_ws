@@ -1,0 +1,1580 @@
+<robot name="full_body_with_neck">
+  <link name="world" />
+  <joint name="world_to_waist_roll" type="fixed">
+    <parent link="world" />
+    <child link="waist_roll" />
+    <origin xyz="0.08583075727 1.598231508e-13 1.100417778" rpy="1.5707963267949 1.4800000058823e-08 1.5707963287949" />
+  </joint>
+  <link name="waist_roll">
+    <inertial>
+      <origin xyz="-1.500046882e-06 0.1094039396 -0.0124445916" rpy="0 -0 0" />
+      <mass value="4.88624714" />
+      <inertia ixx="0.01455075504" iyy="0.009230221182" izz="0.01570238549" ixy="-4.783180352e-08" ixz="-5.749825818e-06" iyz="0.003093956247" />
+    </inertial>
+    <visual name="waist_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_roll_housing.STL" />
+      </geometry>
+      <material name="waist_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="waist_roll_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_roll_platform_pins_vis.STL" />
+      </geometry>
+      <material name="waist_roll_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="waist_roll" type="revolute">
+    <limit lower="-0.296706" upper="0.279253" effort="0" velocity="0" />
+    <parent link="waist_roll" />
+    <child link="waist_pitch" />
+    <origin xyz="-0 -0 -0" rpy="1.5707963247949 5.5511151231258e-17 1.5707963415949" />
+    <axis xyz="-3.21964677141e-15 -1 -1.98335003976e-09" />
+  </joint>
+  <link name="waist_pitch">
+    <inertial>
+      <origin xyz="-2.745176031e-10 8.40118148e-09 -2.688372287e-07" rpy="0 -0 0" />
+      <mass value="0.0966021051" />
+      <inertia ixx="1.525915377e-05" iyy="1.033435013e-05" izz="8.83505486e-06" ixy="-5.845164527e-19" ixz="-1.659814334e-12" iyz="6.283808274e-13" />
+    </inertial>
+    <visual name="waist_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/waist_pitch.STL" />
+      </geometry>
+      <material name="waist_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="waist_pitch" type="revolute">
+    <limit lower="-1.53589" upper="1.291544" effort="0" velocity="0" />
+    <parent link="waist_pitch" />
+    <child link="waist_pitch_axis_frame" />
+    <origin xyz="0 0 0" rpy="2.8056167725811 1.5707963267949 0" />
+    <axis xyz="1 -3.30291349826e-15 1.26114396704e-15" />
+  </joint>
+  <link name="waist_pitch_axis_frame">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="1e-6" />
+      <inertia ixx="1e-09" iyy="1e-09" izz="1e-09" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+  </link>
+  <joint name="waist_pitch_axis_frame_to_waist_yaw" type="fixed">
+    <parent link="waist_pitch_axis_frame" />
+    <child link="waist_yaw" />
+    <origin xyz="-0 -0 0.09899999759" rpy="0 -0 0" />
+  </joint>
+  <link name="waist_yaw">
+    <inertial>
+      <origin xyz="-0.0004721242376 -0.005290423641 -0.05179795121" rpy="0 -0 0" />
+      <mass value="2.07739014" />
+      <inertia ixx="0.001132481163" iyy="0.000829137553" izz="0.001095509552" ixy="-3.875427507e-07" ixz="-5.697259763e-08" iyz="-7.162623967e-05" />
+    </inertial>
+    <visual name="waist_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_yaw_housing.STL" />
+      </geometry>
+      <material name="waist_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="waist_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="waist_yaw" />
+    <child link="waist_yaw_axis_frame" />
+    <origin xyz="0 0 0" rpy="-3.1415926535898 0.33597588100864 -1.5707963267949" />
+    <axis xyz="-0.329690645264 -1.61437530011e-12 -0.944089020392" />
+  </joint>
+  <link name="waist_yaw_axis_frame">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="1e-6" />
+      <inertia ixx="1e-09" iyy="1e-09" izz="1e-09" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+  </link>
+  <joint name="waist_yaw_axis_frame_to_Base_link" type="fixed">
+    <parent link="waist_yaw_axis_frame" />
+    <child link="Base_link" />
+    <origin xyz="-0.05319138419 -0 -0.01077904989" rpy="0 -0 0" />
+  </joint>
+  <link name="Base_link">
+    <inertial>
+      <origin xyz="0.04339938615 -8.622285662e-05 -0.007915165875" rpy="0 -0 0" />
+      <mass value="2.59880914" />
+      <inertia ixx="0.002860277089" iyy="0.0007793147397" izz="0.002943145893" ixy="-1.177494134e-06" ixz="2.987886861e-05" iyz="3.947558716e-07" />
+    </inertial>
+    <visual name="Base_link_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/Base_link_housing.STL" />
+      </geometry>
+      <material name="Base_link_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="pelvis_roll" type="revolute">
+    <limit lower="-0.174533" upper="0.174533" effort="0" velocity="0" />
+    <parent link="Base_link" />
+    <child link="pelvis_roll" />
+    <origin xyz="0.02533228107 0 -0.06899638699" rpy="1.2348204456979 -0 -1.5707963267949" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="pelvis_roll">
+    <inertial>
+      <origin xyz="0.0001527822508 0.0001282062888 0.001439566601" rpy="0 -0 0" />
+      <mass value="0.1025502768" />
+      <inertia ixx="1.040721801e-05" iyy="1.531813642e-05" izz="8.866576023e-06" ixy="6.271455083e-19" ixz="-6.266099602e-13" iyz="-1.655135129e-12" />
+    </inertial>
+    <visual name="pelvis_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/pelvis_roll.STL" />
+      </geometry>
+      <material name="pelvis_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="pelvis_pitch" type="revolute">
+    <limit lower="-0.15708" upper="0.296706" effort="0" velocity="0" />
+    <parent link="pelvis_roll" />
+    <child link="pelvis_pitch" />
+    <origin xyz="0 0 0" rpy="1.5707963264429 -1.1662973410653 -1.5707963264429" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="pelvis_pitch">
+    <inertial>
+      <origin xyz="-0.03384600428 -0.0150822441 -3.409468659e-06" rpy="0 -0 0" />
+      <mass value="2.424750299" />
+      <inertia ixx="0.01719352117" iyy="0.01691171458" izz="0.002733265988" ixy="0.0005415521752" ixz="-4.420904397e-06" iyz="-8.801728888e-06" />
+    </inertial>
+    <visual name="pelvis_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/pelvis_pitch.STL" />
+      </geometry>
+      <material name="pelvis_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="pelvis_pitch_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/pelvis_pitch_platform_pins_vis.STL" />
+      </geometry>
+      <material name="pelvis_pitch_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_hip_pitch" type="revolute">
+    <limit lower="-1.134464" upper="0.558505" effort="0" velocity="0" />
+    <parent link="pelvis_pitch" />
+    <child link="left_hip_pitch" />
+    <origin xyz="-0.03599054858 -0.02451413532 0.09382000806" rpy="0 -0 0.060380724878934" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="left_hip_pitch">
+    <inertial>
+      <origin xyz="-0.001021741992 -2.326937255e-07 0.03292276716" rpy="0 -0 0" />
+      <mass value="0.1578176472" />
+      <inertia ixx="0.0001046969166" iyy="0.0001441361054" izz="0.0001657688008" ixy="7.521110114e-10" ixz="-7.079141937e-06" iyz="-6.541475833e-10" />
+    </inertial>
+    <visual name="left_hip_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_hip_pitch.STL" />
+      </geometry>
+      <material name="left_hip_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_hip_roll" type="revolute">
+    <limit lower="-0.15708" upper="0.855211" effort="0" velocity="0" />
+    <parent link="left_hip_pitch" />
+    <child link="left_hip_roll" />
+    <origin xyz="-0.0322 0 0.0099" rpy="1.5707963267949 1.552604503739 1.5707963267949" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="left_hip_roll">
+    <inertial>
+      <origin xyz="-0.005835101871 -0.1065807007 0.03821892551" rpy="0 -0 0" />
+      <mass value="1.901245975" />
+      <inertia ixx="0.006097862321" iyy="0.0009101105314" izz="0.005919018006" ixy="0.0001326872337" ixz="9.323500061e-06" iyz="-0.0002162067977" />
+    </inertial>
+    <visual name="left_hip_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_hip_roll.STL" />
+      </geometry>
+      <material name="left_hip_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_hip_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_hip_roll" />
+    <child link="left_hip_yaw" />
+    <origin xyz="-0.003570857901 -0.1962675189 0.0357" rpy="1.5707963267838 -0.005999813089495 -0.018191823058151" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="left_hip_yaw">
+    <inertial>
+      <origin xyz="0.004172489046 -0.001939818388 0.1337897413" rpy="0 -0 0" />
+      <mass value="1.006045975" />
+      <inertia ixx="0.007903409949" iyy="0.007883456173" izz="0.0005450865528" ixy="1.846217108e-05" ixz="-0.0005329616394" iyz="0.0001972214946" />
+    </inertial>
+    <visual name="left_hip_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_hip_yaw.STL" />
+      </geometry>
+      <material name="left_hip_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_knee_pitch" type="revolute">
+    <limit lower="-2.321288" upper="2.338741" effort="0" velocity="0" />
+    <parent link="left_hip_yaw" />
+    <child link="left_knee_pitch" />
+    <origin xyz="0.02289547113 -0.006137478191 0.2517" rpy="-1.5707963267245 0.33574427492193 -1.5767961398346" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="left_knee_pitch">
+    <inertial>
+      <origin xyz="-0.03456478409 -0.06568003938 -0.02003268786" rpy="0 -0 0" />
+      <mass value="0.3439459747" />
+      <inertia ixx="0.0003588750304" iyy="0.0002280041072" izz="0.0003562829175" ixy="-8.831261854e-05" ixz="-4.805439009e-05" iyz="-0.0001057297413" />
+    </inertial>
+    <visual name="left_knee_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_knee_pitch.STL" />
+      </geometry>
+      <material name="left_knee_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_shank_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_knee_pitch" />
+    <child link="left_shank_yaw" />
+    <origin xyz="-0.04279455827 -0.08621412746 -0.027" rpy="-1.5707963250128 -1.5631281475866 2.80584837706" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="left_shank_yaw">
+    <inertial>
+      <origin xyz="0.00547903789 -0.0001148014361 0.2014049162" rpy="0 -0 0" />
+      <mass value="0.6550459747" />
+      <inertia ixx="0.005921821258" iyy="0.005893056446" izz="0.0001834787148" ixy="2.560742439e-07" ixz="-0.0003227428156" iyz="6.106779613e-06" />
+    </inertial>
+    <visual name="left_shank_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_shank_yaw.STL" />
+      </geometry>
+      <material name="left_shank_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_ankle_pitch" type="revolute">
+    <limit lower="-1.867502" upper="1.902409" effort="0" velocity="0" />
+    <parent link="left_shank_yaw" />
+    <child link="left_ankle_pitch" />
+    <origin xyz="0.019249434 -0.0001476110016 0.285" rpy="-1.5707963267073 0.276117033673 -1.5784645058282" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_ankle_pitch">
+    <inertial>
+      <origin xyz="-0.004661845574 -0.01662410859 -0.0003257582756" rpy="0 -0 0" />
+      <mass value="0.1738459747" />
+      <inertia ixx="6.979573338e-05" iyy="4.43966466e-05" izz="8.922335367e-05" ixy="-8.114721654e-06" ixz="-3.781259331e-06" iyz="-1.295619458e-05" />
+    </inertial>
+    <visual name="left_ankle_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_ankle_pitch.STL" />
+      </geometry>
+      <material name="left_ankle_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_ankle_roll" type="revolute">
+    <limit lower="-1.762783" upper="1.797689" effort="0" velocity="0" />
+    <parent link="left_ankle_pitch" />
+    <child link="left_ankle_roll" />
+    <origin xyz="0.001475433945 -0.05735057086 -0.02" rpy="-1.5707963276511 1.523896968271 -1.8550557345624" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="left_ankle_roll">
+    <inertial>
+      <origin xyz="0.001436489631 -0.01718887778 0.02684033801" rpy="0 -0 0" />
+      <mass value="0.0420524793" />
+      <inertia ixx="7.441021697e-05" iyy="7.900715608e-05" izz="5.635748516e-06" ixy="-2.160905191e-07" ixz="-6.268093409e-07" iyz="-1.980807194e-08" />
+    </inertial>
+    <visual name="left_ankle_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_ankle_roll.STL" />
+      </geometry>
+      <material name="left_ankle_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_hip_pitch" type="revolute">
+    <limit lower="-1.117011" upper="0.733038" effort="0" velocity="0" />
+    <parent link="pelvis_pitch" />
+    <child link="right_hip_pitch" />
+    <origin xyz="-0.03599054858 -0.02451413532 -0.09201999194" rpy="3.1415926535896 5.0404125314984e-14 2.897360578015" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_hip_pitch">
+    <inertial>
+      <origin xyz="0.0009696542511 -0.0003220526284 0.03472276523" rpy="0 -0 0" />
+      <mass value="0.1578176722" />
+      <inertia ixx="0.0001086210941" iyy="0.0001402119393" izz="0.0001657688172" ixy="1.180540358e-05" ixz="6.717995044e-06" iyz="-2.232281428e-06" />
+    </inertial>
+    <visual name="right_hip_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_hip_pitch.STL" />
+      </geometry>
+      <material name="right_hip_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_hip_roll" type="revolute">
+    <limit lower="-0.802851" upper="0.15708" effort="0" velocity="0" />
+    <parent link="right_hip_pitch" />
+    <child link="right_hip_roll" />
+    <origin xyz="0.03292865677 -0.01094502459 0.0117" rpy="1.5707963277664 1.5088351603732 1.249898613176" />
+    <axis xyz="-0 -0 1" />
+  </joint>
+  <link name="right_hip_roll">
+    <inertial>
+      <origin xyz="-0.01022307191 -0.1063802824 -0.0378930674" rpy="0 -0 0" />
+      <mass value="1.90124597" />
+      <inertia ixx="0.006080952699" iyy="0.0009069433556" izz="0.005901691735" ixy="-9.790786613e-05" ixz="8.63518634e-06" iyz="0.0002045153923" />
+    </inertial>
+    <visual name="right_hip_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_hip_roll.STL" />
+      </geometry>
+      <material name="right_hip_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_hip_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="right_hip_roll" />
+    <child link="right_hip_yaw" />
+    <origin xyz="-0.01246480344 -0.2009137095 -0.0357" rpy="-1.5707963268266 -0.18418268151763 3.0796314871822" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_hip_yaw">
+    <inertial>
+      <origin xyz="-0.004483511387 0.001260224942 0.128789743" rpy="0 -0 0" />
+      <mass value="1.00604597" />
+      <inertia ixx="0.007895617065" iyy="0.007890808906" izz="0.0005446881682" ixy="2.013019297e-05" ixz="0.0005597463333" iyz="-8.628828094e-05" />
+    </inertial>
+    <visual name="right_hip_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_hip_yaw.STL" />
+      </geometry>
+      <material name="right_hip_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_knee_pitch" type="revolute">
+    <limit lower="-2.338741" upper="2.321288" effort="0" velocity="0" />
+    <parent link="right_hip_yaw" />
+    <child link="right_knee_pitch" />
+    <origin xyz="-0.02364287736 0.001698701529 0.2467" rpy="-1.5707963268056 0.32147309245062 -1.3866136452442" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="right_knee_pitch">
+    <inertial>
+      <origin xyz="-0.01276016768 -0.07311468582 0.02003265444" rpy="0 -0 0" />
+      <mass value="0.3439459702" />
+      <inertia ixx="0.0003954567706" iyy="0.0001914199381" izz="0.000356281621" ixy="-4.090402636e-05" ixz="2.654748305e-05" iyz="0.0001130626607" />
+    </inertial>
+    <visual name="right_knee_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_knee_pitch.STL" />
+      </geometry>
+      <material name="right_knee_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_shank_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="right_knee_pitch" />
+    <child link="right_shank_yaw" />
+    <origin xyz="-0.01863137833 -0.09392481958 0.02700000008" rpy="1.5707963265022 -1.3866136448476 -0.32147309215702" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_shank_yaw">
+    <inertial>
+      <origin xyz="-0.005411706409 -0.0008868010035 0.2022605102" rpy="0 -0 0" />
+      <mass value="0.6550459702" />
+      <inertia ixx="0.005905418284" iyy="0.005878618718" izz="0.0001837829446" ixy="5.329345868e-06" ixz="0.0003171189694" iyz="5.738036886e-05" />
+    </inertial>
+    <visual name="right_shank_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_shank_yaw.STL" />
+      </geometry>
+      <material name="right_shank_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_ankle_pitch" type="revolute">
+    <limit lower="-1.797689" upper="1.989675" effort="0" velocity="0" />
+    <parent link="right_shank_yaw" />
+    <child link="right_ankle_pitch" />
+    <origin xyz="-0.01892441056 -0.003525504679 0.2855" rpy="-1.5707963268061 0.32961562930678 -1.3866136448937" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_ankle_pitch">
+    <inertial>
+      <origin xyz="-0.005632736986 -0.01632072501 0.00032575833" rpy="0 -0 0" />
+      <mass value="0.1738459702" />
+      <inertia ixx="6.915842171e-05" iyy="4.503395877e-05" izz="8.922335457e-05" ixy="-9.034912683e-06" ixz="4.268276721e-06" iyz="1.280401149e-05" />
+    </inertial>
+    <visual name="right_ankle_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_ankle_pitch.STL" />
+      </geometry>
+      <material name="right_ankle_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_ankle_roll" type="revolute">
+    <limit lower="-1.797689" upper="1.762783" effort="0" velocity="0" />
+    <parent link="right_ankle_pitch" />
+    <child link="right_ankle_roll" />
+    <origin xyz="-0.0338663062 -0.04630699934 0.02" rpy="1.5707963266529 -1.5088351605394 -1.8922694190436" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_ankle_roll">
+    <inertial>
+      <origin xyz="0.0004395113694 -0.01724319731 -0.06084033502" rpy="0 -0 0" />
+      <mass value="0.04205247676" />
+      <inertia ixx="7.441779534e-05" iyy="7.899956429e-05" izz="5.635748417e-06" ixy="-2.854920962e-07" ixz="-6.252504039e-07" iyz="-4.840926269e-08" />
+    </inertial>
+    <visual name="right_ankle_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_ankle_roll.STL" />
+      </geometry>
+      <material name="right_ankle_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="hips_flange_plus_x" type="continuous" simulation_auxiliary="true">
+    <parent link="Base_link" />
+    <child link="hips_plus_flange" />
+    <origin xyz="0.04968676653 -0.07199933543 0.03000969432" rpy="0 -0 0" />
+    <axis xyz="0.3296906453 0 0.9440890204" />
+  </joint>
+  <link name="hips_plus_flange">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="hips_plus_flange_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/hips_plus_flange_vis.STL" />
+      </geometry>
+      <material name="hips_plus_flange_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="hips_plus_rod_axis_frame_1" />
+  <joint name="hips_plus_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="hips_plus_flange" />
+    <child link="hips_plus_rod_axis_frame_1" />
+    <origin xyz="0.008202994877 -0.03274252103 -0.002864614052" rpy="-1.8256782550047 -0.35434965252618 -0.92671757565131" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="hips_plus_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="hips_plus_rod_axis_frame_1" />
+    <child link="hips_plus_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="hips_plus_rod">
+    <inertial>
+      <origin xyz="0 0 0.03249999991" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="3.520833313e-06" iyy="3.520833313e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="hips_plus_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/hips_plus_rod_vis.STL" />
+      </geometry>
+      <material name="hips_plus_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="hips_flange_minus_x" type="continuous" simulation_auxiliary="true">
+    <parent link="Base_link" />
+    <child link="hips_minus_flange" />
+    <origin xyz="0.04968676629 0.07199933543 0.03000969364" rpy="0 -0 0" />
+    <axis xyz="0.3296906453 0 0.9440890204" />
+  </joint>
+  <link name="hips_minus_flange">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="hips_minus_flange_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/hips_minus_flange_vis.STL" />
+      </geometry>
+      <material name="hips_minus_flange_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="hips_minus_rod_axis_frame_1" />
+  <joint name="hips_minus_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="hips_minus_flange" />
+    <child link="hips_minus_rod_axis_frame_1" />
+    <origin xyz="0.00820361165 0.03274363489 -0.002864829439" rpy="1.8256728171865 -0.35433104054757 0.92670412053151" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="hips_minus_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="hips_minus_rod_axis_frame_1" />
+    <child link="hips_minus_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="hips_minus_rod">
+    <inertial>
+      <origin xyz="0 0 0.03249999901" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="3.52083312e-06" iyy="3.52083312e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="hips_minus_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/hips_minus_rod_vis.STL" />
+      </geometry>
+      <material name="hips_minus_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="waist_flange_plus_x" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_yaw" />
+    <child link="waist_plus_flange" />
+    <origin xyz="0.05099999905 -1.731532393e-06 -0.04900054727" rpy="0 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <link name="waist_plus_flange">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="waist_plus_flange_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_plus_flange_vis.STL" />
+      </geometry>
+      <material name="waist_plus_flange_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="waist_plus_rod_axis_frame_1" />
+  <joint name="waist_plus_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_plus_flange" />
+    <child link="waist_plus_rod_axis_frame_1" />
+    <origin xyz="0 -0.04496671891 -0.02185896691" rpy="-2.9758643803 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="waist_plus_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_plus_rod_axis_frame_1" />
+    <child link="waist_plus_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="waist_plus_rod">
+    <inertial>
+      <origin xyz="0 0 0.02099999967" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1.469999953e-06" iyy="1.469999953e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="waist_plus_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_plus_rod_vis.STL" />
+      </geometry>
+      <material name="waist_plus_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="waist_flange_minus_x" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_yaw" />
+    <child link="waist_minus_flange" />
+    <origin xyz="-0.05099999905 0 -0.04900000035" rpy="0 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <link name="waist_minus_flange">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="waist_minus_flange_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_minus_flange_vis.STL" />
+      </geometry>
+      <material name="waist_minus_flange_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="waist_minus_rod_axis_frame_1" />
+  <joint name="waist_minus_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_minus_flange" />
+    <child link="waist_minus_rod_axis_frame_1" />
+    <origin xyz="0 -0.04496845044 -0.02185951755" rpy="-2.9758644240484 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="waist_minus_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_minus_rod_axis_frame_1" />
+    <child link="waist_minus_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="waist_minus_rod">
+    <inertial>
+      <origin xyz="0 0 0.02099999951" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1.469999932e-06" iyy="1.469999932e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="waist_minus_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/waist_minus_rod_vis.STL" />
+      </geometry>
+      <material name="waist_minus_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_scapula_yaw" type="revolute">
+    <limit lower="-0.994838" upper="1.308997" effort="0" velocity="0" />
+    <parent link="waist_roll" />
+    <child link="left_scapula_yaw" />
+    <origin xyz="0.05899974188 0.2106999997 -0.05999999194" rpy="-1.5707963267949 0 0" />
+    <axis xyz="-0 -0 1" />
+  </joint>
+  <link name="left_scapula_yaw">
+    <inertial>
+      <origin xyz="0.003277952835 -3.712082214e-05 0.008814936427" rpy="0 -0 0" />
+      <mass value="0.1355066458" />
+      <inertia ixx="2.952259722e-05" iyy="2.244184261e-05" izz="4.097960195e-05" ixy="-9.674102227e-09" ixz="1.962760956e-08" iyz="-1.112214903e-09" />
+    </inertial>
+    <visual name="left_scapula_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_scapula_yaw.STL" />
+      </geometry>
+      <material name="left_scapula_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_scapula_roll" type="revolute">
+    <limit lower="0.0" upper="0.471239" effort="0" velocity="0" />
+    <parent link="left_scapula_yaw" />
+    <child link="left_scapula_roll" />
+    <origin xyz="0.005000000001 -0.0285 0.0203" rpy="1.5707963267949 -0 0" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="left_scapula_roll">
+    <inertial>
+      <origin xyz="0.002220254982 0.02564555384 -0.02895928884" rpy="0 -0 0" />
+      <mass value="0.7062217751" />
+      <inertia ixx="0.0003527301022" iyy="0.0003484262371" izz="0.000362030063" ixy="-2.234786721e-05" ixz="5.362642198e-07" iyz="-4.628796416e-08" />
+    </inertial>
+    <visual name="left_scapula_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_scapula_roll.STL" />
+      </geometry>
+      <material name="left_scapula_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="left_scapula_roll_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_scapula_roll_platform_pins_vis.STL" />
+      </geometry>
+      <material name="left_scapula_roll_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_shoulder_pitch" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_scapula_roll" />
+    <child link="left_shoulder_pitch" />
+    <origin xyz="0.0345 0.0335 -0.029" rpy="-1.5707963267949 -1.2498986122215 1.5707963267949" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_shoulder_pitch">
+    <inertial>
+      <origin xyz="-0.0007212878846 0.0001341596128 -0.04408462876" rpy="0 -0 0" />
+      <mass value="0.7157886589" />
+      <inertia ixx="0.0005242271115" iyy="0.0005456963767" izz="0.0003681020901" ixy="9.408625726e-06" ixz="-6.487555357e-06" iyz="3.037275941e-06" />
+    </inertial>
+    <visual name="left_shoulder_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_shoulder_pitch.STL" />
+      </geometry>
+      <material name="left_shoulder_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_shoulder_roll" type="revolute">
+    <limit lower="-0.10472" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_shoulder_pitch" />
+    <child link="left_shoulder_roll" />
+    <origin xyz="-0.0270451503724 0.0089894294221 -0.0535" rpy="0.32089771457342 1.5707963267949 0" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="left_shoulder_roll">
+    <inertial>
+      <origin xyz="0.01193261783 -0.06680777918 0.01828464149" rpy="0 -0 0" />
+      <mass value="0.3688084951" />
+      <inertia ixx="0.0003609541563" iyy="0.0001706801151" izz="0.0003718518187" ixy="3.426613968e-05" ixz="-1.365646809e-05" iyz="7.723240213e-05" />
+    </inertial>
+    <visual name="left_shoulder_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_shoulder_roll.STL" />
+      </geometry>
+      <material name="left_shoulder_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_shoulder_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_shoulder_roll" />
+    <child link="left_shoulder_yaw" />
+    <origin xyz="0.01651394169 -0.09365521726 0.0235" rpy="1.5707963267949 -0 0.17453292521077" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_shoulder_yaw">
+    <inertial>
+      <origin xyz="-0.006281187603 0.003254814378 0.1297111408" rpy="0 -0 0" />
+      <mass value="0.6032475569" />
+      <inertia ixx="0.001415603097" iyy="0.001369244569" izz="0.0001767110191" ixy="1.266468634e-05" ixz="0.000197676298" iyz="-6.079629509e-05" />
+    </inertial>
+    <visual name="left_shoulder_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_shoulder_yaw.STL" />
+      </geometry>
+      <material name="left_shoulder_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_elbow_pitch" type="revolute">
+    <limit lower="-2.635447" upper="2.478368" effort="0" velocity="0" />
+    <parent link="left_shoulder_yaw" />
+    <child link="left_elbow_pitch" />
+    <origin xyz="-0.02309999995 0.005999999999 0.1765" rpy="-1.5707963266736 0.32550805779549 1.5707963269161" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="left_elbow_pitch">
+    <inertial>
+      <origin xyz="-0.02574352435 -0.06291425573 -0.01945428111" rpy="0 -0 0" />
+      <mass value="0.31657933" />
+      <inertia ixx="0.0002582395845" iyy="0.0001688020703" izz="0.0002575439282" ixy="-4.740338538e-05" ixz="-2.479331359e-05" iyz="-5.923676452e-05" />
+    </inertial>
+    <visual name="left_elbow_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_elbow_pitch.STL" />
+      </geometry>
+      <material name="left_elbow_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_forearm_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="left_elbow_pitch" />
+    <child link="left_forearm_yaw" />
+    <origin xyz="-0.0336784555 -0.08414874703 -0.023" rpy="-1.5707963269197 -1.0893667255464 2.8160845961175" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_forearm_yaw">
+    <inertial>
+      <origin xyz="-0.003944463427 0.002877338003 0.05771107246" rpy="0 -0 0" />
+      <mass value="0.3468182661" />
+      <inertia ixx="0.0002652821725" iyy="0.0002636977339" izz="3.062882459e-05" ixy="-1.245100154e-06" ixz="3.004324724e-06" iyz="-1.374064531e-06" />
+    </inertial>
+    <visual name="left_forearm_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_forearm_yaw_housing.STL" />
+      </geometry>
+      <material name="left_forearm_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_wrist_pitch" type="revolute">
+    <limit lower="-0.401426" upper="0.366519" effort="0" velocity="0" />
+    <parent link="left_forearm_yaw" />
+    <child link="left_wrist_pitch" />
+    <origin xyz="0.001303968014 -0.0006812310615 0.1384999977" rpy="1.5685135905863 -1.5707963058373 1.0916493557323" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_wrist_pitch">
+    <inertial>
+      <origin xyz="1.589990986e-09 -1.102656966e-09 -0.003338751341" rpy="0 -0 0" />
+      <mass value="0.01284829399" />
+      <inertia ixx="6.939549466e-07" iyy="2.46958112e-07" izz="5.272293935e-07" ixy="-9.281558685e-14" ixz="5.063911549e-15" iyz="-2.898951239e-14" />
+    </inertial>
+    <visual name="left_wrist_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_wrist_pitch.STL" />
+      </geometry>
+      <material name="left_wrist_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_wrist_roll" type="revolute">
+    <limit lower="-1.099557" upper="0.680678" effort="0" velocity="0" />
+    <parent link="left_wrist_pitch" />
+    <child link="left_wrist_roll" />
+    <origin xyz="0 0 0" rpy="-1.5707963266945 -1.3962634014926 -3.1415926534894" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="left_wrist_roll">
+    <inertial>
+      <origin xyz="-0.003834503945 -0.007471343831 1.247803529e-05" rpy="0 -0 0" />
+      <mass value="0.02169805796" />
+      <inertia ixx="3.246105062e-06" iyy="2.486844658e-06" izz="1.392091092e-06" ixy="1.387374e-08" ixz="-1.03139059e-09" iyz="-2.365632778e-09" />
+    </inertial>
+    <visual name="left_wrist_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/left_wrist_roll.STL" />
+      </geometry>
+      <material name="left_wrist_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="left_wrist_roll_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_wrist_roll_platform_pins_vis.STL" />
+      </geometry>
+      <material name="left_wrist_roll_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_wrist_flange_proximal" type="continuous" simulation_auxiliary="true">
+    <parent link="left_forearm_yaw" />
+    <child link="left_wrist_flange_proximal_body" />
+    <origin xyz="0.01103360294 0.01680058339 0.03700000048" rpy="0 -0 0" />
+    <axis xyz="0.4630467481 0.8863338587 3.969354623e-15" />
+  </joint>
+  <link name="left_wrist_flange_proximal_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_wrist_flange_proximal_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_wrist_flange_proximal_body_vis.STL" />
+      </geometry>
+      <material name="left_wrist_flange_proximal_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="left_wrist_flange_proximal_rod_axis_frame_1" />
+  <joint name="left_wrist_flange_proximal_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="left_wrist_flange_proximal_body" />
+    <child link="left_wrist_flange_proximal_rod_axis_frame_1" />
+    <origin xyz="-0.008757530198 0.004575190082 -0.000619112514" rpy="-0.0045609903057956 -0.0087296711384955 3.9815715800015e-05" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="left_wrist_flange_proximal_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="left_wrist_flange_proximal_rod_axis_frame_1" />
+    <child link="left_wrist_flange_proximal_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="left_wrist_flange_proximal_rod">
+    <inertial>
+      <origin xyz="0 0 0.05075000097" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="8.585208662e-06" iyy="8.585208662e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_wrist_flange_proximal_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_wrist_flange_proximal_rod_vis.STL" />
+      </geometry>
+      <material name="left_wrist_flange_proximal_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_wrist_flange_distal" type="continuous" simulation_auxiliary="true">
+    <parent link="left_forearm_yaw" />
+    <child link="left_wrist_flange_distal_body" />
+    <origin xyz="-0.007488266947 -0.01865277025 0.07199999876" rpy="0 -0 0" />
+    <axis xyz="0.4630467366 0.8863338647 -1.231868647e-15" />
+  </joint>
+  <link name="left_wrist_flange_distal_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_wrist_flange_distal_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_wrist_flange_distal_body_vis.STL" />
+      </geometry>
+      <material name="left_wrist_flange_distal_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="left_wrist_flange_distal_rod_axis_frame_1" />
+  <joint name="left_wrist_flange_distal_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="left_wrist_flange_distal_body" />
+    <child link="left_wrist_flange_distal_rod_axis_frame_1" />
+    <origin xyz="-0.008774095298 0.00458384403 -0.00011674501" rpy="-0.0068838071464445 -0.013174225733719 9.0687638174556e-05" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="left_wrist_flange_distal_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="left_wrist_flange_distal_rod_axis_frame_1" />
+    <child link="left_wrist_flange_distal_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="left_wrist_flange_distal_rod">
+    <inertial>
+      <origin xyz="0 0 0.033000002" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="3.63000044e-06" iyy="3.63000044e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_wrist_flange_distal_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_wrist_flange_distal_rod_vis.STL" />
+      </geometry>
+      <material name="left_wrist_flange_distal_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_scapula_yaw" type="revolute">
+    <limit lower="-1.308997" upper="0.994838" effort="0" velocity="0" />
+    <parent link="waist_roll" />
+    <child link="right_scapula_yaw" />
+    <origin xyz="-0.05900025812 0.2106999997 -0.05999999194" rpy="-1.5707963267949 0 0" />
+    <axis xyz="-0 -0 1" />
+  </joint>
+  <link name="right_scapula_yaw">
+    <inertial>
+      <origin xyz="-0.003259579532 -0.0003575961638 0.008847169859" rpy="0 -0 0" />
+      <mass value="0.134123547" />
+      <inertia ixx="2.947493579e-05" iyy="2.234216125e-05" izz="4.093599101e-05" ixy="9.679079869e-09" ixz="1.963455045e-08" iyz="1.113358355e-09" />
+    </inertial>
+    <visual name="right_scapula_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_scapula_yaw.STL" />
+      </geometry>
+      <material name="right_scapula_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_scapula_roll" type="revolute">
+    <limit lower="-0.471239" upper="0.0" effort="0" velocity="0" />
+    <parent link="right_scapula_yaw" />
+    <child link="right_scapula_roll" />
+    <origin xyz="-0.004999999999 -0.0328 0.0203" rpy="1.5707963267949 -0 0" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="right_scapula_roll">
+    <inertial>
+      <origin xyz="-0.002220255023 0.02554115577 -0.03330250149" rpy="0 -0 0" />
+      <mass value="0.7062217787" />
+      <inertia ixx="0.0003515653786" iyy="0.0003482018717" izz="0.0003610897035" ixy="2.391957952e-05" ixz="1.149255184e-07" iyz="4.197338284e-07" />
+    </inertial>
+    <visual name="right_scapula_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_scapula_roll.STL" />
+      </geometry>
+      <material name="right_scapula_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="right_scapula_roll_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_scapula_roll_platform_pins_vis.STL" />
+      </geometry>
+      <material name="right_scapula_roll_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_shoulder_pitch" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="right_scapula_roll" />
+    <child link="right_shoulder_pitch" />
+    <origin xyz="-0.0345 0.0335 -0.0333" rpy="-1.5707963267949 -1.2498986122215 1.5707963267949" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_shoulder_pitch">
+    <inertial>
+      <origin xyz="-0.0006938753675 0.0002166267575 0.04405997286" rpy="0 -0 0" />
+      <mass value="0.7157884936" />
+      <inertia ixx="0.0005233709232" iyy="0.0005458919601" izz="0.0003681075307" ixy="8.697359252e-06" ixz="6.562569931e-06" iyz="-4.937768079e-07" />
+    </inertial>
+    <visual name="right_shoulder_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_shoulder_pitch.STL" />
+      </geometry>
+      <material name="right_shoulder_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_shoulder_roll" type="revolute">
+    <limit lower="-3.106686" upper="0.122173" effort="0" velocity="0" />
+    <parent link="right_shoulder_pitch" />
+    <child link="right_shoulder_roll" />
+    <origin xyz="-0.0270451503724 0.0089894294221 0.0535" rpy="0.32089771457342 1.5707963267949 0" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="right_shoulder_roll">
+    <inertial>
+      <origin xyz="-0.01163048755 -0.06679443049 0.01828334154" rpy="0 -0 0" />
+      <mass value="0.3688084951" />
+      <inertia ixx="0.0003601064332" iyy="0.0001709209196" izz="0.0003711745151" ixy="-3.472062292e-05" ixz="1.354650452e-05" iyz="7.716964855e-05" />
+    </inertial>
+    <visual name="right_shoulder_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_shoulder_roll.STL" />
+      </geometry>
+      <material name="right_shoulder_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_shoulder_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="right_shoulder_roll" />
+    <child link="right_shoulder_yaw" />
+    <origin xyz="-0.01658340096 -0.09404914037 0.0235" rpy="-1.5707963267254 -0.48142960108456 2.9670597284095" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="right_shoulder_yaw">
+    <inertial>
+      <origin xyz="-0.006810429611 0.0001165633659 0.1292111362" rpy="0 -0 0" />
+      <mass value="0.6032475569" />
+      <inertia ixx="0.00139550775" iyy="0.001391890786" izz="0.0001792694752" ixy="2.541640733e-05" ixz="0.0002076008755" iyz="3.980658855e-05" />
+    </inertial>
+    <visual name="right_shoulder_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_shoulder_yaw.STL" />
+      </geometry>
+      <material name="right_shoulder_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_elbow_pitch" type="revolute">
+    <limit lower="-2.460914" upper="2.635447" effort="0" velocity="0" />
+    <parent link="right_shoulder_yaw" />
+    <child link="right_elbow_pitch" />
+    <origin xyz="-0.03211593112 -0.01000884434 0.176" rpy="2.6601630523397 1.5707963267949 0" />
+    <axis xyz="0 0 1" />
+  </joint>
+  <link name="right_elbow_pitch">
+    <inertial>
+      <origin xyz="-0.06671835768 0.004201567765 -0.02905600002" rpy="0 -0 0" />
+      <mass value="0.31657933" />
+      <inertia ixx="0.0001494604087" iyy="0.0002972057304" izz="0.0002747212431" ixy="1.173761932e-05" ixz="-7.039588738e-05" iyz="4.921981292e-06" />
+    </inertial>
+    <visual name="right_elbow_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_elbow_pitch.STL" />
+      </geometry>
+      <material name="right_elbow_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_forearm_yaw" type="revolute">
+    <limit lower="-3.106686" upper="3.106686" effort="0" velocity="0" />
+    <parent link="right_elbow_pitch" />
+    <child link="right_forearm_yaw" />
+    <origin xyz="-0.09099999995 0.005 -0.033" rpy="-1.5707963267949 1.0893667255448 1.5707963267949" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="right_forearm_yaw">
+    <inertial>
+      <origin xyz="0.004552327169 0.001642161089 0.05719633545" rpy="0 -0 0" />
+      <mass value="0.3468182661" />
+      <inertia ixx="0.0002642000954" iyy="0.0002624742415" izz="3.05688328e-05" ixy="1.134003985e-06" ixz="-2.830052257e-06" iyz="-1.673032638e-06" />
+    </inertial>
+    <visual name="right_forearm_yaw_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_forearm_yaw_housing.STL" />
+      </geometry>
+      <material name="right_forearm_yaw_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_wrist_pitch" type="revolute">
+    <limit lower="-0.366519" upper="0.401426" effort="0" velocity="0" />
+    <parent link="right_forearm_yaw" />
+    <child link="right_wrist_pitch" />
+    <origin xyz="-0.001303968014 -0.0006812310615 0.1379999977" rpy="-1.5707963268309 0.3255080576904 -1.0893667256654" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_wrist_pitch">
+    <inertial>
+      <origin xyz="5.363011008e-10 -1.859120184e-09 0.003338751341" rpy="0 -0 0" />
+      <mass value="0.01284829399" />
+      <inertia ixx="2.926705337e-07" iyy="6.482425249e-07" izz="5.272293935e-07" ixy="1.354388509e-07" ixz="-2.584783664e-14" iyz="1.406855949e-14" />
+    </inertial>
+    <visual name="right_wrist_pitch_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_wrist_pitch.STL" />
+      </geometry>
+      <material name="right_wrist_pitch_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_wrist_roll" type="revolute">
+    <limit lower="-0.680678" upper="1.099557" effort="0" velocity="0" />
+    <parent link="right_wrist_pitch" />
+    <child link="right_wrist_roll" />
+    <origin xyz="0 0 0" rpy="1.570796326891 -0.0630756506256 -1.8963043844444" />
+    <axis xyz="-0 -0 -1" />
+  </joint>
+  <link name="right_wrist_roll">
+    <inertial>
+      <origin xyz="0.008163985141 0.001968172093 -1.247500497e-05" rpy="0 -0 0" />
+      <mass value="0.02169805796" />
+      <inertia ixx="2.535258382e-06" iyy="3.197692507e-06" izz="1.392091132e-06" ixy="1.860290597e-07" ixz="-2.542336772e-09" iyz="-4.453016483e-10" />
+    </inertial>
+    <visual name="right_wrist_roll_vis_0">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual/native/right_wrist_roll.STL" />
+      </geometry>
+      <material name="right_wrist_roll_vis_0_color">
+        <color rgba="0.82 0.85 0.88 1" />
+      </material>
+    </visual>
+    <visual name="right_wrist_roll_platform_pins_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_wrist_roll_platform_pins_vis.STL" />
+      </geometry>
+      <material name="right_wrist_roll_platform_pins_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_wrist_flange_proximal" type="continuous" simulation_auxiliary="true">
+    <parent link="right_forearm_yaw" />
+    <child link="right_wrist_flange_proximal_body" />
+    <origin xyz="0.007488266975 -0.0186527703 0.03650000039" rpy="0 -0 0" />
+    <axis xyz="-0.4630467366 0.8863338647 2.326863e-15" />
+  </joint>
+  <link name="right_wrist_flange_proximal_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_wrist_flange_proximal_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_wrist_flange_proximal_body_vis.STL" />
+      </geometry>
+      <material name="right_wrist_flange_proximal_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="right_wrist_flange_proximal_rod_axis_frame_1" />
+  <joint name="right_wrist_flange_proximal_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="right_wrist_flange_proximal_body" />
+    <child link="right_wrist_flange_proximal_rod_axis_frame_1" />
+    <origin xyz="0.008757530767 0.004575190234 -0.0006191134453" rpy="-0.0045609857174976 0.0087296688447179 -3.9815665285259e-05" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="right_wrist_flange_proximal_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="right_wrist_flange_proximal_rod_axis_frame_1" />
+    <child link="right_wrist_flange_proximal_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="right_wrist_flange_proximal_rod">
+    <inertial>
+      <origin xyz="0 0 0.05075000097" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="8.585208662e-06" iyy="8.585208662e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_wrist_flange_proximal_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_wrist_flange_proximal_rod_vis.STL" />
+      </geometry>
+      <material name="right_wrist_flange_proximal_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_wrist_flange_distal" type="continuous" simulation_auxiliary="true">
+    <parent link="right_forearm_yaw" />
+    <child link="right_wrist_flange_distal_body" />
+    <origin xyz="-0.0110336029 0.0168005833 0.07149999775" rpy="0 -0 0" />
+    <axis xyz="-0.4630467481 0.8863338587 -8.041364969e-15" />
+  </joint>
+  <link name="right_wrist_flange_distal_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_wrist_flange_distal_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_wrist_flange_distal_body_vis.STL" />
+      </geometry>
+      <material name="right_wrist_flange_distal_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="right_wrist_flange_distal_rod_axis_frame_1" />
+  <joint name="right_wrist_flange_distal_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="right_wrist_flange_distal_body" />
+    <child link="right_wrist_flange_distal_rod_axis_frame_1" />
+    <origin xyz="0.008774095003 0.004583844021 -0.0001167412847" rpy="-0.0068838216484786 0.013174231764166 -9.0687870744059e-05" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="right_wrist_flange_distal_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="right_wrist_flange_distal_rod_axis_frame_1" />
+    <child link="right_wrist_flange_distal_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="right_wrist_flange_distal_rod">
+    <inertial>
+      <origin xyz="0 0 0.03300000014" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="3.630000032e-06" iyy="3.630000032e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_wrist_flange_distal_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_wrist_flange_distal_rod_vis.STL" />
+      </geometry>
+      <material name="right_wrist_flange_distal_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="left_shoulder_flange_linkage" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_roll" />
+    <child link="left_shoulder_flange_linkage_body" />
+    <origin xyz="0.0952 0.1285 -0.0375" rpy="0 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <link name="left_shoulder_flange_linkage_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_shoulder_flange_linkage_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_shoulder_flange_linkage_body_vis.STL" />
+      </geometry>
+      <material name="left_shoulder_flange_linkage_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="left_shoulder_flange_linkage_rod_axis_frame_1" />
+  <joint name="left_shoulder_flange_linkage_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="left_shoulder_flange_linkage_body" />
+    <child link="left_shoulder_flange_linkage_rod_axis_frame_1" />
+    <origin xyz="-2.5857687e-07 0.003815538824 0.01963267513" rpy="-2.0080428251526 -0.0096752560798017 -0.020695949977931" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="left_shoulder_flange_linkage_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="left_shoulder_flange_linkage_rod_axis_frame_1" />
+    <child link="left_shoulder_flange_linkage_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="left_shoulder_flange_linkage_rod">
+    <inertial>
+      <origin xyz="0 0 0.05034242707" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="8.447866543e-06" iyy="8.447866543e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="left_shoulder_flange_linkage_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/left_shoulder_flange_linkage_rod_vis.STL" />
+      </geometry>
+      <material name="left_shoulder_flange_linkage_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="right_shoulder_flange_linkage" type="continuous" simulation_auxiliary="true">
+    <parent link="waist_roll" />
+    <child link="right_shoulder_flange_linkage_body" />
+    <origin xyz="-0.0952 0.1285 -0.0375" rpy="0 -0 0" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <link name="right_shoulder_flange_linkage_body">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="1e-06" iyy="1e-06" izz="1e-06" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_shoulder_flange_linkage_body_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_shoulder_flange_linkage_body_vis.STL" />
+      </geometry>
+      <material name="right_shoulder_flange_linkage_body_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="right_shoulder_flange_linkage_rod_axis_frame_1" />
+  <joint name="right_shoulder_flange_linkage_rod_x" type="continuous" simulation_auxiliary="true">
+    <parent link="right_shoulder_flange_linkage_body" />
+    <child link="right_shoulder_flange_linkage_rod_axis_frame_1" />
+    <origin xyz="-2.592384815e-07 0.003815538824 0.01963267513" rpy="-2.0080428254154 0.009675240416035 0.020695916467322" />
+    <axis xyz="1 0 0" />
+  </joint>
+  <joint name="right_shoulder_flange_linkage_rod_y" type="continuous" simulation_auxiliary="true">
+    <parent link="right_shoulder_flange_linkage_rod_axis_frame_1" />
+    <child link="right_shoulder_flange_linkage_rod" />
+    <origin xyz="0 0 0" rpy="0 -0 0" />
+    <axis xyz="0 1 0" />
+  </joint>
+  <link name="right_shoulder_flange_linkage_rod">
+    <inertial>
+      <origin xyz="0 0 0.05034242702" rpy="0 -0 0" />
+      <mass value="0.01" />
+      <inertia ixx="8.447866529e-06" iyy="8.447866529e-06" izz="1e-07" ixy="0.0" ixz="0.0" iyz="0.0" />
+    </inertial>
+    <visual name="right_shoulder_flange_linkage_rod_vis">
+      <origin xyz="0 0 0" rpy="0 -0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_robot/mujoco/visual_split/right_shoulder_flange_linkage_rod_vis.STL" />
+      </geometry>
+      <material name="right_shoulder_flange_linkage_rod_vis_color">
+        <color rgba="0.72 0.76 0.80 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="neck_base_link">
+    <inertial>
+      <origin xyz="0.015 0.0 -0.095" rpy="0 0 0" />
+      <mass value="0.45" />
+      <inertia ixx="0.0012" ixy="0" ixz="0" iyy="0.0011" iyz="0" izz="0.0005" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/neck_base.STL" />
+      </geometry>
+      <material name="neck_gray">
+        <color rgba="0.65 0.62 0.59 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0.015 0.0 -0.08" rpy="0 0 0" />
+      <geometry>
+        <box size="0.095 0.115 0.165" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="waist_roll_to_neck_base" type="fixed">
+    <parent link="waist_roll" />
+    <child link="neck_base_link" />
+    <origin xyz="0.0 0.320779 -0.0635" rpy="-1.5707963267948966 -1.5707963267948966 0" />
+  </joint>
+  <link name="neck_yaw_link">
+    <inertial>
+      <origin xyz="0 0 0.008" rpy="0 0 0" />
+      <mass value="0.06" />
+      <inertia ixx="1.2e-5" ixy="0" ixz="0" iyy="1.2e-5" iyz="0" izz="1.4e-5" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/neck_yaw_link.STL" />
+      </geometry>
+      <material name="neck_gray" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.008" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="0.016" length="0.022" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="neck_yaw" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="neck_base_link" />
+    <child link="neck_yaw_link" />
+    <axis xyz="0 0 1" />
+    <limit lower="-0.4329" upper="0.4303" effort="3.0" velocity="2.0" />
+  </joint>
+  <link name="neck_pitch_link">
+    <inertial>
+      <origin xyz="0 0 0.008" rpy="0 0 0" />
+      <mass value="0.06" />
+      <inertia ixx="1.2e-5" ixy="0" ixz="0" iyy="1.2e-5" iyz="0" izz="1.4e-5" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/neck_pitch_link.STL" />
+      </geometry>
+      <material name="neck_gray" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.008" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="0.016" length="0.022" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="neck_pitch" type="revolute">
+    <origin xyz="0 0 0.01575" rpy="0 0 0" />
+    <parent link="neck_yaw_link" />
+    <child link="neck_pitch_link" />
+    <axis xyz="0 1 0" />
+    <limit lower="-0.5176" upper="0.5215" effort="3.0" velocity="2.0" />
+  </joint>
+  <link name="neck_head_link">
+    <inertial>
+      <origin xyz="0.040949 -3.2e-05 0.113748" rpy="0 0 0" />
+      <mass value="0.903942" />
+      <inertia ixx="0.000901571146" ixy="-3.4532446e-07" ixz="8.07240105e-05" iyy="0.000624301323" iyz="1.49929657e-07" izz="0.000755605991" />
+    </inertial>
+    <visual name="neck_upper_visual">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/neck_upper.STL" />
+      </geometry>
+      <material name="neck_gray" />
+    </visual>
+    <visual name="head_visual">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/head.STL" />
+      </geometry>
+      <material name="neck_head">
+        <color rgba="0.88 0.90 0.92 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/full_body_with_neck/meshes/head_collision.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="neck_roll" type="revolute">
+    <origin xyz="0 0 0.01575" rpy="0 0 0" />
+    <parent link="neck_pitch_link" />
+    <child link="neck_head_link" />
+    <axis xyz="1 0 0" />
+    <limit lower="-0.5262" upper="0.5177" effort="3.0" velocity="2.0" />
+  </joint>
+</robot>

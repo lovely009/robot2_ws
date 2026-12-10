@@ -2,11 +2,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <string>
 
 #include "motor_sim/transport/frame_transport.hpp"
 
 namespace motor_sim::transport {
+
+namespace detail {
+bool write_all(int fd, const void *data, std::size_t size,
+               std::chrono::milliseconds timeout =
+                   std::chrono::milliseconds(50)) noexcept;
+}  // namespace detail
 
 // 通过 Linux SocketCAN 原始套接字（例如 vcan0 虚拟接口）收发帧，
 // 供本机 vcan 人工联调使用；不经串口，也没有适配器初始化序列。

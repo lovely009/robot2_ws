@@ -63,6 +63,13 @@ uint32_t motor_protocol_float_to_uint(double value, double low, double high,
 #define MOTOR_PROTOCOL_CERB_SDO_REQUEST_ID_BASE 0x600U
 #define MOTOR_PROTOCOL_CERB_SDO_RESPONSE_ID_BASE 0x580U
 
+// CERB MIT 五项线协议量程允许上限（0x2542~0x2546；0x2542/0x2543 单位 0.01）。
+#define MOTOR_PROTOCOL_CERB_P_MAX_RAW_MAX 1000U
+#define MOTOR_PROTOCOL_CERB_V_MAX_RAW_MAX 1000U
+#define MOTOR_PROTOCOL_CERB_KP_MAX_RAW_MAX 5000U
+#define MOTOR_PROTOCOL_CERB_KD_MAX_RAW_MAX 500U
+#define MOTOR_PROTOCOL_CERB_T_MAX_RAW_MAX 500U
+
 // MIT 五项线协议量程（0x2542~0x2546），不是物理保护限值；
 // 软件增益上限仍由 Profile 的 kp_max/kd_max 钳制。
 typedef struct {

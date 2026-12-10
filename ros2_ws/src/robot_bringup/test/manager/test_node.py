@@ -88,6 +88,7 @@ def _shell(systemd: FakeSystemd, models=None,
     node.feedback = FirmwareFeedbackManager(Path('/missing-models'), node._systemd)
     node._feedback_error = ''
     node._feedback_inventory = FeedbackInventory()
+    node._last_inventory_warn_at = 0.0
     node._feedback_inventory_sub = None
     node._feedback_stop_pub = None
     node.get_parameter = lambda _name: type('Parameter', (), {'value': ''})()
@@ -208,6 +209,35 @@ def test_feedback_tick_runs_even_without_status_subscribers() -> None:
                                    'firmware_simulation': False,
                                    'external_publishers': [], 'motor_ids': [], 'session_id': 0,
                                    'faulted_motor_ids': []})]
+
+
+def test_tick_probes_simulation_and_agent_once_even_with_status_subscriber() -> None:
+    node = _shell(_all_absent())
+    sim_calls = 0
+    agent_calls = 0
+    orig_sim = node.simulation.status
+    orig_agent = node.agent.status
+
+    def counted_sim():
+        nonlocal sim_calls
+        sim_calls += 1
+        return orig_sim()
+
+    def counted_agent():
+        nonlocal agent_calls
+        agent_calls += 1
+        return orig_agent()
+
+    node.simulation.status = counted_sim
+    node.agent.status = counted_agent
+    node._status_pub = type('Pub', (), {
+        'get_subscription_count': lambda self: 1,
+        'publish': lambda self, _msg: None,
+    })()
+
+    node._tick()
+    assert sim_calls == 1
+    assert agent_calls == 1
 
 
 def test_feedback_model_parameter_rejects_paths_without_changing_units() -> None:
@@ -471,9 +501,10 @@ def test_configure_subscribes_to_real_control_status_without_creating_a_ros_grap
     node.create_service = lambda kind, name, callback: services.append(name)
     node.create_timer = lambda *args: object()
     assert node.on_configure(None) is TransitionCallbackReturn.SUCCESS
-    from can_bridge_msgs.msg import MotorSystemState
+    from firmware_msgs.msg import MotorSystemState, NeckServoState
     from rclpy.qos import qos_profile_sensor_data
-    assert subscriptions == [(MotorSystemState, '/motor/state', node._feedback_inventory.observe, qos_profile_sensor_data),
+    assert subscriptions == [(MotorSystemState, '/motor/state', node._on_motor_state, qos_profile_sensor_data),
+                             (NeckServoState, '/neck/state', node._on_neck_state, qos_profile_sensor_data),
                              (String, '/control/status', node._on_control_status, 10)]
     assert '/bench/start_gravity_feedforward' in services
     assert '/bench/stop_gravity_feedforward' in services
@@ -664,8 +695,10 @@ def test_hil_uses_session_model_and_only_excludes_its_single_publisher(
     node.simulation.status = lambda: {'state': 'running', 'config': {
         'controller_mode': 'firmware', 'backend': backend, 'model': 'sim_arm'}}
     node._feedback_inventory.current = lambda: ([1], 100)
-    node.feedback._validate = lambda _: SimpleNamespace(
-        actuator_ids={'m1': 1}, groups=[SimpleNamespace(actuators=['m1'])])
+    node.feedback._load_model_spec = lambda *_args: (
+        SimpleNamespace(actuator_ids={'m1': 1}, groups=[SimpleNamespace(name='g1', actuators=['m1'])]),
+        set(),
+    )
     node.agent.status = lambda: {'state': 'running'}
     node.get_parameter = lambda _name: SimpleNamespace(value='different_view_model')
     node.get_publishers_info_by_topic = lambda _topic: [
@@ -681,6 +714,17 @@ def test_hil_uses_session_model_and_only_excludes_its_single_publisher(
         assert 'model:=sim_arm' in starts[0]
         assert 'publish_joint_states:=false' in starts[0]
         assert 'start_controllers:=false' in starts[0]
+
+
+def test_stop_simulation_is_idempotent_when_no_simulation_is_running():
+    node = _shell(_all_absent())
+    stopped = []
+    node.simulation.status = lambda: {'state': 'stopped', 'config': None, 'returncode': None}
+    node.simulation.stop = lambda: stopped.append('sim')
+    node.motor_backend.status = lambda: {'state': 'stopped', 'auto_started': False}
+    response = node._on_stop_simulation(None, _Response())
+    assert response.ok is True
+    assert stopped == ['sim']
 
 
 def test_stop_hil_closes_host_control_before_physics_and_motor_backend():
@@ -704,8 +748,10 @@ def test_private_hil_session_rejects_global_host_feedback(publisher):
         'Environment': 'BENCH_FEEDBACK_MODEL=arm BENCH_CONTROL_EXECUTION=ros2_control '
                        'BENCH_CONTROL_MOTORS=1 BENCH_MCU_SESSION=100 BENCH_FEEDBACK_PUBLISH=false'}
     node = _shell(systemd)
-    node.feedback._validate = lambda _: SimpleNamespace(
-        actuator_ids={'m1': 1}, groups=[SimpleNamespace(actuators=['m1'])])
+    node.feedback._load_model_spec = lambda *_args: (
+        SimpleNamespace(actuator_ids={'m1': 1}, groups=[SimpleNamespace(name='g1', actuators=['m1'])]),
+        set(),
+    )
     node.simulation.status = lambda: {'state': 'running', 'config': {
         'controller_mode': 'firmware', 'backend': 'mujoco', 'model': 'arm'}}
     node.agent.status = lambda: {'state': 'running'}
@@ -762,7 +808,10 @@ def test_feedback_ownership_excludes_only_one_managed_publisher(
             'Environment': 'BENCH_FEEDBACK_MODEL=arm BENCH_CONTROL_EXECUTION=ros2_control BENCH_CONTROL_MOTORS=1 BENCH_MCU_SESSION=100'}
     node = _shell(systemd)
     node._feedback_inventory.current = lambda: ([1], 100)
-    node.feedback._validate = lambda _: SimpleNamespace(actuator_ids={'m1':1}, groups=[SimpleNamespace(actuators=['m1'])])
+    node.feedback._load_model_spec = lambda *_args: (
+        SimpleNamespace(actuator_ids={'m1': 1}, groups=[SimpleNamespace(name='g1', actuators=['m1'])]),
+        set(),
+    )
     node.agent.status = lambda: {'state': 'running'}
     node.get_parameter = lambda _name: SimpleNamespace(value='arm')
     node.get_publishers_info_by_topic = lambda _topic: [

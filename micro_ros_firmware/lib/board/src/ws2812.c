@@ -1,22 +1,24 @@
 // WS2812 彩灯驱动：SPI6 @ 6MHz，以 8 个 SPI 位编码 1 个 WS2812 位。
-// 24 字节 GRB 数据后追加 100 字节低电平复位。SPI6_TX 使用 BDMA Channel0；
+// 24 字节 GRB 数据后追加 220 字节低电平复位（>280us）。SPI6_TX 使用 BDMA Channel0；
 // 帧缓冲必须位于 BDMA 可访问的 .bdma_noinit/RAM_D3，且由本文件显式清零。
 // MX_DMA_Init 须先初始化控制器时钟和 NVIC。发送使用单次 DMA，忙时由调用方
 // 下周期重试；BDMA 完成后仍需 SPI6 EOT 中断将 HAL 状态恢复为 READY。
 
+#include "fatal_error.h"
 #include "ws2812.h"
+#include "board_irq.h"
 #include "stm32_def.h"      // Error_Handler
 #include "stm32h7xx_hal.h"  // HAL SPI6 / BDMA / GPIO
 #include <string.h>
 
 #define WS2812_FRAME_COLOR_BYTES 24U  // GRB 24 位 × 8 SPI 位
-#define WS2812_FRAME_RESET_BYTES 100U // 帧尾低电平复位 >50us
+#define WS2812_FRAME_RESET_BYTES 220U // 帧尾低电平复位 >280us (@6MHz)
 #define WS2812_FRAME_BYTES \
   (WS2812_FRAME_COLOR_BYTES + WS2812_FRAME_RESET_BYTES)
 
-// BDMA 仅能访问 DTCM/SRAM4：帧缓冲必须落在 RAM_D3（.bdma_noinit，见链接脚本）
+// BDMA 仅能访问 SRAM4 (RAM_D3)：帧缓冲必须落在 .bdma_noinit（见链接脚本）
 static uint8_t g_ws2812_frame[WS2812_FRAME_BYTES]
-__attribute__((section(".bdma_noinit"), aligned(4)));
+__attribute__((section(".bdma_noinit"), aligned(32)));
 
 static SPI_HandleTypeDef hspi6;
 static DMA_HandleTypeDef hdma_spi6_tx;
@@ -64,13 +66,14 @@ void ws2812_init(void) {
   hspi6.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi6.Init.FifoThreshold = SPI_FIFO_THRESHOLD_01DATA;
   hspi6.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  hspi6.Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
   if (HAL_SPI_Init(&hspi6) != HAL_OK) {
     Error_Handler();
   }
 
   // 两级完成链第二级：SPI6 EOT 中断（handler 见文件尾）。优先级与 BDMA
   // 同为 6，≥ FreeRTOS 可调用域边界（configLIBRARY_MAX_SYSCALL=5）。
-  HAL_NVIC_SetPriority(SPI6_IRQn, 6, 0);
+  HAL_NVIC_SetPriority(SPI6_IRQn, BOARD_ISR_SYSCALL_THRESHOLD + 1U, 0);
   HAL_NVIC_EnableIRQ(SPI6_IRQn);
 
   // .bdma_noinit 为 NOLOAD 段，startup 不清零：帧尾复位字节必须恒 0x00
@@ -78,16 +81,20 @@ void ws2812_init(void) {
 }
 
 bool ws2812_submit_rgb(uint8_t r, uint8_t g, uint8_t b) {
+  if (hspi6.State == HAL_SPI_STATE_ERROR) {
+    (void)HAL_SPI_Abort(&hspi6);
+  }
   if (hspi6.State != HAL_SPI_STATE_READY) {
     return false; // 上一帧 DMA 未完：调用方下个周期重试
   }
   // WS2812 数据顺序为 GRB；0→0x60, 1→0x78（8 SPI 位/WS2812 位）。
-  // 帧尾 100 字节复位在 init 时清零后不再改动。
+  // 帧尾 220 字节复位在 init 时清零后不再改动。
   for (int i = 0; i < 8; i++) {
     g_ws2812_frame[7 - i] = (((g >> i) & 0x01) ? 0x78 : 0x60);
     g_ws2812_frame[15 - i] = (((r >> i) & 0x01) ? 0x78 : 0x60);
     g_ws2812_frame[23 - i] = (((b >> i) & 0x01) ? 0x78 : 0x60);
   }
+  __DMB();
   return HAL_SPI_Transmit_DMA(&hspi6, g_ws2812_frame,
       WS2812_FRAME_BYTES) == HAL_OK;
 }

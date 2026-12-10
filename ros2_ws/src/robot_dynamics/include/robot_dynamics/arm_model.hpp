@@ -64,6 +64,12 @@ public:
       const std::vector<std::string> & names,
       const std::vector<double> & positions) const;
 
+  // 实时路径无分配接口：按 joint_names() 下标写入位置并直接返回 Pinocchio data_.g。
+  void set_joint_position_by_index(std::size_t index, double position) noexcept;
+  const Eigen::VectorXd & compute_gravity_torque_rt() const noexcept;
+  int joint_v_index(std::size_t index) const noexcept;
+  double joint_effort_limit(std::size_t index) const noexcept;
+
 private:
   std::vector<std::string> apply_input(const std::vector<std::string> & names,
                                        const std::vector<double> & positions,

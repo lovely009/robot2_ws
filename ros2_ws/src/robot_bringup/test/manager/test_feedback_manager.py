@@ -509,20 +509,20 @@ def _hdr(ns):
 
 def test_feedback_inventory_uses_source_and_reception_age_and_rejects_replay():
     from bench_manager.feedback_manager import FeedbackInventory
-    from can_bridge_msgs.msg import MotorSystemState,MotorControlState
+    from firmware_msgs.msg import MotorSystemState,MotorState
     inventory=FeedbackInventory();now=1_000_000_000
-    frame=MotorSystemState(header=_hdr(now),schema_version=6,session_id=100,sequence=1,
-        control_states=[MotorControlState(motor_id=2,online=True,state_age_ms=10)])
+    frame=MotorSystemState(header=_hdr(now),schema_version=8,session_id=100,sequence=1,
+        motors=[MotorState(motor_id=2,online=True,state_age_ms=10)])
     assert inventory.observe(frame,now,1.)
     assert inventory.current(now,1.)==([2],100)
     import copy
-    frame=copy.deepcopy(frame);frame.sequence=2;frame.control_states[0].policy_enabled=True
+    frame=copy.deepcopy(frame);frame.sequence=2;frame.motors[0].policy_enabled=True
     assert inventory.observe(frame,now,1.1)
     assert inventory.current(now,1.1)==([2],100)
     assert not inventory.observe(frame,now,1.1)
     assert inventory.current(now+301_000_000,1.2)==([],100)
     assert inventory.current(now,1.5)==([],100)
-    frame=copy.deepcopy(frame);frame.sequence=3;frame.control_states[0].state_age_ms=290
+    frame=copy.deepcopy(frame);frame.sequence=3;frame.motors[0].state_age_ms=290
     assert inventory.observe(frame,now,1.6)
     assert inventory.current(now+20_000_000,1.6)==([],100)
 
@@ -530,37 +530,37 @@ def test_feedback_inventory_uses_source_and_reception_age_and_rejects_replay():
 def test_inventory_rejects_old_session_duplicate_ids_and_future_source():
     import copy
     from bench_manager.feedback_manager import FeedbackInventory
-    from can_bridge_msgs.msg import MotorSystemState,MotorControlState
+    from firmware_msgs.msg import MotorSystemState,MotorState
     inventory=FeedbackInventory();now=1_000_000_000
-    frame=MotorSystemState(header=_hdr(now),schema_version=6,session_id=100,sequence=1,
-        control_states=[MotorControlState(motor_id=2,online=True,state_age_ms=10)])
+    frame=MotorSystemState(header=_hdr(now),schema_version=8,session_id=100,sequence=1,
+        motors=[MotorState(motor_id=2,online=True,state_age_ms=10)])
     assert inventory.observe(frame,now,1.)
     bad=copy.deepcopy(frame);bad.sequence=2;bad.session_id=99
     assert not inventory.observe(bad,now,1.)
-    bad=copy.deepcopy(frame);bad.sequence=2;bad.control_states.append(copy.deepcopy(bad.control_states[0]))
+    bad=copy.deepcopy(frame);bad.sequence=2;bad.motors.append(copy.deepcopy(bad.motors[0]))
     assert not inventory.observe(bad,now,1.)
     bad=copy.deepcopy(frame);bad.sequence=2;bad.header=_hdr(now+20_000_001)
     assert not inventory.observe(bad,now,1.)
-    empty=MotorSystemState(header=_hdr(now),schema_version=6,session_id=100,sequence=2)
+    empty=MotorSystemState(header=_hdr(now),schema_version=8,session_id=100,sequence=2)
     assert inventory.observe(empty,now,1.)
     assert inventory.current(now,1.)==([],100)
 
 
 def test_feedback_inventory_excludes_unconfigured_and_configuring_motors():
     from bench_manager.feedback_manager import FeedbackInventory
-    from can_bridge_msgs.msg import MotorSystemState, MotorControlState
+    from firmware_msgs.msg import MotorSystemState, MotorState
     inventory = FeedbackInventory()
     now = 1_000_000_000
     frame = MotorSystemState(
         header=_hdr(now),
-        schema_version=6,
+        schema_version=8,
         session_id=100,
         sequence=1,
-        control_states=[
-            MotorControlState(motor_id=1, online=True, control_lifecycle=1, state_age_ms=10),
-            MotorControlState(motor_id=2, online=True, control_lifecycle=2, state_age_ms=10),
-            MotorControlState(motor_id=3, online=True, control_lifecycle=3, state_age_ms=10),
-            MotorControlState(motor_id=4, online=True, control_lifecycle=10, state_age_ms=10),
+        motors=[
+            MotorState(motor_id=1, online=True, control_lifecycle=1, state_age_ms=10),
+            MotorState(motor_id=2, online=True, control_lifecycle=2, state_age_ms=10),
+            MotorState(motor_id=3, online=True, control_lifecycle=3, state_age_ms=10),
+            MotorState(motor_id=4, online=True, control_lifecycle=10, state_age_ms=10),
         ],
     )
     assert inventory.observe(frame, now, 1.0)
@@ -656,16 +656,16 @@ def test_faulted_motor_waits_without_launching_or_burning_retries(setup_feedback
 
 def test_feedback_inventory_faulted_reports_online_faults():
     from bench_manager.feedback_manager import FeedbackInventory
-    from can_bridge_msgs.msg import MotorSystemState, MotorControlState
+    from firmware_msgs.msg import MotorSystemState, MotorState
     inventory = FeedbackInventory()
     now = 1_000_000_000
     frame = MotorSystemState(
-        header=_hdr(now), schema_version=6, session_id=100, sequence=1,
-        control_states=[
-            MotorControlState(motor_id=1, online=True, state_age_ms=5),
-            MotorControlState(motor_id=2, online=True, unified_fault_code=1, state_age_ms=5),
-            MotorControlState(motor_id=3, online=True, control_lifecycle=15, state_age_ms=5),
-            MotorControlState(motor_id=4, online=False, vendor_fault_code=2, state_age_ms=5),
+        header=_hdr(now), schema_version=8, session_id=100, sequence=1,
+        motors=[
+            MotorState(motor_id=1, online=True, state_age_ms=5),
+            MotorState(motor_id=2, online=True, unified_fault_code=1, state_age_ms=5),
+            MotorState(motor_id=3, online=True, control_lifecycle=15, state_age_ms=5),
+            MotorState(motor_id=4, online=False, vendor_fault_code=2, state_age_ms=5),
         ],
     )
     assert inventory.observe(frame, now, 1.0)
@@ -697,3 +697,70 @@ def test_disabled_groups_excludes_online_motors_from_feedback_session(setup_feed
     starts = [c for c in fake.commands() if c[0] == 'systemd-run']
     assert len(starts) == 1
     assert 'motor_ids:=1' in starts[0]
+
+
+def test_running_session_hides_brief_jitter_reason_and_inventory_tracks_reject_reason(
+    inventory_feedback, clock
+):
+    import copy
+    from bench_manager.feedback_manager import FeedbackInventory
+    from firmware_msgs.msg import MotorSystemState, MotorState
+
+    manager, _fake = inventory_feedback
+    _settle(manager, clock, agent_running=True, motor_ids=[1, 2], session_id=100)
+    # Brief single-frame dropout (< 0.5s) keeps running reason instead of flashing waiting message
+    clock[0] = 102.0
+    manager.reconcile('arm_a', agent_running=True, motor_ids=[1], session_id=100)
+    assert '等待电机在线列表稳定' not in manager.status()['reason']
+    # Sustained mismatch (>= 0.5s and < 1.5s) surfaces waiting reason with fluctuating motor id
+    clock[0] = 102.6
+    manager.reconcile('arm_a', agent_running=True, motor_ids=[1], session_id=100)
+    assert '等待电机在线列表稳定' in manager.status()['reason']
+    assert 'm2' in manager.status()['reason']
+
+    inventory = FeedbackInventory()
+    now = 1_000_000_000
+    frame = MotorSystemState(
+        header=_hdr(now), schema_version=8, session_id=100, sequence=1,
+        motors=[MotorState(motor_id=1, online=True, state_age_ms=5)],
+    )
+    assert inventory.observe(frame, now, 1.0)
+    assert inventory.last_reject_reason == ''
+    future = copy.deepcopy(frame)
+    future.sequence = 2
+    future.header = _hdr(now + 20_000_001)
+    assert not inventory.observe(future, now, 1.0)
+    assert inventory.last_reject_reason == 'clock_future'
+    assert inventory.last_reject_skew_ms < -20.0
+
+
+def test_inventory_merges_neck_state_and_allows_45_actuators(tmp_path):
+    from bench_manager.feedback_manager import FeedbackInventory
+    from firmware_msgs.msg import MotorSystemState, MotorState, NeckServoState
+
+    inventory = FeedbackInventory()
+    now = 2_000_000_000
+    motor_msg = MotorSystemState(
+        header=_hdr(now), schema_version=8, session_id=200, sequence=1,
+        motors=[MotorState(motor_id=i, online=True, state_age_ms=2) for i in range(1, 38)],
+    )
+    neck_msg = NeckServoState(
+        header=_hdr(now), session_id=200, sequence=1,
+        startup_state=NeckServoState.STARTUP_READY, online_mask=0xFF,
+    )
+    assert inventory.observe(motor_msg, now, 1.0)
+    assert inventory.observe_neck(neck_msg, now, 1.0)
+    ids, session = inventory.current(now, 1.0)
+    assert session == 200
+    assert ids == list(range(1, 46))
+
+    # Model with 45 actuators (37 CAN + 8 neck) validates cleanly
+    model_dir = tmp_path / 'full_45'
+    (model_dir / 'config').mkdir(parents=True)
+    (model_dir / 'urdf').mkdir()
+    motors_yaml = '\n'.join(f'    m{i}: {{id: {i}, joint: j{i}}}' for i in range(1, 46))
+    (model_dir / 'config' / 'motor_driver.yaml').write_text(f'motor_hardware:\n  motors:\n{motors_yaml}\n')
+    joints_xml = ''.join(f'<joint name="j{i}" type="continuous"/>' for i in range(1, 46))
+    (model_dir / 'urdf' / 'full_45.urdf').write_text(f'<robot name="full_45">{joints_xml}</robot>')
+    mgr = FirmwareFeedbackManager(tmp_path)
+    mgr._validate('full_45')

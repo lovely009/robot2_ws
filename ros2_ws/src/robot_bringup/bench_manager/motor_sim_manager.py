@@ -207,8 +207,9 @@ class MotorSimProcessManager:
 
     def motor_request(self, request: dict) -> dict:
         """转发一条模拟器控制命令；后端没在跑时抛 RuntimeError。"""
-        config = self._status()["config"]
-        if not config:
+        status = self._status()
+        config = status["config"]
+        if status["state"] != "running" or not config:
             raise RuntimeError("电机后端未运行，模拟器控制通道不可用")
         return query_motor_sim(config["motor_sim_control_socket"], request)
 

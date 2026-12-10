@@ -1,4 +1,0 @@
-[WARN] [1796360449.472527931] [workbench_control]: 停止控制: reason=显式停止 reject= broadcast=False
-[WARN] [1796360449.482749160] [workbench_control]: 控制输入被拒绝：连续目标早于停止或已接收目标
-[WARN] [1796360449.487060033] [workbench_control]: 控制输入被拒绝：轨迹早于最近一次停止
-[WARN] [1796360449.489068838] [workbench_control]: 控制输入被拒绝：轨迹早于最近一次停止

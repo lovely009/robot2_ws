@@ -1,6 +1,6 @@
 # 模拟电机后端多路支持
 
-独立电机后端和 STM32 HIL 使用同一个多路入口。保持原单路 SocketCAN/SLCAN 参数兼容，新增 `multi` 传输和 `sim_channels_json` 通道列表。工作台以可编辑的通道行收集配置，ROS 服务透传同一份配置。
+独立电机后端和 STM32 HIL 使用同一个多路入口（权威模拟器位于 `ros2_ws/src/robot_sim/tools/fdcan_motor_sim.py`，`micro_ros_agent/tools/` 仅保留兼容转发入口；C++ `motor_sim_node` 冻结为 `controller_mode=external` 兼容后端）。保持原单路 SocketCAN/SLCAN 参数兼容，新增 `multi` 传输和 `sim_channels_json` 通道列表。工作台以可编辑的通道行收集配置，ROS 服务透传同一份配置。
 
 每路配置 MCU 总线索引（0..2）、传输类型（usbcanfd/socketcan/slcan）、端点及模拟节点 ID。只加载显式分配的模型节点，允许选择模型的部分电机；未分配的节点不创建，留空只开通道。`ids="*"` 加载未被其他路显式分配的模型节点，最多一路使用；显式分配不能重复或包含模型中不存在的 ID。运行期新增节点必须选路，已有节点命令按唯一 ID 路由。全局 ID 唯一约束来自 MCU 注册表，不能以跨路同 ID 模拟多个设备。
 

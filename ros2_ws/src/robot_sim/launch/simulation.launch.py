@@ -114,12 +114,15 @@ def _resolve_motor_specs_path(motor_driver_path: Path) -> Path:
 
 
 def _load_motor_param_mit_overrides(model_dir: Path) -> dict[int, dict[str, float]]:
-    """读取模型 motor_params.yaml 中的逐台 MIT 量程 overrides（不套模板默认值）。"""
+    """读取模型 motor_params.yaml 中的 CERB 模板与逐台 MIT 量程 overrides。"""
     path = model_dir / "config" / "motor_params.yaml"
     if not path.is_file():
         return {}
     document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    templates = document.get("templates") or {}
     mapping = {
+        "p_max": "mit_position_limit_rad",
+        "v_max": "mit_velocity_limit_rad_s",
         "kp_max": "mit_kp_limit",
         "kd_max": "mit_kd_limit",
         "t_max": "mit_torque_limit_nm",
@@ -128,13 +131,20 @@ def _load_motor_param_mit_overrides(model_dir: Path) -> dict[int, dict[str, floa
     for entry in document.get("motors") or []:
         if not isinstance(entry, dict) or entry.get("id") is None:
             continue
-        raw_overrides = entry.get("overrides") or {}
-        if not isinstance(raw_overrides, dict) or not raw_overrides:
+        tpl_name = str(entry.get("template") or "")
+        if tpl_name.lower().startswith("vaxor"):
             continue
+        merged: dict[str, Any] = {}
+        tpl_values = templates.get(tpl_name)
+        if isinstance(tpl_values, dict):
+            merged.update(tpl_values)
+        raw_overrides = entry.get("overrides") or {}
+        if isinstance(raw_overrides, dict):
+            merged.update(raw_overrides)
         mit_override: dict[str, float] = {}
         for src_key, dst_key in mapping.items():
-            if src_key in raw_overrides and raw_overrides[src_key] is not None:
-                mit_override[dst_key] = float(raw_overrides[src_key])
+            if src_key in merged and merged[src_key] is not None:
+                mit_override[dst_key] = float(merged[src_key])
         if mit_override:
             overrides_by_id[int(entry["id"])] = mit_override
     return overrides_by_id
@@ -339,15 +349,47 @@ def _bind_motor_topology(
     return simulation
 
 
+def _urdf_joint_names(path: Path) -> set[str]:
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as error:
+        raise RuntimeError(f"cannot parse URDF: {path}") from error
+    return {
+        joint.get("name")
+        for joint in root.iter("joint")
+        if joint.get("name") and joint.get("type") != "fixed"
+    }
+
+
 def _model_joint_names(share: Path, model: str) -> set[str]:
     path = share / "models" / model / "config" / "controllers.yaml"
-    if not path.is_file():
-        raise RuntimeError(f"model controller config does not exist: {path}")
-    document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    for key, section in document.items():
-        if str(key).endswith("/arm_effort_controller"):
-            return set(section.get("ros__parameters", {}).get("joints", []))
-    raise RuntimeError(f"{path} has no arm_effort_controller joint list")
+    if path.is_file():
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for key, section in document.items():
+            if str(key).endswith("/arm_effort_controller"):
+                return set(section.get("ros__parameters", {}).get("joints", []))
+        raise RuntimeError(f"{path} has no arm_effort_controller joint list")
+
+    joints: set[str] = set()
+    urdf_path = share / "models" / model / "urdf" / f"{model}.urdf"
+    if urdf_path.is_file():
+        joints |= _urdf_joint_names(urdf_path)
+
+    topology_path = share / "models" / model / "config" / "simulation_topology.yaml"
+    if topology_path.is_file():
+        topology = (yaml.safe_load(topology_path.read_text(encoding="utf-8")) or {}).get(
+            "simulation", {}
+        )
+        joints |= set(topology.get("joints") or [])
+        joints |= {
+            str(motor["joint"])
+            for motor in (topology.get("motors") or [])
+            if isinstance(motor, dict) and motor.get("joint")
+        }
+
+    if joints:
+        return joints
+    raise RuntimeError(f"model controller config does not exist: {path}")
 
 
 def _mujoco_joint_names(path: Path) -> set[str]:
@@ -370,19 +412,49 @@ def _write_gazebo_controller_config(
     output_dir: Path,
 ) -> Path:
     source = share / "models" / model / "config" / "controllers.yaml"
-    document = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
-    required_controllers = {"arm_position_controller", "arm_effort_controller"}
-    found: set[str] = set()
-    for name, section in document.items():
-        controller = str(name).rsplit("/", 1)[-1]
-        if controller not in required_controllers:
-            continue
-        parameters = section.setdefault("ros__parameters", {})
-        parameters["joints"] = list(joints)
-        found.add(controller)
-    if found != required_controllers:
-        missing = ", ".join(sorted(required_controllers - found))
-        raise RuntimeError(f"{source} is missing controller configs: {missing}")
+    if source.is_file():
+        document = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+        required_controllers = {"arm_position_controller", "arm_effort_controller"}
+        found: set[str] = set()
+        for name, section in document.items():
+            controller = str(name).rsplit("/", 1)[-1]
+            if controller not in required_controllers:
+                continue
+            parameters = section.setdefault("ros__parameters", {})
+            parameters["joints"] = list(joints)
+            found.add(controller)
+        if found != required_controllers:
+            missing = ", ".join(sorted(required_controllers - found))
+            raise RuntimeError(f"{source} is missing controller configs: {missing}")
+    else:
+        document = {
+            "/**/controller_manager": {
+                "ros__parameters": {
+                    "update_rate": 100,
+                    "use_sim_time": True,
+                    "joint_state_broadcaster": {
+                        "type": "joint_state_broadcaster/JointStateBroadcaster",
+                    },
+                    "arm_position_controller": {
+                        "type": "forward_command_controller/ForwardCommandController",
+                    },
+                    "arm_effort_controller": {
+                        "type": "effort_controllers/JointGroupEffortController",
+                    },
+                }
+            },
+            "/**/arm_position_controller": {
+                "ros__parameters": {
+                    "joints": list(joints),
+                    "interface_name": "position",
+                }
+            },
+            "/**/arm_effort_controller": {
+                "ros__parameters": {
+                    "joints": list(joints),
+                }
+            },
+        }
 
     output = output_dir / "gazebo_controllers.yaml"
     output.write_text(
@@ -908,20 +980,26 @@ def launch_simulation(context):
                 sim_script = Path(sim_script_arg)
             else:
                 prefix = Path(get_package_prefix("robot_sim")).resolve()
+                share_dir = Path(get_package_share_directory("robot_sim")).resolve()
                 candidates = [
-                    parent / rel
-                    for parent in (prefix, *prefix.parents)
-                    for rel in (
-                        Path("src") / "micro_ros_agent" / "tools" / "fdcan_motor_sim.py",
-                        Path("ros2_ws") / "src" / "micro_ros_agent" / "tools" / "fdcan_motor_sim.py",
-                    )
+                    share_dir / "tools" / "fdcan_motor_sim.py",
+                    *[
+                        parent / rel
+                        for parent in (prefix, *prefix.parents)
+                        for rel in (
+                            Path("src") / "robot_sim" / "tools" / "fdcan_motor_sim.py",
+                            Path("ros2_ws") / "src" / "robot_sim" / "tools" / "fdcan_motor_sim.py",
+                            Path("src") / "micro_ros_agent" / "tools" / "fdcan_motor_sim.py",
+                            Path("ros2_ws") / "src" / "micro_ros_agent" / "tools" / "fdcan_motor_sim.py",
+                        )
+                    ],
                 ]
                 sim_script = next(
                     (candidate for candidate in candidates if candidate.is_file()), None
                 )
                 if sim_script is None:
                     raise RuntimeError(
-                        "cannot locate ros2_ws/src/micro_ros_agent/tools/fdcan_motor_sim.py; "
+                        "cannot locate robot_sim/tools/fdcan_motor_sim.py; "
                         "set firmware_sim_script:=<path>"
                     )
             if not sim_script.is_file():
@@ -1108,7 +1186,7 @@ def launch_simulation(context):
         # Reply to every 20 ms CERB SYNC on the USB-CAN FD position HIL path.
         # Allow 5 ms of SYNC jitter before the wall-clock fallback, and fit
         # even all 37 full-body IDs in one window.
-        position_usb_hil = (model == "full_body_robot" and control_mode == "position"
+        position_usb_hil = (model in ("full_body_robot", "full_body_with_neck") and control_mode == "position"
                             and (bridge_plant or not simulator_only) and transport == "multi"
                             and all(isinstance(route, dict) and route.get("transport") == "usbcanfd"
                                     for route in routes))
@@ -1189,14 +1267,26 @@ def launch_simulation(context):
             )
         # MCU 仍为设备后端，工作台轨迹与手动调试统一由主机控制器执行。
         if not simulator_only and _bool(LaunchConfiguration("start_host_control").perform(context)):
-            control_urdf = share / "models" / model / "urdf" / f"{model}.urdf"
+            model_dir = share / "models" / model
+            hil_driver = model_dir / "config" / "motor_driver.hil.yaml"
+            hil_urdf = model_dir / "urdf" / f"{model}.hil.urdf"
+            standalone_urdf = model_dir / "urdf" / f"{model}.standalone.urdf"
+            if hil_driver.is_file() and hil_urdf.is_file():
+                host_driver_config = hil_driver
+                control_urdf = hil_urdf
+            elif motor_driver_path.name == "motor_driver.simulation.yaml" and standalone_urdf.is_file():
+                host_driver_config = driver_config
+                control_urdf = standalone_urdf
+            else:
+                host_driver_config = driver_config
+                control_urdf = model_dir / "urdf" / f"{model}.urdf"
             if not control_urdf.is_file():
                 raise RuntimeError(f"host control URDF does not exist: {control_urdf}")
             actions.append(IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(
                     hardware_share / "launch" / "host_trajectory.launch.py")),
                 launch_arguments={
-                    "motor_config_file": str(driver_config), "urdf_file": str(control_urdf),
+                    "motor_config_file": str(host_driver_config), "urdf_file": str(control_urdf),
                     "model": model, "start_controllers": "false",
                     "publish_joint_states": "false", "publish_robot_state": "false",
                 }.items()))
@@ -1262,14 +1352,6 @@ def launch_simulation(context):
                         ],
                     )
                 ),
-                RegisterEventHandler(
-                    OnProcessExit(
-                        target_action=gate,
-                        on_exit=[
-                            EmitEvent(event=Shutdown(reason="simulation gate exited"))
-                        ],
-                    )
-                ),
             ]
         )
 
@@ -1311,11 +1393,11 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "backend",
-                default_value="gazebo",
+                default_value="mujoco",
                 description=(
-                    "被控对象后端：gazebo（gz sim + gz_ros2_control）或 "
-                    "mujoco（自写力矩直通桥）。只替换被控对象这一层，"
-                    "传输/控制端/被控电机模型/门控完全共用"
+                    "被控对象后端：mujoco（自写力矩直通桥，默认）或 "
+                    "gazebo（gz sim + gz_ros2_control，需模型提供 .urdf.xacro）。"
+                    "只替换被控对象这一层，传输/控制端/被控电机模型/门控完全共用"
                 ),
             ),
             DeclareLaunchArgument(

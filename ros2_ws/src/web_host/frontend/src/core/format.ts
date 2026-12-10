@@ -6,9 +6,9 @@ export interface TopicSpec {
 }
 
 export const TOPICS: Record<string, TopicSpec> = {
-  state: { name: '/motor/state', type: 'can_bridge_msgs/msg/MotorSystemState' },
-  motion: { name: '/motor/motion', type: 'can_bridge_msgs/msg/MotorMotionStateArray' },
-  events: { name: '/motor/events', type: 'can_bridge_msgs/msg/MotorEvent' },
+  state: { name: '/motor/state', type: 'firmware_msgs/msg/MotorSystemState' },
+  motion: { name: '/motor/motion', type: 'firmware_msgs/msg/MotorMotionStateArray' },
+  events: { name: '/motor/events', type: 'firmware_msgs/msg/MotorEvent' },
   imu: { name: '/imu/data', type: 'sensor_msgs/msg/Imu' },
   temp: { name: '/imu/temp_raw', type: 'sensor_msgs/msg/Temperature' },
   // 低频输入由客户端映射到 ros2_control；周期命令只由 controller_manager 产生。
@@ -69,7 +69,6 @@ export const TRAJ_MAX_PLAN_POINTS = 8192; // 主机完整计划上限，与 Traj
 export const TRAJ_MAX_MOTORS = 64;
 export const TRAJ_STATE_TIMEOUT_PAD_MS = 3000;
 
-export const $ = (id: string): any => document.getElementById(id);
 export const fmt = (v: any, d = 2): string => (v === null || v === undefined || !Number.isFinite(v))
   ? '--' : Number(v).toFixed(d);
 export const ageText = (ms: number | null | undefined): string => {
@@ -130,4 +129,3 @@ export function fmtParam(value: any): string {
 }
 
 export const CONTROLLER_PORT_STORAGE_KEY = 'robot2.controllerSerialPort';
-export const ROS_URL_STORAGE_KEY = 'robot2.rosbridgeUrl';

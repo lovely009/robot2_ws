@@ -1,4 +1,4 @@
-// W25Q64 上电只读访问：识别与读取已有记录，没有页编程或擦除命令。
+// W25Q64 NOR Flash 驱动：识别、四线读取、以及同步/非阻塞分步扇区擦除与页编程。
 #include "w25q64.h"
 #include "octospi.h"
 
@@ -22,7 +22,6 @@ _Static_assert((int)W25Q64_ERROR_STATE == (int)OCTOSPI_ERROR_STATE,
 #define W25Q64_CMD_WRITE_ENABLE_VSR 0x50U
 #define W25Q64_CMD_WRITE_STATUS_REG2 0x31U
 #define W25Q64_SR2_QE 0x02U
-#define W25Q64_PAGE_SIZE 256U
 
 #define W25Q64_STATUS_BUSY 0x01U
 #define W25Q64_HAL_TIMEOUT_MS 1000U
@@ -37,10 +36,21 @@ static w25q64_status_t w25q64_hal_status(const OSPI_HandleTypeDef *handle,
   return W25Q64_ERROR_HAL;
 }
 
+static void w25q64_abort_if_busy(OSPI_HandleTypeDef *handle) {
+  if (handle != NULL && handle->State != HAL_OSPI_STATE_READY) {
+    (void)HAL_OSPI_Abort(handle);
+  }
+}
+
 // HAL 状态 → 本层状态：超时单独成一类（上层据此区分可重试与否）。
 static w25q64_status_t w25q64_map_status(OSPI_HandleTypeDef *handle,
     HAL_StatusTypeDef hal_status) {
-  return hal_status == HAL_OK ? W25Q64_OK : w25q64_hal_status(handle, hal_status);
+  if (hal_status == HAL_OK) {
+    return W25Q64_OK;
+  }
+  const w25q64_status_t mapped = w25q64_hal_status(handle, hal_status);
+  w25q64_abort_if_busy(handle);
+  return mapped;
 }
 
 // 下发一条常规命令（超时统一 W25Q64_HAL_TIMEOUT_MS），返回值已是本层状态。
@@ -74,12 +84,18 @@ static void w25q64_command_init(OSPI_RegularCmdTypeDef *command,
   command->SIOOMode = HAL_OSPI_SIOO_INST_EVERY_CMD;
 }
 
-static w25q64_status_t w25q64_wait_ready(uint32_t timeout_ms) {
+__attribute__((weak)) void w25q64_delay_ms(uint32_t ms) {
+  HAL_Delay(ms);
+}
+
+w25q64_status_t w25q64_is_busy(bool *busy_out) {
+  if (busy_out == NULL) {
+    return W25Q64_ERROR_ARGUMENT;
+  }
   OSPI_HandleTypeDef *handle = w25q64_handle();
   if (handle == NULL) {
     return W25Q64_ERROR_STATE;
   }
-
   OSPI_RegularCmdTypeDef command;
   w25q64_command_init(&command, W25Q64_CMD_READ_STATUS_REG1);
   command.DataMode = HAL_OSPI_DATA_1_LINE;
@@ -88,15 +104,32 @@ static w25q64_status_t w25q64_wait_ready(uint32_t timeout_ms) {
   if (status != W25Q64_OK) {
     return status;
   }
+  uint8_t sr1 = W25Q64_STATUS_BUSY;
+  status = w25q64_map_status(
+      handle, HAL_OSPI_Receive(handle, &sr1, W25Q64_HAL_TIMEOUT_MS));
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  *busy_out = (sr1 & W25Q64_STATUS_BUSY) != 0U;
+  return W25Q64_OK;
+}
 
-  OSPI_AutoPollingTypeDef polling = {0};
-  polling.Match = 0U;
-  polling.Mask = W25Q64_STATUS_BUSY;
-  polling.MatchMode = HAL_OSPI_MATCH_MODE_AND;
-  polling.Interval = 0x10U;
-  polling.AutomaticStop = HAL_OSPI_AUTOMATIC_STOP_ENABLE;
-  return w25q64_map_status(handle,
-      HAL_OSPI_AutoPolling(handle, &polling, timeout_ms));
+static w25q64_status_t w25q64_wait_ready(uint32_t timeout_ms) {
+  const uint32_t start_ms = HAL_GetTick();
+  for (;;) {
+    bool busy = true;
+    const w25q64_status_t status = w25q64_is_busy(&busy);
+    if (status != W25Q64_OK) {
+      return status;
+    }
+    if (!busy) {
+      return W25Q64_OK;
+    }
+    if ((uint32_t)(HAL_GetTick() - start_ms) >= timeout_ms) {
+      return W25Q64_ERROR_TIMEOUT;
+    }
+    w25q64_delay_ms(1U);
+  }
 }
 
 w25q64_status_t w25q64_init(void) {
@@ -124,9 +157,14 @@ w25q64_status_t w25q64_init(void) {
   w25q64_command_init(&cmd, W25Q64_CMD_READ_STATUS_REG2);
   cmd.DataMode = HAL_OSPI_DATA_1_LINE;
   cmd.NbData = 1U;
-  if (HAL_OSPI_Command(handle, &cmd, W25Q64_HAL_TIMEOUT_MS) != HAL_OK ||
-      HAL_OSPI_Receive(handle, &sr2, W25Q64_HAL_TIMEOUT_MS) != HAL_OK) {
-    return W25Q64_ERROR_HAL;
+  status = w25q64_send_command(handle, &cmd);
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  status = w25q64_map_status(
+      handle, HAL_OSPI_Receive(handle, &sr2, W25Q64_HAL_TIMEOUT_MS));
+  if (status != W25Q64_OK) {
+    return status;
   }
   if ((sr2 & W25Q64_SR2_QE) == 0U) {
     w25q64_command_init(&cmd, W25Q64_CMD_WRITE_ENABLE_VSR);
@@ -138,17 +176,27 @@ w25q64_status_t w25q64_init(void) {
     w25q64_command_init(&cmd, W25Q64_CMD_WRITE_STATUS_REG2);
     cmd.DataMode = HAL_OSPI_DATA_1_LINE;
     cmd.NbData = 1U;
-    if (HAL_OSPI_Command(handle, &cmd, W25Q64_HAL_TIMEOUT_MS) != HAL_OK ||
-        HAL_OSPI_Transmit(handle, &sr2, W25Q64_HAL_TIMEOUT_MS) != HAL_OK) {
-      return W25Q64_ERROR_HAL;
+    status = w25q64_send_command(handle, &cmd);
+    if (status != W25Q64_OK) {
+      return status;
+    }
+    status = w25q64_map_status(
+        handle, HAL_OSPI_Transmit(handle, &sr2, W25Q64_HAL_TIMEOUT_MS));
+    if (status != W25Q64_OK) {
+      return status;
     }
     w25q64_command_init(&cmd, W25Q64_CMD_READ_STATUS_REG2);
     cmd.DataMode = HAL_OSPI_DATA_1_LINE;
     cmd.NbData = 1U;
     sr2 = 0U;
-    if (HAL_OSPI_Command(handle, &cmd, W25Q64_HAL_TIMEOUT_MS) != HAL_OK ||
-        HAL_OSPI_Receive(handle, &sr2, W25Q64_HAL_TIMEOUT_MS) != HAL_OK) {
-      return W25Q64_ERROR_HAL;
+    status = w25q64_send_command(handle, &cmd);
+    if (status != W25Q64_OK) {
+      return status;
+    }
+    status = w25q64_map_status(
+        handle, HAL_OSPI_Receive(handle, &sr2, W25Q64_HAL_TIMEOUT_MS));
+    if (status != W25Q64_OK) {
+      return status;
     }
     if ((sr2 & W25Q64_SR2_QE) == 0U) {
       return W25Q64_ERROR_STATE;
@@ -170,7 +218,13 @@ w25q64_status_t w25q64_reset(void) {
     return status;
   }
   w25q64_command_init(&command, W25Q64_CMD_RESET_DEVICE);
-  return w25q64_send_command(handle, &command);
+  status = w25q64_send_command(handle, &command);
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  // W25Q64 tRST >= 30 us；通过可注入延时等待复位完成，调度器运行后不忙等。
+  w25q64_delay_ms(1U);
+  return W25Q64_OK;
 }
 
 uint32_t w25q64_read_id(void) {
@@ -184,10 +238,12 @@ uint32_t w25q64_read_id(void) {
   command.DataMode = HAL_OSPI_DATA_1_LINE;
   command.NbData = 3U;
   if (HAL_OSPI_Command(handle, &command, W25Q64_HAL_TIMEOUT_MS) != HAL_OK) {
+    w25q64_abort_if_busy(handle);
     return 0U;
   }
   uint8_t id[3] = {0};
   if (HAL_OSPI_Receive(handle, id, W25Q64_HAL_TIMEOUT_MS) != HAL_OK) {
+    w25q64_abort_if_busy(handle);
     return 0U;
   }
   return ((uint32_t)id[0] << 16U) | ((uint32_t)id[1] << 8U) | id[2];
@@ -232,7 +288,7 @@ static w25q64_status_t w25q64_write_enable(OSPI_HandleTypeDef *handle) {
   return w25q64_send_command(handle, &command);
 }
 
-w25q64_status_t w25q64_erase_sector(uint32_t address) {
+w25q64_status_t w25q64_erase_sector_start(uint32_t address) {
   if ((address % W25Q64_SECTOR_SIZE) != 0U ||
       !w25q64_range_valid(address, W25Q64_SECTOR_SIZE)) {
     return W25Q64_ERROR_ARGUMENT;
@@ -241,11 +297,7 @@ w25q64_status_t w25q64_erase_sector(uint32_t address) {
   if (handle == NULL) {
     return W25Q64_ERROR_STATE;
   }
-  w25q64_status_t status = w25q64_wait_ready(W25Q64_HAL_TIMEOUT_MS);
-  if (status != W25Q64_OK) {
-    return status;
-  }
-  status = w25q64_write_enable(handle);
+  w25q64_status_t status = w25q64_write_enable(handle);
   if (status != W25Q64_OK) {
     return status;
   }
@@ -253,7 +305,49 @@ w25q64_status_t w25q64_erase_sector(uint32_t address) {
   w25q64_command_init(&command, W25Q64_CMD_SECTOR_ERASE);
   command.Address = address;
   command.AddressMode = HAL_OSPI_ADDRESS_1_LINE;
+  return w25q64_send_command(handle, &command);
+}
+
+w25q64_status_t w25q64_write_page_start(uint32_t address, const uint8_t *data,
+    uint32_t size) {
+  if (data == NULL && size != 0U) {
+    return W25Q64_ERROR_ARGUMENT;
+  }
+  if (size == 0U) {
+    return W25Q64_OK;
+  }
+  const uint32_t page_rem = W25Q64_PAGE_SIZE - (address % W25Q64_PAGE_SIZE);
+  if (size > page_rem || !w25q64_range_valid(address, size)) {
+    return W25Q64_ERROR_ARGUMENT;
+  }
+  OSPI_HandleTypeDef *handle = w25q64_handle();
+  if (handle == NULL) {
+    return W25Q64_ERROR_STATE;
+  }
+  w25q64_status_t status = w25q64_write_enable(handle);
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  OSPI_RegularCmdTypeDef command;
+  w25q64_command_init(&command, W25Q64_CMD_PAGE_PROGRAM);
+  command.Address = address;
+  command.AddressMode = HAL_OSPI_ADDRESS_1_LINE;
+  command.DataMode = HAL_OSPI_DATA_1_LINE;
+  command.NbData = size;
   status = w25q64_send_command(handle, &command);
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  return w25q64_map_status(
+      handle, HAL_OSPI_Transmit(handle, (uint8_t *)data, W25Q64_HAL_TIMEOUT_MS));
+}
+
+w25q64_status_t w25q64_erase_sector(uint32_t address) {
+  w25q64_status_t status = w25q64_wait_ready(W25Q64_HAL_TIMEOUT_MS);
+  if (status != W25Q64_OK) {
+    return status;
+  }
+  status = w25q64_erase_sector_start(address);
   if (status != W25Q64_OK) {
     return status;
   }
@@ -270,10 +364,6 @@ w25q64_status_t w25q64_write(uint32_t address, const uint8_t *data, uint32_t siz
   if (size == 0U) {
     return W25Q64_OK;
   }
-  OSPI_HandleTypeDef *handle = w25q64_handle();
-  if (handle == NULL) {
-    return W25Q64_ERROR_STATE;
-  }
   uint32_t offset = 0U;
   while (offset < size) {
     const uint32_t addr = address + offset;
@@ -283,22 +373,7 @@ w25q64_status_t w25q64_write(uint32_t address, const uint8_t *data, uint32_t siz
     if (status != W25Q64_OK) {
       return status;
     }
-    status = w25q64_write_enable(handle);
-    if (status != W25Q64_OK) {
-      return status;
-    }
-    OSPI_RegularCmdTypeDef command;
-    w25q64_command_init(&command, W25Q64_CMD_PAGE_PROGRAM);
-    command.Address = addr;
-    command.AddressMode = HAL_OSPI_ADDRESS_1_LINE;
-    command.DataMode = HAL_OSPI_DATA_1_LINE;
-    command.NbData = chunk;
-    status = w25q64_send_command(handle, &command);
-    if (status != W25Q64_OK) {
-      return status;
-    }
-    status = w25q64_map_status(
-        handle, HAL_OSPI_Transmit(handle, (uint8_t *)(data + offset), W25Q64_HAL_TIMEOUT_MS));
+    status = w25q64_write_page_start(addr, data + offset, chunk);
     if (status != W25Q64_OK) {
       return status;
     }

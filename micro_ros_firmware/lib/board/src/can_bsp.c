@@ -1,6 +1,7 @@
 // FDCAN 板级收发：ISR 入 RX ring，任务经调度器提交 TX，并统计硬件错误。
 // motor_rt_task 是 RX ring 唯一消费者；ISR 不解码、不建立运行时状态。
 
+#include "fatal_error.h"
 #include "can_bsp.h"
 #include "mcp2518fd.h"
 #include "stm32_def.h" // Error_Handler 宏（_Error_Handler(file, line)）+ HAL_GetTick
@@ -76,6 +77,8 @@ static uint32_t fdcan_dlc_to_bytes(uint32_t dlc) {
   }
 }
 
+static bool g_native_bus_ready[NATIVE_BUS_COUNT] = {false, false, false};
+
 void can_filter_init(void) {
   FDCAN_FilterTypeDef filter = {0};
   filter.IdType = FDCAN_STANDARD_ID;
@@ -88,11 +91,11 @@ void can_filter_init(void) {
   // Mask=0：不过滤任何标准 ID（发现/热插拔依赖全收，TBD-CAN-02 再收敛）；
   // 非匹配/远程帧仍按例程拒绝。
   for (uint32_t i = 0; i < NATIVE_BUS_COUNT; i++) {
-    if (HAL_FDCAN_ConfigFilter(kCanHandles[i], &filter) != HAL_OK) {
+    if (HAL_FDCAN_ConfigFilter(kCanHandles[i], &filter) != HAL_OK ||
+        HAL_FDCAN_ConfigGlobalFilter(kCanHandles[i], FDCAN_REJECT, FDCAN_REJECT,
+            FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK) {
       Error_Handler();
     }
-    HAL_FDCAN_ConfigGlobalFilter(kCanHandles[i], FDCAN_REJECT, FDCAN_REJECT,
-        FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
   }
 }
 
@@ -104,26 +107,24 @@ void bsp_can_init(void) {
     can_tx_scheduler_init(&g_tx_schedulers[bus]);
   }
   can_filter_init();
-  HAL_FDCAN_Start(&hfdcan1);
-  HAL_FDCAN_Start(&hfdcan2);
-  HAL_FDCAN_Start(&hfdcan3);
   const uint32_t rx_notifications =
       FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_FULL |
       FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
-  HAL_FDCAN_ActivateNotification(&hfdcan1, rx_notifications, 0);
-  HAL_FDCAN_ActivateNotification(&hfdcan2, rx_notifications, 0);
-  HAL_FDCAN_ActivateNotification(&hfdcan3, rx_notifications, 0);
-  // 错误状态（EW/EP/BUS_OFF）计数——台架 T12 故障恢复路径需要可见性。
-  const uint32_t error_notifications =
-      FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_BUS_OFF;
-  HAL_FDCAN_ActivateNotification(&hfdcan1, error_notifications, 0);
-  HAL_FDCAN_ActivateNotification(&hfdcan2, error_notifications, 0);
-  HAL_FDCAN_ActivateNotification(&hfdcan3, error_notifications, 0);
+  for (uint32_t i = 0U; i < NATIVE_BUS_COUNT; ++i) {
+    const bool ok =
+        HAL_FDCAN_Start(kCanHandles[i]) == HAL_OK &&
+        HAL_FDCAN_ActivateNotification(kCanHandles[i], rx_notifications, 0) == HAL_OK &&
+        HAL_FDCAN_ActivateNotification(kCanHandles[i], FDCAN_IT_BUS_OFF, 0) == HAL_OK;
+    g_native_bus_ready[i] = ok;
+  }
   (void)mcp2518fd_init();
 }
 
 bool can_bsp_bus_ready(uint8_t bus_index) {
-  return bus_index < NATIVE_BUS_COUNT || (bus_index == FIRMWARE_CAN4_INDEX && mcp2518fd_ready());
+  if (bus_index < NATIVE_BUS_COUNT) {
+    return g_native_bus_ready[bus_index];
+  }
+  return bus_index == FIRMWARE_CAN4_INDEX && mcp2518fd_ready();
 }
 
 void can_bsp_poll_can4(uint32_t now_ms) {
@@ -134,7 +135,8 @@ void can_bsp_poll_can4(uint32_t now_ms) {
 static uint32_t g_tx_frame_count[CAN_TX_BUS_COUNT] = {0U};
 
 uint32_t can_bsp_tx_frame_count(uint8_t bus_index) {
-  return bus_index < CAN_TX_BUS_COUNT ? g_tx_frame_count[bus_index] : 0U;
+  return bus_index < CAN_TX_BUS_COUNT
+      ? __atomic_load_n(&g_tx_frame_count[bus_index], __ATOMIC_RELAXED) : 0U;
 }
 
 bool can_bsp_submit_tx(uint8_t bus_index, const can_tx_frame_t *frame) {
@@ -153,7 +155,7 @@ bool can_bsp_submit_tx(uint8_t bus_index, const can_tx_frame_t *frame) {
       can_tx_scheduler_note_hw_reject(&g_tx_schedulers[bus_index]);
       return false;
     }
-    ++g_tx_frame_count[bus_index];
+    __atomic_fetch_add(&g_tx_frame_count[bus_index], 1U, __ATOMIC_RELAXED);
     return true;
   }
   FDCAN_TxHeaderTypeDef tx = {0};
@@ -172,7 +174,7 @@ bool can_bsp_submit_tx(uint8_t bus_index, const can_tx_frame_t *frame) {
     can_tx_scheduler_note_hw_reject(&g_tx_schedulers[bus_index]);
     return false;
   }
-  ++g_tx_frame_count[bus_index]; // 只计**成功**进硬件 FIFO 的
+  __atomic_fetch_add(&g_tx_frame_count[bus_index], 1U, __ATOMIC_RELAXED); // 只计**成功**进硬件 FIFO 的
   return true;
 }
 
@@ -216,7 +218,8 @@ static uint32_t g_rx_hw_lost[CAN_TX_BUS_COUNT] = {0U};
 
 uint32_t can_bsp_rx_hw_lost(uint8_t bus_index) {
   if (bus_index == FIRMWARE_CAN4_INDEX) return mcp2518fd_rx_overflows();
-  return bus_index < CAN_TX_BUS_COUNT ? g_rx_hw_lost[bus_index] : 0U;
+  return bus_index < CAN_TX_BUS_COUNT
+      ? __atomic_load_n(&g_rx_hw_lost[bus_index], __ATOMIC_RELAXED) : 0U;
 }
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs) {
@@ -234,7 +237,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
   }
 
   if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U) {
-    ++g_rx_hw_lost[bus];   // 丢的是硬件 FIFO 里的帧，救不回来，只记数
+    __atomic_fetch_add(&g_rx_hw_lost[bus], 1U, __ATOMIC_RELAXED);
   }
   // 硬件 FIFO 深度为 8；只处理进入回调时已挂起的帧，后到帧由下一次 IRQ
   // 继续承接，避免持续满载时在单次 ISR 中无界循环。
@@ -251,15 +254,46 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
   }
 }
 
-// bus-off 时硬件置 CCCR.INIT 停机；软件清 INIT 后由内核等待连续 11 位隐性电平序列恢复同步。
-// 总线故障持续时会再次进入 bus-off；清 INIT 操作幂等。
+static uint32_t g_bus_off_count[NATIVE_BUS_COUNT] = {0U};
+static uint32_t g_bus_off_last_tick_ms[NATIVE_BUS_COUNT] = {0U};
+static uint8_t g_bus_off_recover_pending[NATIVE_BUS_COUNT] = {0U};
+static const uint32_t kBusOffMinRecoverIntervalMs = 20U;
+
+uint32_t can_bsp_bus_off_count(uint8_t bus_index) {
+  return bus_index < NATIVE_BUS_COUNT
+      ? __atomic_load_n(&g_bus_off_count[bus_index], __ATOMIC_RELAXED) : 0U;
+}
+
+void can_bsp_service_bus_off(uint32_t now_ms) {
+  for (uint8_t bus = 0U; bus < NATIVE_BUS_COUNT; ++bus) {
+    if (__atomic_load_n(&g_bus_off_recover_pending[bus], __ATOMIC_ACQUIRE) == 0U) {
+      continue;
+    }
+    const uint32_t last_ms =
+        __atomic_load_n(&g_bus_off_last_tick_ms[bus], __ATOMIC_RELAXED);
+    if ((uint32_t)(now_ms - last_ms) < kBusOffMinRecoverIntervalMs) {
+      continue;
+    }
+    // 先清待恢复标志再清 CCCR.INIT：若清 INIT 后立刻再次触发 Bus-Off ISR，新标志不会丢失。
+    __atomic_store_n(&g_bus_off_recover_pending[bus], 0U, __ATOMIC_RELEASE);
+    CLEAR_BIT(kCanHandles[bus]->Instance->CCCR, FDCAN_CCCR_INIT);
+  }
+}
+
+// bus-off 时硬件置 CCCR.INIT 停机；ISR 只记账并置待恢复标志，由 1ms 任务按 20ms
+// 最小间隔清 CCCR.INIT，既防止短路总线 ISR 风暴，又保证故障解除后必然恢复。
+// 注意：FDCAN IT0 优先级为 4（< BASEPRI），此处不得调用 FreeRTOS API 或读 HAL_FDCAN_GetError。
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan,
     uint32_t ErrorStatusITs) {
   int8_t bus_index = can_bus_index(hfdcan);
   if (bus_index < 0) {
     return;
   }
-  if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U) {
-    CLEAR_BIT(hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
+  const uint8_t bus = (uint8_t)bus_index;
+  if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U &&
+      (hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U) {
+    __atomic_fetch_add(&g_bus_off_count[bus], 1U, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bus_off_last_tick_ms[bus], isr_now_ms(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_bus_off_recover_pending[bus], 1U, __ATOMIC_RELEASE);
   }
 }

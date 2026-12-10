@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SCRIPT_PATH = Path(__file__).parents[1] / "tools" / "fdcan_motor_sim.py"
+SCRIPT_PATH = Path(__file__).resolve().parents[2] / "robot_sim" / "tools" / "fdcan_motor_sim.py"
 SPEC = spec_from_file_location("fdcan_motor_sim_registry", SCRIPT_PATH)
 MODULE = module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)

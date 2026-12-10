@@ -45,9 +45,24 @@ struct Bench {
       entry.lifecycle = MOTOR_CONTROL_LIFECYCLE_ACTIVE;
       entry.policy_enable = entry.motion_authorized = entry.motion_enabled = true;
       entry.identity_read_done = entry.dev_read_done = entry.boot_record_offered = true;
-      entry.dev_raw_present = 1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX;
-      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+      entry.dev_raw_present =
+          (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] =
+          (uint32_t)std::lround(entry.profile->mit_torque_limit_nm);
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] =
+          (uint32_t)std::lround(entry.profile->mit_kp_limit * 100.0f);
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] =
+          (uint32_t)std::lround(entry.profile->mit_kd_limit * 100.0f);
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] =
+          (uint32_t)std::lround(entry.profile->mit_position_limit_rad * 100.0f);
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] =
+          (uint32_t)std::lround(entry.profile->mit_velocity_limit_rad_s * 100.0f);
       entry.last_motion_rx_tick_ms = entry.last_rx_tick_ms = tick;
+      entry.has_motion_rx = true;
     }
   }
   void feedback() {

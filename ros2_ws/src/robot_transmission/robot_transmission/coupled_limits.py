@@ -41,6 +41,11 @@ class CoupledLimits:
     @classmethod
     def _group_bounds(cls, group, limits, targets, *, sweep_from=None):
         joints, lower, step, mask = group
+        for joint in joints:
+            if not math.isfinite(targets[joint]):
+                raise ValueError(f"{joint} 目标位置无效: {targets[joint]}")
+            if sweep_from is not None and not math.isfinite(sweep_from[joint]):
+                raise ValueError(f"{joint} 起始位置无效: {sweep_from[joint]}")
         indices = cls.grid_indices(joints, lower, step, targets)
         swept = indices if sweep_from is None else cls.grid_indices(joints, lower, step, sweep_from)
         bounds = {}
@@ -48,8 +53,12 @@ class CoupledLimits:
             rows = mask if axis == 0 else mask.T
             other_low = min(indices[1 - axis][0], swept[1 - axis][0])
             other_high = max(indices[1 - axis][1], swept[1 - axis][1])
+            if not (0 <= other_low <= other_high < rows.shape[1]):
+                raise ValueError(f"{joint} 耦合目标超出可动网格范围")
             valid = rows[:, other_low:other_high + 1].all(axis=1)
             left, right = indices[axis]
+            if not (0 <= left <= right < len(valid)):
+                raise ValueError(f"{joint} 耦合目标超出可动网格范围")
             blocked_left = np.flatnonzero(~valid[:left])
             blocked_right = np.flatnonzero(~valid[right + 1:])
             start = int(blocked_left[-1] + 1) if len(blocked_left) else 0
@@ -77,6 +86,8 @@ class CoupledLimits:
             for order in (joints, joints[::-1]):
                 trial = dict(previous)
                 for joint in order:
+                    if not math.isfinite(requested[joint]):
+                        raise ValueError(f"{joint} 目标位置无效: {requested[joint]}")
                     lower, upper = self._group_bounds(
                         group, limits, trial, sweep_from=previous)[joint]
                     lower = max(lower, previous[joint] - max_step[joint])

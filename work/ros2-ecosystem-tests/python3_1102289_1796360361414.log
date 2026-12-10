@@ -1,3 +1,0 @@
-[WARN] [1796360361.441940638] [test_workbench_peer]: Failed to send result response (the client may have gone away)
-[WARN] [1796360361.452227050] [workbench_control]: trajectory input 时间戳拒绝: stamp=1796360360450263340 now=1796360361450743394 diff_ms=+1000.5
-[WARN] [1796360361.452547083] [workbench_control]: 控制输入被拒绝：输入或反馈时间戳无效、过期或来自未来

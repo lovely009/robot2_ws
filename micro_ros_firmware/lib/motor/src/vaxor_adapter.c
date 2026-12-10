@@ -77,6 +77,9 @@ static bool vaxor_decode_frame(const motor_protocol_model_profile_t *profile,
       return false;
     }
     out->has_motion_state = true;
+    out->has_fault_status = false;
+    out->has_status_fields = false;
+    out->has_temperature = false;
     vaxor_fill_si(profile, &wire, out);
     return true;
   }
@@ -93,6 +96,9 @@ static bool vaxor_decode_frame(const motor_protocol_model_profile_t *profile,
     out->has_motion_state = true;
     vaxor_fill_si(profile, &wire, out);
     out->is_status_frame = true;
+    out->has_fault_status = true;
+    out->has_status_fields = true;
+    out->has_temperature = false;
     out->voltage_v = (float)status.voltage_v;
     out->vendor_fault_code = status.fault;
     out->vendor_state = status.motor_state;
@@ -219,10 +225,10 @@ vaxor_config_stage_count(const motor_protocol_model_profile_t *profile,
     return 0U;
   }
   (void)profile;
-  // 模式切换 = 两阶段无响应事务：stop(run=0,mode) → start(run=1,mode)
-  // （与既有经验行为一致；若后续确认厂家有确认对象，在 adapter 内补齐）。
+  // 模式切换 = 单阶段无响应事务：仅下发 stop(run=0,mode)，
+  // 通电使能统一走受授权/STOP 门禁保护的 P0 武装链（禁止通过 P2 发送 run=1）。
   if (request->kind == MOTOR_PROTOCOL_CONFIG_SET_MODE) {
-    return 2U;
+    return 1U;
   }
   if (request->kind == MOTOR_PROTOCOL_CONFIG_SET_ZERO) {
     return 1U;
@@ -248,7 +254,7 @@ static bool vaxor_config_stage_info(uint8_t stage,
     out->param_raw = 0U;
     return true;
   }
-  if (request->kind != MOTOR_PROTOCOL_CONFIG_SET_MODE || stage >= 2U) {
+  if (request->kind != MOTOR_PROTOCOL_CONFIG_SET_MODE || stage >= 1U) {
     return false;
   }
   out->waits_response = false;
@@ -274,12 +280,11 @@ static bool vaxor_config_encode_stage(
     return vaxor_encode_control_frame(node, bus_index, false, true,
         MOTOR_PROTOCOL_MODE_MIT, MOTOR_PROTOCOL_TX_CLASS_P2, out);
   }
-  if (request->kind != MOTOR_PROTOCOL_CONFIG_SET_MODE || stage >= 2U ||
+  if (request->kind != MOTOR_PROTOCOL_CONFIG_SET_MODE || stage >= 1U ||
       request->mode > (uint8_t)MOTOR_PROTOCOL_MODE_POSITION) {
     return false;
   }
-  const bool run = stage == 1U;
-  if (!vaxor_encode_control(node, bus_index, run, MOTOR_PROTOCOL_TX_CLASS_P2, out)) {
+  if (!vaxor_encode_control(node, bus_index, false, MOTOR_PROTOCOL_TX_CLASS_P2, out)) {
     return false;
   }
   out->data[2] = request->mode; // control 帧第 3 字节为模式
@@ -298,6 +303,13 @@ static motor_protocol_stage_outcome_t vaxor_config_on_response(
         profile == NULL || profile->gear_ratio <= 0.0f) {
       return MOTOR_PROTOCOL_STAGE_IGNORE;
     }
+    motor_protocol_vaxor_status_t status = {0};
+    if (!motor_protocol_unpack_vaxor_status(response->data, response->dlc, &status)) {
+      return MOTOR_PROTOCOL_STAGE_IGNORE;
+    }
+    if (status.fault != 0U) {
+      return MOTOR_PROTOCOL_STAGE_FAIL;
+    }
     motor_protocol_joint_state_t wire = {0};
     if (!motor_protocol_unpack_vaxor_feedback(response->data, response->dlc,
             &wire)) {
@@ -314,6 +326,9 @@ static motor_protocol_stage_outcome_t vaxor_config_on_response(
 
 const motor_protocol_adapter_t motor_protocol_vaxor_adapter = {
   .protocol_name = "vaxor",
+  .protocol_id = MOTOR_PROTOCOL_ID_VAXOR,
+  .adapter_caps = 0U,
+  .sdo_response_id_base = 0U,
   .node_id_min = 1U,
   .node_id_max = 60U,
   .offline_timeout_ms = 100U,   // TBD-SAFETY-03 占位：5×20ms 自主上报
@@ -321,6 +336,7 @@ const motor_protocol_adapter_t motor_protocol_vaxor_adapter = {
   .autonomous_feedback = true,
   .config_verify_required = true,   // 模式切换无厂家确认对象（TBD-CONFIG-01）
   .p1_batch_max = 1U,
+  .validate_position_limits = NULL,
   .match_rx_frame = vaxor_match_rx_frame,
   // 无 SDO/事务应答对象：match 命中的 12B 回显帧与 20B 状态帧都是存在证据。
   .is_discovery_frame = NULL,

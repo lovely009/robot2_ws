@@ -25,15 +25,15 @@ STREAM_HISTORY_MACRO = "RMW_UXRCE_STREAM_HISTORY"
 SLOT_CONSEQUENCE = {
     "RMW_UXRCE_MAX_PUBLISHERS": (
         "出站话题数超过静态槽位：新增 topic 的 rcl_publisher_init 会失败。\n"
-        "  当前固件用 11 个（imu 2 + motor_bridge 8 + system_status 1）。"
+        "  当前 Schema 8 固件用 8/8 个（imu 2 + motor_bridge 4 + neck_state 1 + lifecycle 1，余量 0）。"
     ),
     "RMW_UXRCE_MAX_SUBSCRIPTIONS": (
         "入站话题数超过静态槽位：新增 topic 的 rcl_subscription_init 会失败。\n"
-        "  当前固件用 5 个（电机四通道 + 配置）。"
+        "  当前 Schema 8 固件用 3/4 个（/motor/command + /control/stop + /neck/command）。"
     ),
     "RMW_UXRCE_MAX_SERVICES": (
-        "service 槽位与配置不符（当前固件不提供参数服务；\n"
-        "  只读设备查询通过配置话题处理）。"
+        "service 槽位与配置不符：当前 Schema 8 固件用 10/10 个\n"
+        "  （3 个参数/策略/设备服务 + /neck/service + DFU + 5 个 lifecycle 服务，余量 0）。"
     ),
 }
 

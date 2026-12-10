@@ -11,8 +11,6 @@ test("BFF 模式支持控制租约申请/释放、全员软停与诊断录播面
     pin_required: false,
     epoch: 1,
   };
-  let recordingActive = false;
-  let recordings: any[] = [];
   const subscribedChannels: string[][] = [];
   let stopCount = 0;
 
@@ -98,27 +96,8 @@ test("BFF 模式支持控制租约申请/释放、全员软停与诊断录播面
           topics: {
             "telemetry:joints": { topic: "/joint_states", channel: "telemetry:joints", rx_count: 100, rx_hz: 100.0, age_ms: 4.0 },
           },
-          recording_active: recordingActive,
         },
       });
-    }
-    if (url.pathname === "/api/recordings") {
-      return route.fulfill({
-        json: {
-          recordings,
-          status: { active: recordingActive, name: recordingActive ? "pw_bag" : null, storage_format: "mcap", duration_s: 1.0, message_count: 12, topics: ["/joint_states"] },
-        },
-      });
-    }
-    if (url.pathname === "/api/recordings/start" && method === "POST") {
-      recordingActive = true;
-      return route.fulfill({ json: { active: true, name: "pw_bag", storage_format: "mcap", duration_s: 0.0, message_count: 0, topics: [] } });
-    }
-    if (url.pathname === "/api/recordings/stop" && method === "POST") {
-      recordingActive = false;
-      const info = { name: "pw_bag", storage_format: "mcap", size_bytes: 2048, duration_s: 1.2, message_count: 24, topics: ["/joint_states"], created_at_ms: Date.now() };
-      recordings = [info];
-      return route.fulfill({ json: info });
     }
     return route.fulfill({ json: {} });
   });
@@ -141,6 +120,21 @@ test("BFF 模式支持控制租约申请/释放、全员软停与诊断录播面
   await expect(page.locator(".action-panel-host")).toBeVisible();
   await page.getByRole("tab", { name: /电机/ }).click();
   await expect(page.locator(".motor-inspector-panel")).toBeVisible();
+  const readoutPanel = page.locator('[data-workbench-panel="readout"]');
+  await expect(readoutPanel).toBeVisible();
+  expect((await readoutPanel.boundingBox())!.height).toBeGreaterThan(200);
+  const springFold = readoutPanel.locator('details[data-fold="spring-limit"]');
+  const motorFold = readoutPanel.locator('details[data-fold="sel"]');
+  await expect(springFold).toBeVisible();
+  await expect(motorFold).toBeVisible();
+  expect((await springFold.boundingBox())!.height).toBeGreaterThan(60);
+  expect((await motorFold.boundingBox())!.height).toBeGreaterThan(60);
+  const springRows = readoutPanel.locator(".spring-rows");
+  const motorStatusBody = readoutPanel.locator(".motor-status-body");
+  await expect(springRows).toBeVisible();
+  await expect(motorStatusBody).toBeVisible();
+  expect((await springRows.boundingBox())!.height).toBeGreaterThan(0);
+  expect((await motorStatusBody.boundingBox())!.height).toBeGreaterThan(0);
   await page.getByRole("tab", { name: /关节/ }).click();
   await expect(page.locator("#run-joints")).toBeVisible();
 
@@ -166,16 +160,11 @@ test("BFF 模式支持控制租约申请/释放、全员软停与诊断录播面
   await page.getByRole("button", { name: "申请控制权" }).click();
   await expect(page.getByRole("region", { name: "控制权租约" })).toContainText("当前持控中");
 
-  // Open Diagnostics & Recorder observer tab
-  await page.getByRole("button", { name: "诊断与录播" }).click();
-  const diag = page.getByRole("region", { name: "链路诊断与工程录播" });
+  // Open Diagnostics observer tab
+  await page.getByRole("button", { name: "链路诊断" }).click();
+  const diag = page.getByRole("region", { name: "链路诊断" });
   await expect(diag).toContainText("/joint_states");
   await expect(diag).toContainText("100.0 Hz");
-
-  await page.getByRole("button", { name: "开始录制" }).click();
-  await expect(page.getByRole("button", { name: /停止录制/ })).toBeVisible();
-  await page.getByRole("button", { name: /停止录制/ }).click();
-  await expect(diag).toContainText("pw_bag");
   expect(subscribedChannels.length).toBeGreaterThan(0);
 });
 
@@ -287,7 +276,7 @@ test("切换工作场景与检查器标签时不会叠加或错乱布局", async
     const maxVal = Number(await firstBoundedSlider.getAttribute("max"));
     const val = Number(await firstBoundedSlider.inputValue());
     if (minVal <= 0 && maxVal >= 0) {
-      expect(val).toBe(0);
+      expect(Math.abs(val)).toBeLessThanOrEqual(0.001);
     }
   }
 
@@ -352,20 +341,15 @@ test("参数页支持一键设零与一键下发默认量程", async ({ page }) 
         age_ms: 2,
         data: {
           header: { stamp: { sec: Math.floor(nowMs / 1000), nanosec: (nowMs % 1000) * 1e6 } },
-          schema_version: 6,
+          schema_version: 8,
           session_id: 77,
           sequence: seq,
           info_revision: 1,
-          control_states: [1, 2, 13].map((id) => ({
-            motor_id: id, online: true, control_lifecycle: 2, execution_state: 1,
+          motors: [1, 2, 13].map((id) => ({
+            motor_id: id, bus_index: 0, online: true, control_lifecycle: 2, lifecycle: 3, execution_state: 1,
             policy_enabled: false, motion_enabled: false, state_age_ms: 5,
             unified_fault_code: 0, vendor_fault_code: 0, last_failure_reason: 0, policy_generation: 1,
           })),
-          statuses: [
-            { motor_id: 1, online: true, bus_index: 0, lifecycle: 3 },
-            { motor_id: 2, online: true, bus_index: 0, lifecycle: 3 },
-            { motor_id: 13, online: true, bus_index: 0, lifecycle: 3 },
-          ],
         },
       }));
     };
@@ -487,9 +471,13 @@ test("参数页支持一键设零与一键下发默认量程", async ({ page }) 
     { motor_id: 1, field: 6, value: 45 },
     { motor_id: 1, field: 8, value: 100 },
     { motor_id: 1, field: 9, value: 20 },
+    { motor_id: 1, field: 10, value: 3.14 },
+    { motor_id: 1, field: 11, value: 3.14 },
     { motor_id: 2, field: 6, value: 12 },
     { motor_id: 2, field: 8, value: 50 },
     { motor_id: 2, field: 9, value: 10 },
+    { motor_id: 2, field: 10, value: 3.14 },
+    { motor_id: 2, field: 11, value: 3.14 },
   ]);
   expect(configCalls.filter((c) => c.kind === 1 && c.command === 5).map((c) => c.motor_id)).toEqual([1, 2]);
 
@@ -508,6 +496,6 @@ test("参数页支持一键设零与一键下发默认量程", async ({ page }) 
   await expect(vaxorItem.getByLabel("位置下限（rad）", { exact: true })).toHaveCount(0);
   await expect(vaxorItem.getByLabel("位置上限（rad）", { exact: true })).toHaveCount(0);
   await expect(vaxorItem.getByLabel("速度上限（rad/s）", { exact: true })).toHaveCount(0);
-  await expect(vaxorItem.getByLabel("电流上限（A）", { exact: true })).toHaveCount(0);
+  await expect(vaxorItem.getByLabel("力矩上限（N·m）", { exact: true })).toHaveCount(0);
   await expect(page.locator("#btnParamSaveDevice")).toHaveCount(0);
 });

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-TOOLS = Path(__file__).parents[3] / 'ros2_ws/src/micro_ros_agent/tools'
+TOOLS = Path(__file__).parents[3] / 'ros2_ws/src/robot_sim/tools'
 sys.path.insert(0, str(TOOLS))
 
 

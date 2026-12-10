@@ -9,7 +9,14 @@ REBUILD_ALL=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --packages) MANUAL_PACKAGES="${2:-}"; shift 2 ;;
+    --packages)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Error: --packages requires a non-empty package list" >&2
+        exit 1
+      fi
+      MANUAL_PACKAGES="$2"
+      shift 2
+      ;;
     --all) REBUILD_ALL=true; shift ;;
     --help|-h)
       echo "Usage: $0 [--all] [--packages \"pkg1 pkg2\"]"
@@ -31,24 +38,31 @@ NEW_HEAD="$(git rev-parse HEAD)"
 if [[ -n "$MANUAL_PACKAGES" ]]; then
   PKGS="$MANUAL_PACKAGES"
 elif $REBUILD_ALL; then
-  PKGS="bench_msgs can_bridge_msgs micro_ros_msgs micro_ros_agent motor_hardware_interface robot_dynamics robot_transmission bvh_broadcaster robot_description robot_bringup web_host"
+  PKGS="bench_msgs firmware_msgs micro_ros_msgs micro_ros_agent motor_hardware_interface robot_dynamics robot_transmission bvh_broadcaster robot_description robot_bringup web_host"
 elif [[ "$OLD_HEAD" == "$NEW_HEAD" ]]; then
   echo "Already up to date ($NEW_HEAD)."
   PKGS=""
 else
-  PKGS="$(git diff --name-only "$OLD_HEAD" "$NEW_HEAD" -- ros2_ws/src/ | awk -F/ '{print $3}' | grep -E '^(bench_msgs|can_bridge_msgs|micro_ros_msgs|micro_ros_agent|motor_hardware_interface|robot_dynamics|robot_transmission|bvh_broadcaster|robot_description|robot_bringup|web_host)$' | sort -u | tr '\n' ' ' | xargs || true)"
+  PKGS="$(git diff --name-only "$OLD_HEAD" "$NEW_HEAD" -- ros2_ws/src/ | awk -F/ '{print $3}' | grep -E '^(bench_msgs|firmware_msgs|micro_ros_msgs|micro_ros_agent|motor_hardware_interface|robot_dynamics|robot_transmission|bvh_broadcaster|robot_description|robot_bringup|web_host)$' | sort -u | tr '\n' ' ' | xargs || true)"
 fi
 
 if [[ -n "$PKGS" ]]; then
-  echo "=== Rebuilding packages: $PKGS ==="
+  read -ra PKG_LIST <<< "$PKGS"
+  for p in "${PKG_LIST[@]}"; do
+    if [[ ! "$p" =~ ^[A-Za-z0-9_]+$ || ! -d "$WS_DIR/src/$p" ]]; then
+      echo "Error: invalid or unknown ROS package: $p" >&2
+      exit 1
+    fi
+  done
+  echo "=== Rebuilding packages: ${PKG_LIST[*]} ==="
   cd "$WS_DIR"
-  for p in $PKGS; do
-    rm -rf "build/$p" "install/$p"
+  for p in "${PKG_LIST[@]}"; do
+    rm -rf "build/$p"
   done
   set +u
   source /opt/ros/humble/setup.bash
   set -u
-  colcon build --packages-select $PKGS
+  colcon build --packages-select "${PKG_LIST[@]}"
 fi
 
 echo "=== Restarting robot2-workbench.service ==="

@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
-from can_bridge_msgs.msg import MotorControlState, MotorSystemState
-from can_bridge_msgs.srv import SubmitPolicy
+from firmware_msgs.msg import MotorState, MotorSystemState
+from firmware_msgs.srv import SubmitPolicy
 from control_msgs.action import FollowJointTrajectory
 from controller_manager_msgs.msg import ControllerState
 from controller_manager_msgs.srv import ListControllers, SwitchController
@@ -678,15 +678,15 @@ class FakeControl(Node):
             msg.header.stamp = now_msg
             msg.session_id = 12345
             for mid in (8, 9, 10):
-                st = MotorControlState(
+                st = MotorState(
                     motor_id=mid,
                     online=True,
-                    control_lifecycle=MotorControlState.LIFECYCLE_ACTIVE,
-                    execution_state=MotorControlState.EXECUTION_IDLE,
+                    control_lifecycle=MotorState.CONTROL_LIFECYCLE_ACTIVE,
+                    execution_state=MotorState.EXECUTION_IDLE,
                     policy_enabled=(mid in self.enabled_motor_ids),
                     unified_fault_code=0,
                 )
-                msg.control_states.append(st)
+                msg.motors.append(st)
             self.motor_state_pub.publish(msg)
 
     def list_controllers(self, _, response):
@@ -1554,6 +1554,10 @@ def test_policy_defaults_follow_runtime_driver(files):
     motors['c']['command'] = {'kp': 10., 'kd': -1.}
     path.write_text(yaml.safe_dump(doc))
     assert wc.WorkbenchModel(driver, urdf).policy_defaults == {8: {'kp': 30., 'kd': 1.}}
+    motors['a']['command'] = {'kp': 30., 'kd': 1., 'max_spring_torque_nm': 4.0}
+    path.write_text(yaml.safe_dump(doc))
+    assert wc.WorkbenchModel(driver, urdf).policy_defaults == {
+        8: {'kp': 30., 'kd': 1., 'max_spring_torque_nm': 4.0}}
     del motors['a']['command']
     path.write_text(yaml.safe_dump(doc))
     assert wc.WorkbenchModel(driver, urdf).policy_defaults == {}
@@ -2033,7 +2037,7 @@ def test_return_mode_policy_request_and_validation(coupled_files):
     for lid in locked_ids:
         assert by_id[lid].kp == pytest.approx(model.policy_defaults[lid]['kp'])
         assert by_id[lid].kd == pytest.approx(model.policy_defaults[lid]['kd'])
-        assert by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+        assert by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_KEEP
     for cid in compliant_ids:
         assert by_id[cid].kd == pytest.approx(model.policy_defaults[cid]['kd'] * 0.25)
         assert by_id[cid].max_spring_torque_nm == pytest.approx(2.0)
@@ -2042,11 +2046,39 @@ def test_return_mode_policy_request_and_validation(coupled_files):
         else:
             assert by_id[cid].kp == pytest.approx(min(expected_kp_joint, wc.CERB_KP_MAX), rel=1e-4)
 
-    # Transitioning out of 'return' resets max_spring_torque_nm to UNLIMITED (0.0)
+    # Default kd_scale when omitted must be positive (0.3) so return mode never enables Kp>0 with Kd=0.
+    del policy_gateway._return_mode['kd_scale']
+    req_default = wc.WorkbenchControl._build_policy_request(policy_gateway, 'return')
+    by_id_default = {t.motor_id: t for t in req_default.targets}
+    for cid in compliant_ids:
+        assert by_id_default[cid].kd == pytest.approx(model.policy_defaults[cid]['kd'] * 0.3)
+
+    # Hot-updating while already in 'return' restores locked motors to _default_spring_cap (UNLIMITED when unset, configured cap when set)
     policy_gateway._policy_mode = 'return'
+    hot_req = wc.WorkbenchControl._build_policy_request(policy_gateway, 'return')
+    hot_by_id = {t.motor_id: t for t in hot_req.targets}
+    for lid in locked_ids:
+        assert hot_by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+
+    # Transitioning out of 'return' restores configured max_spring_torque_nm or UNLIMITED (0.0) when absent
     exit_req = wc.WorkbenchControl._build_policy_request(policy_gateway, 'default')
     for t in exit_req.targets:
         assert t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+    for mid in motor_ids:
+        model.policy_defaults[mid]['max_spring_torque_nm'] = 4.0 if mid == compliant_ids[0] else 10.0
+    for target_mode in ('default', 'gravity'):
+        restored = wc.WorkbenchControl._build_policy_request(policy_gateway, target_mode)
+        for t in restored.targets:
+            expected_cap = 4.0 if t.motor_id == compliant_ids[0] else 10.0
+            assert t.max_spring_torque_nm == pytest.approx(expected_cap)
+    hot_with_defaults = wc.WorkbenchControl._build_policy_request(policy_gateway, 'return')
+    for t in hot_with_defaults.targets:
+        if t.motor_id in locked_ids:
+            expected_cap = 4.0 if t.motor_id == compliant_ids[0] else 10.0
+            assert t.max_spring_torque_nm == pytest.approx(expected_cap)
+    for mid in motor_ids:
+        model.policy_defaults[mid].pop('max_spring_torque_nm', None)
+    policy_gateway._policy_mode = 'default'
 
     # Validate _parse_return_mode rejections and acceptance
     parse_gw = SimpleNamespace(
@@ -2092,7 +2124,7 @@ def test_return_mode_policy_request_and_validation(coupled_files):
     for lid in locked_ids:
         assert coupled_by_id[lid].kp == pytest.approx(model.policy_defaults[lid]['kp'])
         assert coupled_by_id[lid].kd == pytest.approx(model.policy_defaults[lid]['kd'])
-        assert coupled_by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+        assert coupled_by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_KEEP
 
 
 def test_gravity_excluded_direct_motor_is_skipped_and_locked_in_return_mode(tmp_path):
@@ -2154,7 +2186,7 @@ def test_gravity_excluded_direct_motor_is_skipped_and_locked_in_return_mode(tmp_
     ret_req = wc.WorkbenchControl._build_policy_request(policy_gateway, 'return')
     ret_by_id = {t.motor_id: t for t in ret_req.targets}
     assert (ret_by_id[1].kp, ret_by_id[1].kd) == pytest.approx((60.0, 2.0))
-    assert ret_by_id[1].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+    assert ret_by_id[1].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_KEEP
     assert ret_by_id[2].max_spring_torque_nm == pytest.approx(2.0)
 
 
@@ -2173,7 +2205,9 @@ def test_ros_enable_motors_auto_enters_position_hold_and_transitions_to_gravity_
     peer.enabled_motor_ids = {8, 9, 10}
     assert wait_for(lambda: gateway._mode == 'follow' and peer.states['follow_controller'] == 'active')
     assert gateway._enable_hold is True
-    assert peer.follow_targets and set(peer.follow_targets[-1].name) == set(gateway.mapping.joint_names)
+    assert wait_for(
+        lambda: peer.follow_targets and set(peer.follow_targets[-1].name) == set(gateway.mapping.joint_names)
+    )
 
     # Releasing hold returns to stopped and does NOT re-enter hold while enabled_motor_ids stays unchanged.
     msg = JointTrajectory()

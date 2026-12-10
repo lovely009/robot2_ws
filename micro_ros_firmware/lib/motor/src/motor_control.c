@@ -16,89 +16,6 @@
 // 内部工具
 // ---------------------------------------------------------------------------
 
-void motor_control_push_event(motor_control_context_t *ctx, uint32_t now_ms,
-    motor_control_event_type_t type, uint16_t motor_id,
-    uint8_t bus_index, uint16_t reason,
-    uint32_t request_id) {
-  if (ctx == NULL) {
-    return;
-  }
-  if (ctx->event_count >= MOTOR_CONTROL_MAX_EVENTS) {
-    // 环满：丢最旧、保最新，丢弃计数可见（不静默）。
-    memmove(&ctx->events[0], &ctx->events[1],
-        (MOTOR_CONTROL_MAX_EVENTS - 1U) * sizeof(ctx->events[0]));
-    ctx->event_count = MOTOR_CONTROL_MAX_EVENTS - 1U;
-    ctx->event_dropped_count++;
-  }
-  motor_control_event_t *event = &ctx->events[ctx->event_count++];
-  event->type = type;
-  event->tick_ms = now_ms; // 事件携带 MCU 单调时序（ARD §18.2）
-  event->motor_id = motor_id;
-  event->bus_index = bus_index;
-  event->reason = reason;
-  event->request_id = request_id;
-  event->seq = ++ctx->event_seq;
-}
-
-bool motor_control_push_tx(motor_control_context_t *ctx,
-    const motor_protocol_tx_frame_t *frame) {
-  if (ctx == NULL || frame == NULL) {
-    return false;
-  }
-  // P1 is latest-wins at BOTH queue stages. apply_snapshot and hold_step
-  // may run on the same boundary; retaining both copies makes a 37-axis batch
-  // exceed the 40-frame drain and produces extra commands on the next 1ms tick.
-  // Preserve the slot's place so replacing a busy axis cannot starve another.
-  if (frame->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1) {
-    for (size_t i = 0U; i < ctx->tx_count; ++i) {
-      motor_protocol_tx_frame_t *queued = &ctx->tx_pending[i];
-      if (queued->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1 &&
-          queued->bus_index == frame->bus_index && queued->tx_slot == frame->tx_slot) {
-        *queued = *frame;
-        return true;
-      }
-    }
-  }
-  if (ctx->tx_count >= MOTOR_CONTROL_MAX_TX_PENDING) {
-    ctx->tx_dropped_count++;
-    return false;
-  }
-  ctx->tx_pending[ctx->tx_count++] = *frame;
-  return true;
-}
-
-bool motor_control_push_tx_p0(motor_control_context_t *ctx,
-    motor_control_entry_t *entry,
-    const motor_protocol_tx_frame_t *frame) {
-  if (ctx == NULL || frame == NULL) {
-    return false;
-  }
-  if (ctx->tx_count < MOTOR_CONTROL_MAX_TX_PENDING) {
-    ctx->tx_pending[ctx->tx_count++] = *frame;
-    entry->p0_pending = false;
-    entry->p0_kind = MOTOR_CONTROL_P0_NONE;
-    return true;
-  }
-  // 满：驱逐最旧的非 P0 帧腾位（P0 抢占，ARD §22.1——被驱逐帧计入丢弃计数）。
-  for (size_t i = 0; i < ctx->tx_count; ++i) {
-    if (ctx->tx_pending[i].tx_class != MOTOR_PROTOCOL_TX_CLASS_P0) {
-      memmove(&ctx->tx_pending[i], &ctx->tx_pending[i + 1],
-          (ctx->tx_count - i - 1U) * sizeof(ctx->tx_pending[0]));
-      ctx->tx_count--;
-      ctx->tx_dropped_count++;
-      ctx->tx_pending[ctx->tx_count++] = *frame;
-      entry->p0_pending = false;
-      entry->p0_kind = MOTOR_CONTROL_P0_NONE;
-      return true;
-    }
-  }
-  // 全为 P0 时按 last_p0_kind 挂起重试；调用方推送前须设置类别。
-  ctx->p0_retry_count++;
-  entry->p0_pending = true;
-  entry->p0_kind = entry->last_p0_kind;
-  return false;
-}
-
 motor_control_entry_t *motor_control_find_entry(motor_control_context_t *ctx,
     uint16_t motor_id) {
   if (ctx == NULL) {
@@ -110,108 +27,6 @@ motor_control_entry_t *motor_control_find_entry(motor_control_context_t *ctx,
     }
   }
   return NULL;
-}
-
-// 带符号毫秒差支持 uint32 回绕，要求间隔 <2^31ms。
-// ISR 帧戳可能比任务提前采样的 now 超前 1ms，须视为新鲜帧而非超时。
-static bool tick_elapsed(uint32_t now, uint32_t then, uint32_t threshold) {
-  return (int32_t)(now - then) >= (int32_t)threshold;
-}
-
-// 下游（调度器 P0 FIFO 满 / 硬件拒收）回告重入队：帧由本内核
-// 生成（tx_slot = 表项索引），任务层原样回传即可定位表项。
-bool motor_control_requeue_p0(motor_control_context_t *ctx,
-    const motor_protocol_tx_frame_t *frame) {
-  if (ctx == NULL || frame == NULL ||
-      frame->tx_class != MOTOR_PROTOCOL_TX_CLASS_P0 ||
-      frame->tx_slot >= ctx->entry_count) {
-    return false;
-  }
-  motor_control_entry_t *entry = &ctx->entries[frame->tx_slot];
-  if (!entry->used) {
-    return false;
-  }
-  // 成功即重入队（含驱逐腾位路径）；失败（待发队列全为 P0 的病态）已由
-  // push_tx_p0 转挂起重试，service_p0_retries 按 last_p0_kind 重新编码
-  // 补发——不静默丢安全帧。
-  return motor_control_push_tx_p0(ctx, entry, frame);
-}
-
-static const motor_protocol_model_profile_t *effective_profile(
-    const motor_control_entry_t *entry,
-    motor_protocol_model_profile_t *scratch) {
-  if (entry == NULL || entry->profile == NULL) {
-    return NULL;
-  }
-  *scratch = *entry->profile;
-  const uint16_t t_bit = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
-  if ((entry->dev_raw_present & t_bit) &&
-      entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] > 0U) {
-    scratch->mit_torque_limit_nm =
-        (float)entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX];
-  }
-  const uint16_t kp_bit = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX);
-  if ((entry->dev_raw_present & kp_bit) &&
-      entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] > 0U) {
-    scratch->mit_kp_limit =
-        (float)entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX];
-  }
-  const uint16_t kd_bit = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX);
-  if ((entry->dev_raw_present & kd_bit) &&
-      entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] > 0U) {
-    scratch->mit_kd_limit =
-        (float)entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX];
-  }
-  return scratch;
-}
-
-// 统一生成失能/软停帧；推送前设置 last_p0_kind，供下游拒收时重编码。
-// 编码失败或队列满均挂起重试，并更新诊断计数。
-bool motor_control_send_p0(motor_control_context_t *ctx,
-    motor_control_entry_t *entry, uint8_t kind) {
-  if (ctx == NULL || entry == NULL) {
-    return false;
-  }
-  // 停机是同轴发送屏障：先使旧目标/旧使能失效，再尝试编码安全帧。
-  // 只清本轴 P0/P1，P2 配置流与其他电机保持原顺序。下游取消独立锁存，
-  // 不依赖安全帧是否能在本拍入队；否则队满时旧 P1 仍可能重新使能电机。
-  const size_t slot = motor_control_entry_index(ctx, entry);
-  size_t kept = 0U;
-  for (size_t i = 0U; i < ctx->tx_count; ++i) {
-    const motor_protocol_tx_frame_t *queued = &ctx->tx_pending[i];
-    if (queued->tx_slot == slot &&
-        queued->tx_class != MOTOR_PROTOCOL_TX_CLASS_P2) {
-      continue;
-    }
-    ctx->tx_pending[kept++] = *queued;
-  }
-  ctx->tx_count = kept;
-  ctx->tx_cancel_pending |= UINT64_C(1) << slot;
-  entry->last_p0_kind = kind;
-  motor_protocol_tx_frame_t frame = {0};
-  motor_protocol_model_profile_t scratch;
-  const motor_protocol_model_profile_t *eff = effective_profile(entry, &scratch);
-  bool encoded = false;
-  if (entry->adapter != NULL && kind == MOTOR_CONTROL_P0_DISABLE) {
-    encoded = entry->adapter->encode_disable != NULL &&
-        entry->adapter->encode_disable(eff, entry->node,
-        entry->bus_index, &frame);
-  } else if (entry->adapter != NULL && kind == MOTOR_CONTROL_P0_SOFT_STOP) {
-    // 软停编码需要 Profile 的力矩/限位量，缺失即视为编码失败。
-    encoded = eff != NULL &&
-        entry->adapter->encode_soft_stop != NULL &&
-        entry->adapter->encode_soft_stop(eff, entry->node,
-        entry->bus_index, &frame);
-  }
-  if (!encoded) {
-    entry->p0_pending = true;
-    entry->p0_kind = kind;
-    entry->protocol_error_count++;
-    return false;
-  }
-  frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P0;
-  frame.tx_slot = (uint16_t)motor_control_entry_index(ctx, entry);
-  return motor_control_push_tx_p0(ctx, entry, &frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +52,8 @@ void motor_control_init(motor_control_context_t *ctx,
   // 安全默认：未授权、无快照。任务层启动时把 mailbox 的授权电平转发进来。
   ctx->authorized = false;
   ctx->require_new_snapshot = false;
+  ctx->enable_bus_index = UINT8_MAX;
+  ctx->param_revision = 1U;
 }
 
 // 撤销运动授权的统一安全路径（ARD §13.2/§13.3/§33）。
@@ -256,8 +73,7 @@ void motor_control_revoke_motion(motor_control_context_t *ctx, uint32_t now_ms) 
     }
     entry->motion_enabled = false;
     entry->enable_pending = false;
-    entry->has_target = false;
-    entry->has_prev_target = false;
+    motor_control_clear_motion_intent(entry);
     entry->motion_authorized = false;
     // Revoking a host lease/session also disarms policy. The stored generation
     // remains the high-water mark, so a replay cannot arm the next lease.
@@ -403,9 +219,9 @@ bool motor_control_bind_profile_ptr(motor_control_context_t *ctx, uint16_t motor
 #define MOTOR_CONTROL_MOTION_FEEDBACK_TIMEOUT_MS 100U
 
 // 真实运动反馈门：链路在线或 SDO 应答不能替代位置/速度测量。
-static bool entry_motion_feedback_fresh(const motor_control_entry_t *entry,
+bool motor_control_entry_motion_feedback_fresh(const motor_control_entry_t *entry,
     uint32_t now_ms) {
-  if (!entry->has_measured || entry->last_motion_rx_tick_ms == 0U) {
+  if (!entry->has_measured || !entry->has_motion_rx) {
     return false;
   }
   // ISR 帧戳可比任务采样超前数毫秒；最多容忍 2ms。真正的过期仍按
@@ -417,7 +233,7 @@ static bool entry_motion_feedback_fresh(const motor_control_entry_t *entry,
 }
 
 // 生命周期门：目标只作用于受控集合与使能序列窗口（ARD §13.1）。
-static bool entry_target_eligible(const motor_control_entry_t *entry) {
+bool motor_control_entry_target_eligible(const motor_control_entry_t *entry) {
   return entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE ||
          entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP ||
          entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
@@ -425,10 +241,11 @@ static bool entry_target_eligible(const motor_control_entry_t *entry) {
 
 // 运动前置门：全局授权、逐电机使能与授权、型号绑定、模式事务互斥。
 // 设备参数核对仅报告，不参与运动授权。
-static bool entry_may_move(const motor_control_context_t *ctx,
+bool motor_control_entry_may_move(const motor_control_context_t *ctx,
     const motor_control_entry_t *entry, uint32_t now_ms) {
-  if (!ctx->authorized || ctx->require_new_snapshot) {
-    return false; // 无授权/待新证据：不得产生运动帧
+  if (!ctx->authorized || ctx->require_new_snapshot ||
+      entry->require_new_snapshot) {
+    return false; // 无授权/全局或单轴待新证据：不得产生运动帧
   }
   if (!entry->policy_enable) {
     return false; // 逐电机 Enable 关闭（恢复须显式 SET_ENABLE(true)）
@@ -436,7 +253,7 @@ static bool entry_may_move(const motor_control_context_t *ctx,
   if (!entry->motion_authorized) {
     return false; // 授权位已清（故障/离线/撤权）：不得自动恢复（ARD §36）
   }
-  if (!entry_motion_feedback_fresh(entry, now_ms)) {
+  if (!motor_control_entry_motion_feedback_fresh(entry, now_ms)) {
     return false; // 真实运动量缺失/过期：其它帧刷新 last_rx 也不得续租
   }
   if (entry->profile == NULL) {
@@ -449,180 +266,6 @@ static bool entry_may_move(const motor_control_context_t *ctx,
     return false; // 模式事务独占该电机的使能序列
   }
   return true;
-}
-
-// MIT 组帧入队（用表项里**已钳制**的目标）。调用方必须先过
-// entry_target_eligible / entry_may_move / enable_pending 三道门。
-//
-// supersede_p0 区分两种投递：
-//  - true = 新目标（快照/轨迹路径）。新运动命令取代过期的安全帧（既有语义）。
-//  - false = 边界保持重发（motor_control_hold_step）。同一目标的重复投递**不是
-//    新证据**，不得把挂起的软停/失能重试取消掉——那会让一条迟到的 P0 永远发不
-//    出去。重发路径在调用前已挡掉 p0_pending，这里的 false 是第二道锁。
-static void entry_interpolated_state(const motor_control_entry_t *entry,
-    uint32_t now_ms, float *pos_out, float *vel_out) {
-  if (!entry->has_prev_target || entry->target_span_ms == 0U) {
-    *pos_out = entry->target_position_rad;
-    *vel_out = entry->target_velocity_rad_s;
-    return;
-  }
-  const uint32_t elapsed = now_ms - entry->target_start_tick_ms;
-  if (elapsed >= entry->target_span_ms) {
-    *pos_out = entry->target_position_rad;
-    *vel_out = entry->target_velocity_rad_s;
-    return;
-  }
-  const float alpha = (float)elapsed / (float)entry->target_span_ms;
-  *pos_out = entry->prev_target_position_rad +
-      alpha * (entry->target_position_rad - entry->prev_target_position_rad);
-  *vel_out = entry->prev_target_velocity_rad_s +
-      alpha * (entry->target_velocity_rad_s - entry->prev_target_velocity_rad_s);
-}
-
-static bool entry_push_mit(motor_control_context_t *ctx,
-    motor_control_entry_t *entry, size_t index,
-    uint32_t now_ms, bool supersede_p0) {
-  motor_protocol_model_profile_t effective;
-  const motor_protocol_model_profile_t *profile =
-      effective_profile(entry, &effective);
-  motor_protocol_control_intent_t intent = {0};
-  intent.position_rad = entry->interp_position_rad;
-  intent.velocity_rad_s = entry->interp_velocity_rad_s;
-  intent.effort_nm = entry->target_effort_nm;
-  intent.kp = entry->has_kp_kd ? entry->kp : profile->default_kp;
-  intent.kd = entry->has_kp_kd ? entry->kd : profile->default_kd;
-  if (profile->mit_kp_limit > 0.0f) {
-    intent.kp = fminf(fmaxf(intent.kp, 0.0f), profile->mit_kp_limit);
-  }
-  if (profile->mit_kd_limit > 0.0f) {
-    intent.kd = fminf(fmaxf(intent.kd, 0.0f), profile->mit_kd_limit);
-  }
-  if (profile->mit_torque_limit_nm > 0.0f) {
-    intent.effort_nm = fminf(
-        fmaxf(intent.effort_nm, -profile->mit_torque_limit_nm),
-        profile->mit_torque_limit_nm);
-  }
-  intent.enable = true;
-  entry->limit_flags &= ~MOTOR_PROTOCOL_LIMIT_SPRING;
-  if (entry->max_spring_torque_nm > 0.0f && intent.kp > 0.0f &&
-      entry->has_measured && isfinite(entry->measured.position_rad)) {
-    float kp_joint = intent.kp;
-    if (profile->kp_current_gain_scale > 0.0f) {
-      const float joint_nm_per_amp = profile->torque_constant_nm_per_amp *
-          profile->gear_ratio * profile->gear_efficiency;
-      kp_joint = (intent.kp / profile->kp_current_gain_scale) *
-          profile->gear_ratio * joint_nm_per_amp;
-    }
-    float tau_total_max =
-        profile->peak_torque_nm > 0.0f ? profile->peak_torque_nm : 0.0f;
-    if ((profile->capability_flags & MOTOR_PROTOCOL_CAP_LIMIT_DEVICE_SIDE) != 0U &&
-        entry->dev_limits_valid && isfinite(entry->dev_max_torque_nm) &&
-        entry->dev_max_torque_nm > 0.0f) {
-      tau_total_max = tau_total_max > 0.0f
-          ? fminf(tau_total_max, entry->dev_max_torque_nm)
-          : entry->dev_max_torque_nm;
-    } else if ((profile->capability_flags & MOTOR_PROTOCOL_CAP_LIMIT_SOFTWARE) != 0U &&
-        entry->has_soft_torque_limit && isfinite(entry->soft_max_torque_nm) &&
-        entry->soft_max_torque_nm > 0.0f) {
-      tau_total_max = tau_total_max > 0.0f
-          ? fminf(tau_total_max, entry->soft_max_torque_nm)
-          : entry->soft_max_torque_nm;
-    }
-    if (tau_total_max <= 0.0f) {
-      tau_total_max = entry->max_spring_torque_nm;
-    }
-    const float tau_ff = intent.effort_nm;
-    const float cap = entry->max_spring_torque_nm;
-    const float tau_pos = fminf(cap, fmaxf(0.0f, tau_total_max - tau_ff));
-    const float tau_neg = fminf(cap, fmaxf(0.0f, tau_total_max + tau_ff));
-    if (kp_joint > 0.0f && isfinite(kp_joint)) {
-      const float q_meas = entry->measured.position_rad;
-      const float q_hi = q_meas + tau_pos / kp_joint;
-      const float q_lo = q_meas - tau_neg / kp_joint;
-      if (intent.position_rad > q_hi) {
-        intent.position_rad = q_hi;
-        entry->limit_flags |= MOTOR_PROTOCOL_LIMIT_SPRING;
-      } else if (intent.position_rad < q_lo) {
-        intent.position_rad = q_lo;
-        entry->limit_flags |= MOTOR_PROTOCOL_LIMIT_SPRING;
-      }
-    }
-  }
-  motor_protocol_tx_frame_t mit_frame = {0};
-  if (entry->adapter->encode_mit_command == NULL ||
-      !entry->adapter->encode_mit_command(profile, entry->node, entry->bus_index,
-      &intent, &mit_frame)) {
-    entry->protocol_error_count++;
-    entry->last_failure_reason = MOTOR_CONTROL_FAULT_PROTOCOL_ERROR;
-    return false;
-  }
-  mit_frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P1;
-  mit_frame.tx_slot = (uint16_t)index; // P1 latest-wins 槽 = 表项索引（任务层路由用）
-  if (!motor_control_push_tx(ctx, &mit_frame)) {
-    return false;
-  }
-  if (supersede_p0) {
-    // 过期的 P0 重试帧作废（新命令取代旧安全帧）。
-    entry->p0_pending = false;
-    entry->p0_kind = MOTOR_CONTROL_P0_NONE;
-  }
-  entry->last_commanded_tick_ms = now_ms;
-  if (entry->lifecycle != MOTOR_CONTROL_LIFECYCLE_ACTIVE) {
-    entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_ACTIVE;
-    motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_ACTIVE,
-        entry->motor_id, entry->bus_index,
-        MOTOR_CONTROL_FAULT_NONE, 0U);
-  }
-  return true;
-}
-
-// 施加一个目标：限位/峰值钳制 → 使能序列 → MIT 组帧入队。
-static bool snapshot_contains(const motor_control_command_snapshot_t *snapshot,
-    uint16_t motor_id, const motor_control_snapshot_target_t **out);
-
-static uint8_t enable_bus_lowest_pending(const motor_control_context_t *ctx,
-    const motor_control_command_snapshot_t *snapshot, uint32_t now_ms) {
-  uint8_t min_bus = UINT8_MAX;
-  for (size_t i = 0U; i < ctx->entry_count; ++i) {
-    const motor_control_entry_t *e = &ctx->entries[i];
-    if (!e->used || e->motion_enabled || !entry_target_eligible(e) ||
-        !entry_may_move(ctx, e, now_ms)) {
-      continue;
-    }
-    if (snapshot != NULL) {
-      const motor_control_snapshot_target_t *dummy = NULL;
-      if (!snapshot_contains(snapshot, e->motor_id, &dummy)) {
-        continue;
-      }
-    } else if (!e->has_target) {
-      continue;
-    }
-    if (e->bus_index < min_bus) {
-      min_bus = e->bus_index;
-    }
-  }
-  return min_bus;
-}
-
-static bool enable_bus_can_emit(motor_control_context_t *ctx,
-    uint8_t bus_index, const motor_control_command_snapshot_t *snapshot,
-    uint32_t now_ms) {
-  if (ctx->enable_bus_active &&
-      !tick_elapsed(now_ms, ctx->enable_bus_tick_ms,
-          MOTOR_CONTROL_ENABLE_BUS_INTERVAL_MS)) {
-    return bus_index == ctx->enable_bus_index;
-  }
-  ctx->enable_bus_active = false;
-  return bus_index == enable_bus_lowest_pending(ctx, snapshot, now_ms);
-}
-
-static void enable_bus_note_emit(motor_control_context_t *ctx,
-    uint8_t bus_index, uint32_t now_ms) {
-  if (!ctx->enable_bus_active) {
-    ctx->enable_bus_active = true;
-    ctx->enable_bus_index = bus_index;
-    ctx->enable_bus_tick_ms = now_ms;
-  }
 }
 
 // 调用方必须先过 entry_target_eligible 与 entry_may_move。
@@ -686,11 +329,11 @@ static void entry_apply_target(motor_control_context_t *ctx,
   if (entry->has_target && entry->motion_enabled && !entry->enable_pending) {
     float cur_pos = target_pos;
     float cur_vel = target_vel;
-    entry_interpolated_state(entry, now_ms, &cur_pos, &cur_vel);
+    motor_control_entry_interpolated_state(entry, now_ms, &cur_pos, &cur_vel);
     entry->prev_target_position_rad = cur_pos;
     entry->prev_target_velocity_rad_s = cur_vel;
     const uint32_t dt = now_ms - entry->target_start_tick_ms;
-    entry->target_span_ms = (entry->has_prev_target && dt >= 5U && dt <= 25U) ? dt : 20U;
+    entry->target_span_ms = (dt >= 2U && dt <= 25U) ? dt : 20U;
     entry->has_prev_target = true;
   } else {
     entry->has_prev_target = false;
@@ -701,7 +344,7 @@ static void entry_apply_target(motor_control_context_t *ctx,
   entry->target_position_rad = target_pos;
   entry->target_velocity_rad_s = target_vel;
   entry->target_effort_nm = target_effort;
-  entry_interpolated_state(entry, now_ms, &entry->interp_position_rad,
+  motor_control_entry_interpolated_state(entry, now_ms, &entry->interp_position_rad,
       &entry->interp_velocity_rad_s);
   // motion_authorized 不因目标出现而自动复立：撤销后只能由
   // set_authorization(true) 或 SET_ENABLE(true) 显式重立（ARD §36）。
@@ -711,63 +354,10 @@ static void entry_apply_target(motor_control_context_t *ctx,
     return; // admit the new values/deadline now; no physical motion until a boundary
   }
   entry->fresh_target_pending = false;
-
-  // 使能时序：未使能先发使能帧；有整定门的协议在本窗内不发运动目标。
-  if (!entry->motion_enabled) {
-    if (!enable_bus_can_emit(ctx, entry->bus_index, snapshot, now_ms)) {
-      return;
-    }
-    motor_protocol_tx_frame_t enable_frame = {0};
-    motor_protocol_model_profile_t effective;
-    const motor_protocol_model_profile_t *eff_profile =
-        effective_profile(entry, &effective);
-    if (entry->adapter->encode_enable == NULL ||
-        !entry->adapter->encode_enable(eff_profile, entry->node, entry->bus_index,
-        &enable_frame)) {
-      entry->protocol_error_count++;
-      entry->last_failure_reason = MOTOR_CONTROL_FAULT_PROTOCOL_ERROR;
-      return;
-    }
-    // 使能帧使用 P0，并先于同拍 P1 MIT 帧出队，避免两帧共享
-    // latest-wins 槽时使能帧被覆盖。
-    enable_frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P0;
-    entry->last_p0_kind = MOTOR_CONTROL_P0_ENABLE;
-    enable_frame.tx_slot = (uint16_t)index; // 表项索引：P0 回告重入队按此定位
-    if (!motor_control_push_tx(ctx, &enable_frame)) {
-      return;
-    }
-    enable_bus_note_emit(ctx, entry->bus_index, now_ms);
-    entry->motion_enabled = true;
-    entry->last_commanded_tick_ms = now_ms;
-    // 使能帧已出队：此前挂起的软停/失能重试帧是过期意图，不得在其后
-    // 出门（否则重新使能的电机被旧失能帧再次打回，CERB 会输掉整个
-    // 整定窗）。挂起中的使能帧（重入队转挂起）保持，由 service 补发。
-    if (entry->p0_pending && entry->p0_kind != MOTOR_CONTROL_P0_ENABLE) {
-      entry->p0_pending = false;
-      entry->p0_kind = MOTOR_CONTROL_P0_NONE;
-    }
-    if (entry->adapter->enable_settle_ms > 0U) {
-      entry->enable_pending = true;
-      entry->enable_started_tick_ms = now_ms;
-      return;
-    }
-  }
-  if (entry->enable_pending) {
-    // An explicitly fresh, authorized target can resume a soft stop, including
-    // during the original vendor settle window. Keep that window unchanged;
-    // reporting SOFT_STOP after accepting this new intent would make the host
-    // latch a retired state until the first MIT output. A cached hold cannot
-    // reach this path after soft stop because has_target was cleared.
-    if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP) {
-      entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
-    }
-    return; // 整定窗内（service 到期后恢复）
-  }
-
-  (void)entry_push_mit(ctx, entry, index, now_ms, true);
+  motor_control_entry_emit_target(ctx, entry, index, snapshot, now_ms, true);
 }
 
-static bool snapshot_contains(const motor_control_command_snapshot_t *snapshot,
+bool motor_control_snapshot_contains(const motor_control_command_snapshot_t *snapshot,
     uint16_t motor_id, const motor_control_snapshot_target_t **out) {
   for (uint8_t i = 0; i < snapshot->target_count; ++i) {
     if (snapshot->targets[i].motor_id == motor_id) {
@@ -821,9 +411,18 @@ static bool apply_command_snapshot(
     return false;
   }
 
+  // 拒绝超前于当前单调时钟超过 2ms 的异常未来时间戳，防后续无符号下溢。
+  if ((int32_t)(now_ms - snapshot->received_tick_ms) < -2) {
+    ctx->snapshot_rejected_count++;
+    motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_SNAPSHOT_REJECTED,
+        0U, 0U, MOTOR_CONTROL_FAULT_PROTOCOL_ERROR, 0U);
+    return false;
+  }
+
   // staleness 门（ARD §51.3：先判定会话/100ms/30ms，再做逐电机处理）。
   // 过期快照触发对应安全动作但不记录、不复位级联去重标志——它不是"新鲜证据"。
-  const uint32_t snapshot_age = now_ms - snapshot->received_tick_ms;
+  const uint32_t snapshot_age =
+      motor_control_signed_age_ms(now_ms, snapshot->received_tick_ms);
   if (snapshot_age > MOTOR_CONTROL_SNAPSHOT_DISABLE_MS) {
     motor_control_revoke_motion(ctx, now_ms);
     ctx->snapshot_disable_done = true;
@@ -858,17 +457,19 @@ static bool apply_command_snapshot(
   // 受控集合逐台处理（ARD §11.3 步骤 10-12 / §51.3）。
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
-    if (!entry->used || !entry_target_eligible(entry)) {
+    if (!entry->used || !motor_control_entry_target_eligible(entry)) {
       continue;
     }
 
     const motor_control_snapshot_target_t *target = NULL;
-    if (!snapshot_contains(snapshot, entry->motor_id, &target)) {
+    if (!motor_control_snapshot_contains(snapshot, entry->motor_id, &target)) {
       // 受控集合缺席 → 软停（ARD §13.1，禁止沿用旧目标）。
       motor_control_soft_stop_entry(ctx, entry, now_ms);
       continue;
     }
-    if (!entry_may_move(ctx, entry, now_ms)) {
+    // 新鲜快照已显式包含本轴：解除该轴的离线/重连旧快照隔离门禁。
+    entry->require_new_snapshot = false;
+    if (!motor_control_entry_may_move(ctx, entry, now_ms)) {
       continue;
     }
     entry_apply_target(ctx, entry, i, target->position_rad, target->velocity_rad_s,
@@ -897,13 +498,13 @@ void motor_control_hold_step(motor_control_context_t *ctx, uint32_t now_ms) {
   // 保持重发绝不能把它盖过去。
   const uint32_t remaining = ctx->snapshot_deadline_tick_ms - now_ms;
   if (remaining == 0U || remaining > MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS ||
-      (uint32_t)(now_ms - ctx->last_snapshot_tick_ms) >
+      motor_control_signed_age_ms(now_ms, ctx->last_snapshot_tick_ms) >
           MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS) {
     return;
   }
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
-    if (!entry->used || !entry_target_eligible(entry)) {
+    if (!entry->used || !motor_control_entry_target_eligible(entry)) {
       continue;
     }
     // 只在"有已受理目标"时保持；缺席快照已在受理时软停并清 has_target。
@@ -911,22 +512,27 @@ void motor_control_hold_step(motor_control_context_t *ctx, uint32_t now_ms) {
       continue;
     }
     if ((entry->fresh_target_pending || !entry->motion_enabled) &&
-        entry_may_move(ctx, entry, now_ms)) {
-      entry_apply_target(ctx, entry, i, entry->target_position_rad,
-          entry->target_velocity_rad_s, entry->target_effort_nm, NULL, now_ms, true);
+        motor_control_entry_may_move(ctx, entry, now_ms)) {
+      const bool fresh = entry->fresh_target_pending;
+      entry->fresh_target_pending = false;
+      motor_control_entry_emit_target(ctx, entry, i, NULL, now_ms, fresh);
       continue;
     }
-    // 未使能（错峰排队中）/整定窗内不发运动目标；有挂起的 P0
-    // （软停/失能/使能重试）时必须让安全帧先出去。
-    if (!entry->motion_enabled || entry->enable_pending || entry->p0_pending) {
+    // 未使能（错峰排队中）/整定窗内不发运动目标；整定窗内续发对齐实测角的零增益 0xCC。
+    // 有挂起的 P0（软停/失能/使能重试）时必须让安全帧先出去。
+    if (!entry->motion_enabled || entry->p0_pending) {
       continue;
     }
-    if (!entry_may_move(ctx, entry, now_ms)) {
+    if (!motor_control_entry_may_move(ctx, entry, now_ms)) {
       continue;
     }
-    entry_interpolated_state(entry, now_ms, &entry->interp_position_rad,
+    if (entry->enable_pending) {
+      (void)motor_control_entry_push_enable_hold(ctx, entry, i, now_ms);
+      continue;
+    }
+    motor_control_entry_interpolated_state(entry, now_ms, &entry->interp_position_rad,
         &entry->interp_velocity_rad_s);
-    (void)entry_push_mit(ctx, entry, i, now_ms, false);
+    (void)motor_control_entry_push_mit(ctx, entry, i, now_ms, false);
   }
 }
 
@@ -1001,8 +607,8 @@ void motor_control_soft_stop_entry(motor_control_context_t *ctx,
     // 编码失败/队列满都挂起重试（安全帧不静默消失），计数在 helper 内。
     (void)motor_control_send_p0(ctx, entry, MOTOR_CONTROL_P0_SOFT_STOP);
     entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_SAFE_STOP;
-    entry->has_target = false;
-    entry->has_prev_target = false;
+    entry->soft_stop_started_tick_ms = now_ms;
+    motor_control_clear_motion_intent(entry);
     motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_SOFT_STOP,
         entry->motor_id, entry->bus_index,
         MOTOR_CONTROL_FAULT_NONE, 0U);
@@ -1031,44 +637,55 @@ static void service_lifecycle_advance(motor_control_context_t *ctx, uint32_t now
   }
 }
 
-static void service_p0_retries(motor_control_context_t *ctx) {
+static void service_p0_retries(motor_control_context_t *ctx, uint32_t now_ms) {
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
     if (!entry->used || !entry->p0_pending) {
       continue;
     }
+    const uint8_t kind = entry->p0_kind;
     motor_protocol_tx_frame_t frame = {0};
-    motor_protocol_model_profile_t scratch;
-    const motor_protocol_model_profile_t *eff = effective_profile(entry, &scratch);
     bool encoded = false;
-    if (entry->p0_kind == MOTOR_CONTROL_P0_SOFT_STOP &&
-        entry->adapter != NULL && eff != NULL &&
-        entry->adapter->encode_soft_stop != NULL) {
-      encoded = entry->adapter->encode_soft_stop(eff, entry->node,
-          entry->bus_index, &frame);
-    } else if (entry->p0_kind == MOTOR_CONTROL_P0_DISABLE &&
-        entry->adapter != NULL && entry->adapter->encode_disable != NULL) {
-      encoded = entry->adapter->encode_disable(eff, entry->node,
-          entry->bus_index, &frame);
-    } else if (entry->p0_kind == MOTOR_CONTROL_P0_ENABLE &&
-        entry->adapter != NULL && eff != NULL &&
-        entry->adapter->encode_enable != NULL) {
-      encoded = entry->adapter->encode_enable(eff, entry->node,
-          entry->bus_index, &frame);
+    if (entry->p0_retry_frame_valid) {
+      frame = entry->p0_retry_frame;
+      encoded = true;
     } else {
-      encoded = false;
+      motor_protocol_model_profile_t scratch;
+      const motor_protocol_model_profile_t *eff = motor_control_effective_profile(entry, &scratch);
+      if (kind == MOTOR_CONTROL_P0_SOFT_STOP &&
+          entry->adapter != NULL && eff != NULL &&
+          entry->adapter->encode_soft_stop != NULL) {
+        encoded = entry->adapter->encode_soft_stop(eff, entry->node,
+            entry->bus_index, &frame);
+      } else if (kind == MOTOR_CONTROL_P0_DISABLE &&
+          entry->adapter != NULL && entry->adapter->encode_disable != NULL) {
+        encoded = entry->adapter->encode_disable(eff, entry->node,
+            entry->bus_index, &frame);
+      } else if (kind == MOTOR_CONTROL_P0_ENABLE &&
+          entry->adapter != NULL && eff != NULL &&
+          entry->adapter->encode_enable != NULL) {
+        encoded = entry->adapter->encode_enable(eff, entry->node,
+            entry->bus_index, &frame);
+      } else {
+        encoded = false;
+      }
     }
     if (!encoded) {
       entry->p0_pending = false; // 编码不了的安全帧不再重试（计数可见）
       entry->p0_kind = MOTOR_CONTROL_P0_NONE;
+      entry->p0_retry_frame_valid = false;
       entry->protocol_error_count++;
       continue;
     }
     frame.tx_class = MOTOR_PROTOCOL_TX_CLASS_P0;
     frame.tx_slot = (uint16_t)i; // 循环变量即表项索引
-    if (motor_control_push_tx(ctx, &frame)) {
-      entry->p0_pending = false;
-      entry->p0_kind = MOTOR_CONTROL_P0_NONE;
+    entry->last_p0_kind = kind;
+    if (motor_control_push_tx_p0(ctx, entry, &frame)) {
+      entry->p0_retry_frame_valid = false;
+      if (kind == MOTOR_CONTROL_P0_ENABLE && entry->adapter != NULL &&
+          entry->adapter->enable_settle_ms > 0U) {
+        entry->enable_started_tick_ms = now_ms;
+      }
     }
     // 仍满：保持挂起，下一节拍继续（不静默丢安全帧）。
   }
@@ -1092,14 +709,17 @@ static void service_offline_checks(motor_control_context_t *ctx, uint32_t now_ms
     }
     // VAXOR/CERB 均有 20ms 状态心跳，按反馈龄判离线；
     // 非自主反馈协议仅在持续发命令而无反馈时判定。
+    if (entry->tx_active && entry->tx_dwelling) {
+      continue;
+    }
     bool offline = false;
     if (adapter->autonomous_feedback) {
-      offline = tick_elapsed(now_ms, entry->last_rx_tick_ms,
+      offline = motor_control_tick_elapsed(now_ms, entry->last_rx_tick_ms,
           adapter->offline_timeout_ms);
-    } else if (entry->last_commanded_tick_ms != 0U &&
-        !tick_elapsed(now_ms, entry->last_commanded_tick_ms,
+    } else if (entry->has_commanded &&
+        !motor_control_tick_elapsed(now_ms, entry->last_commanded_tick_ms,
         adapter->offline_timeout_ms) &&
-        tick_elapsed(now_ms, entry->last_rx_tick_ms,
+        motor_control_tick_elapsed(now_ms, entry->last_rx_tick_ms,
         adapter->offline_timeout_ms)) {
       offline = true;
     }
@@ -1112,8 +732,7 @@ static void service_offline_checks(motor_control_context_t *ctx, uint32_t now_ms
     }
     entry->online = false;
     entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_OFFLINE;
-    entry->has_target = false;
-    entry->has_prev_target = false;
+    motor_control_clear_motion_intent(entry);
     entry->motion_enabled = false;
     entry->enable_pending = false;
     entry->motion_authorized = false; // 逐电机授权冻结（§36）
@@ -1122,7 +741,7 @@ static void service_offline_checks(motor_control_context_t *ctx, uint32_t now_ms
     motor_control_abort_tx(ctx, entry, now_ms);
     entry->unified_fault_code = MOTOR_CONTROL_FAULT_OFFLINE;
     entry->last_failure_reason = MOTOR_CONTROL_FAULT_OFFLINE;
-    ctx->require_new_snapshot = true; // 重连后旧授权/目标不复用（ARD §10.4）
+    entry->require_new_snapshot = true; // 仅隔离离线本轴，不冻结其余健康轴（ARD §10.4）
     motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_OFFLINE,
         entry->motor_id, entry->bus_index,
         MOTOR_CONTROL_FAULT_OFFLINE, 0U);
@@ -1132,12 +751,13 @@ static void service_offline_checks(motor_control_context_t *ctx, uint32_t now_ms
 bool motor_control_target_valid(const motor_control_context_t *ctx,
     uint16_t slot, uint32_t now_ms) {
   if (ctx == NULL || slot >= ctx->entry_count || !ctx->have_snapshot ||
-      (uint32_t)(now_ms - ctx->last_snapshot_tick_ms) > MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS) {
+      motor_control_signed_age_ms(now_ms, ctx->last_snapshot_tick_ms) >
+          MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS) {
     return false;
   }
   const motor_control_entry_t *entry = &ctx->entries[slot];
-  if (!entry->used || !entry->has_target || !entry_target_eligible(entry) ||
-      !entry_may_move(ctx, entry, now_ms) || entry->p0_pending) return false;
+  if (!entry->used || !entry->has_target || !motor_control_entry_target_eligible(entry) ||
+      !motor_control_entry_may_move(ctx, entry, now_ms) || entry->p0_pending) return false;
   const uint32_t remaining = ctx->snapshot_deadline_tick_ms - now_ms;
   return remaining > 0U && remaining <= MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS;
 }
@@ -1166,14 +786,39 @@ static void service_motion_feedback_checks(motor_control_context_t *ctx,
     if (!entry->used || !entry->online ||
         (!entry->has_target && !entry->motion_enabled &&
          entry->lifecycle != MOTOR_CONTROL_LIFECYCLE_ACTIVE) ||
-        entry_motion_feedback_fresh(entry, now_ms)) {
+        motor_control_entry_motion_feedback_fresh(entry, now_ms)) {
       continue;
     }
     motor_control_soft_stop_entry(ctx, entry, now_ms);
-    entry->has_target = false;
-    entry->has_prev_target = false;
+    motor_control_clear_motion_intent(entry);
     entry->motion_authorized = false;
     entry->policy_enable = false;
+  }
+}
+
+// SAFE_STOP 限时升级：驻留超过 100ms 自动升级为 P0_DISABLE 断电失能（防止单轴永远带电保持）。
+static void service_soft_stop_escalation(motor_control_context_t *ctx,
+    uint32_t now_ms) {
+  const uint32_t safe_stop_max_ms =
+      MOTOR_CONTROL_SNAPSHOT_DISABLE_MS - MOTOR_CONTROL_SNAPSHOT_SOFT_STOP_MS;
+  for (size_t i = 0; i < ctx->entry_count; ++i) {
+    motor_control_entry_t *entry = &ctx->entries[i];
+    if (!entry->used || entry->lifecycle != MOTOR_CONTROL_LIFECYCLE_SAFE_STOP) {
+      continue;
+    }
+    if ((uint32_t)(now_ms - entry->soft_stop_started_tick_ms) > safe_stop_max_ms) {
+      if (entry->motion_enabled) {
+        (void)motor_control_send_p0(ctx, entry, MOTOR_CONTROL_P0_DISABLE);
+      }
+      entry->motion_enabled = false;
+      entry->enable_pending = false;
+      entry->motion_authorized = false;
+      entry->policy_enable = false;
+      motor_control_clear_motion_intent(entry);
+      entry->lifecycle = MOTOR_CONTROL_LIFECYCLE_READY_DISABLED;
+      motor_control_push_event(ctx, now_ms, MOTOR_CONTROL_EVENT_DISABLE,
+          entry->motor_id, entry->bus_index, MOTOR_CONTROL_FAULT_NONE, 0U);
+    }
   }
 }
 
@@ -1181,7 +826,7 @@ static void service_snapshot_freshness(motor_control_context_t *ctx, uint32_t no
   if (!ctx->have_snapshot) {
     return;
   }
-  const uint32_t age = now_ms - ctx->last_snapshot_tick_ms;
+  const uint32_t age = motor_control_signed_age_ms(now_ms, ctx->last_snapshot_tick_ms);
   if (age > MOTOR_CONTROL_SNAPSHOT_DISABLE_MS && !ctx->snapshot_disable_done) {
     motor_control_revoke_motion(ctx, now_ms);
     ctx->snapshot_disable_done = true;
@@ -1208,15 +853,16 @@ void motor_control_service(motor_control_context_t *ctx, uint32_t now_ms) {
   }
   service_offline_checks(ctx, now_ms);
   service_motion_feedback_checks(ctx, now_ms);
+  service_soft_stop_escalation(ctx, now_ms);
   service_snapshot_freshness(ctx, now_ms);
   service_lifecycle_advance(ctx, now_ms);
-  service_p0_retries(ctx);
+  service_p0_retries(ctx, now_ms);
 
   // 使能整定到期（vendor 门，adapter 常量）。
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     motor_control_entry_t *entry = &ctx->entries[i];
     if (entry->used && entry->enable_pending && entry->adapter != NULL &&
-        tick_elapsed(now_ms, entry->enable_started_tick_ms,
+        motor_control_tick_elapsed(now_ms, entry->enable_started_tick_ms,
         entry->adapter->enable_settle_ms)) {
       entry->enable_pending = false;
     }
@@ -1247,347 +893,3 @@ bool motor_control_probe_discovery(motor_control_context_t *ctx, uint8_t bus_ind
   return pushed;
 }
 
-uint64_t motor_control_take_tx_cancellations(motor_control_context_t *ctx) {
-  if (ctx == NULL) {
-    return 0U;
-  }
-  const uint64_t slots = ctx->tx_cancel_pending;
-  ctx->tx_cancel_pending = 0U;
-  return slots;
-}
-
-uint64_t motor_control_take_zero_tx_cancellations(motor_control_context_t *ctx) {
-  if (ctx == NULL) return 0U;
-  const uint64_t slots = ctx->zero_tx_cancel_pending;
-  ctx->zero_tx_cancel_pending = 0U;
-  return slots;
-}
-
-size_t motor_control_collect_tx(motor_control_context_t *ctx,
-    motor_protocol_tx_frame_t *out, size_t capacity) {
-  if (ctx == NULL || out == NULL || capacity == 0U) {
-    return 0U;
-  }
-  const size_t count = ctx->tx_count < capacity ? ctx->tx_count : capacity;
-  memcpy(out, ctx->tx_pending, count * sizeof(ctx->tx_pending[0]));
-  const size_t remainder = ctx->tx_count - count;
-  if (remainder > 0U) {
-    memmove(&ctx->tx_pending[0], &ctx->tx_pending[count],
-        remainder * sizeof(ctx->tx_pending[0]));
-  }
-  ctx->tx_count = remainder;
-  return count;
-}
-
-// 取最小未输出 motor_id 并标记 taken；taken 由调用方按容量清零。
-// 三类发布副本共用；n≤64 的 O(n²) 选择仅在 10ms 桥轮询运行。
-const motor_control_entry_t *motor_control_entry_take_sorted(
-    const motor_control_context_t *ctx, bool *taken) {
-  if (ctx == NULL || taken == NULL) {
-    return NULL;
-  }
-  int best = -1;
-  for (size_t i = 0; i < ctx->entry_count; ++i) {
-    if (!ctx->entries[i].used || taken[i]) {
-      continue;
-    }
-    if (best < 0 || ctx->entries[i].motor_id < ctx->entries[best].motor_id) {
-      best = (int)i;
-    }
-  }
-  if (best < 0) {
-    return NULL;
-  }
-  taken[best] = true;
-  return &ctx->entries[best];
-}
-
-size_t motor_control_copy_motion_states(motor_control_context_t *ctx,
-    motor_control_motion_state_t *out,
-    size_t capacity, uint32_t now_ms) {
-  if (ctx == NULL || out == NULL) {
-    return 0U;
-  }
-  // 按 motor_id 升序输出，不受发现顺序影响。
-  bool taken[MOTOR_CONTROL_MAX_MOTORS] = {false};
-  size_t count = 0U;
-  for (;;) {
-    if (count >= capacity) {
-      break;
-    }
-    const motor_control_entry_t *entry =
-        motor_control_entry_take_sorted(ctx, taken);
-    if (entry == NULL) {
-      break;
-    }
-    motor_control_motion_state_t *state = &out[count++];
-    state->motor_id = entry->motor_id;
-    state->bus_index = entry->bus_index;
-    state->lifecycle = entry->lifecycle;
-    state->online = entry->online;
-    state->position_rad = entry->has_measured ? entry->measured.position_rad : NAN;
-    state->velocity_rad_s =
-        entry->has_measured ? entry->measured.velocity_rad_s : NAN;
-    state->effort_nm = entry->has_measured ? entry->measured.effort_nm : NAN;
-    state->state_age_ms = entry->last_motion_rx_tick_ms != 0U
-                              ? now_ms - entry->last_motion_rx_tick_ms
-                              : 0xFFFFFFFFU;
-    state->target_source =
-        entry->has_target ? MOTOR_CONTROL_TARGET_SOURCE_SNAPSHOT
-                          : MOTOR_CONTROL_TARGET_SOURCE_NONE;
-  }
-  return count;
-}
-
-static uint8_t control_lifecycle_of(const motor_control_entry_t *entry) {
-  if (entry->profile == NULL) {
-    return entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_IDENTIFYING
-        ? MOTOR_CONTROL_CONTROL_LIFECYCLE_CONFIGURING
-        : MOTOR_CONTROL_CONTROL_LIFECYCLE_UNCONFIGURED;
-  }
-  // 建档默认策略位不等于显式武装；旧路径的实际输出仍是已有激活证据。
-  const bool activated = entry->policy_generation != 0U ||
-      entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE;
-  if (entry->online && entry->unified_fault_code == MOTOR_CONTROL_FAULT_NONE &&
-      entry->lifecycle != MOTOR_CONTROL_LIFECYCLE_CONFIG_CONFLICT &&
-      entry->policy_enable && entry->motion_authorized && activated) {
-    return MOTOR_CONTROL_CONTROL_LIFECYCLE_ACTIVE;
-  }
-  return MOTOR_CONTROL_CONTROL_LIFECYCLE_INACTIVE;
-}
-
-static uint8_t execution_state_of(const motor_control_context_t *ctx,
-    const motor_control_entry_t *entry, uint32_t now_ms) {
-  if (!entry->online || entry->unified_fault_code != MOTOR_CONTROL_FAULT_NONE) {
-    return MOTOR_CONTROL_EXECUTION_UNKNOWN;
-  }
-  if (entry->p0_pending && entry->p0_kind == MOTOR_CONTROL_P0_DISABLE) {
-    return MOTOR_CONTROL_EXECUTION_DISABLING;
-  }
-  if (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP) {
-    return MOTOR_CONTROL_EXECUTION_SOFT_STOP;
-  }
-  if (entry->enable_pending) {
-    return MOTOR_CONTROL_EXECUTION_ENABLING;
-  }
-  if (!entry->has_target || !entry->motion_enabled) {
-    return MOTOR_CONTROL_EXECUTION_IDLE;
-  }
-  if (entry->target_velocity_rad_s != 0.0f ||
-      (entry->has_measured && (fabsf(entry->measured.velocity_rad_s) > 0.001f ||
-      fabsf(entry->target_position_rad - entry->measured.position_rad) > 0.001f))) {
-    return MOTOR_CONTROL_EXECUTION_COMMAND;
-  }
-  return MOTOR_CONTROL_EXECUTION_HOLDING;
-}
-
-size_t motor_control_copy_statuses(motor_control_context_t *ctx,
-    motor_control_status_t *out, size_t capacity,
-    uint32_t now_ms) {
-  if (ctx == NULL || out == NULL) {
-    return 0U;
-  }
-  // 发布顺序确定化：按 motor_id 升序（同 copy_motion_states 注释）。
-  bool taken[MOTOR_CONTROL_MAX_MOTORS] = {false};
-  size_t count = 0U;
-  for (;;) {
-    if (count >= capacity) {
-      break;
-    }
-    const motor_control_entry_t *entry =
-        motor_control_entry_take_sorted(ctx, taken);
-    if (entry == NULL) {
-      break;
-    }
-    motor_control_status_t *status = &out[count++];
-    status->motor_id = entry->motor_id;
-    status->bus_index = entry->bus_index;
-    status->lifecycle = entry->lifecycle;
-    status->control_lifecycle = control_lifecycle_of(entry);
-    status->execution_state = execution_state_of(ctx, entry, now_ms);
-    status->policy_enabled = entry->policy_enable;
-    status->motion_enabled = entry->motion_enabled;
-    status->state_age_ms = entry->last_motion_rx_tick_ms != 0U
-        ? now_ms - entry->last_motion_rx_tick_ms : UINT32_MAX;
-    status->policy_generation = entry->policy_generation;
-    status->online = entry->online;
-    status->temperature_c =
-        entry->has_measured ? entry->measured.temperature_c : NAN;
-    status->current_a = entry->has_measured ? entry->measured.current_a : NAN;
-    status->voltage_v = entry->has_measured ? entry->measured.voltage_v : NAN;
-    status->drive_mode = entry->has_measured ? entry->measured.drive_mode : 0U;
-    status->unified_fault_code = entry->unified_fault_code;
-    status->vendor_fault_code = entry->vendor_fault_code;
-    status->protection_flags = entry->protection_flags;
-    status->limit_flags = entry->limit_flags;
-    status->transaction_state = entry->tx_active ? 1U : 0U;
-    status->last_failure_reason = entry->last_failure_reason;
-    // 设备侧安全事实：只暴露正向语义，厂家原值不越过协议层。
-    const uint8_t safety_bit =
-        (uint8_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_SAFETY);
-    const uint8_t dir_bit = (uint8_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION);
-    status->device_protect_known = (entry->dev_raw_present & safety_bit) != 0U;
-    // 设备原值 0 = 保护生效，向外一律给正向布尔。
-    status->device_protect_enabled =
-        status->device_protect_known &&
-        entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_SAFETY] == 0U;
-    status->device_direction_known = (entry->dev_raw_present & dir_bit) != 0U;
-    status->device_direction =
-        (uint8_t)entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_DIRECTION];
-  }
-  return count;
-}
-
-void motor_control_copy_diagnostics(const motor_control_context_t *ctx,
-    motor_control_diagnostics_t *out) {
-  if (ctx == NULL || out == NULL) {
-    return;
-  }
-  out->rx_frame_count = ctx->rx_frame_count;
-  out->unknown_frame_count = ctx->unknown_frame_count;
-  out->decode_error_count = ctx->decode_error_count;
-  out->snapshot_accepted = ctx->snapshot_accepted_count;
-  out->snapshot_rejected = ctx->snapshot_rejected_count;
-  out->config_rejected = ctx->config_rejected_count;
-  out->event_dropped = ctx->event_dropped_count;
-  out->tx_dropped = ctx->tx_dropped_count;
-  out->p0_retry = ctx->p0_retry_count;
-  out->policy_accepted = ctx->policy_accepted_count;
-  out->policy_rejected = ctx->policy_rejected_count;
-}
-
-size_t motor_control_copy_topology(motor_control_context_t *ctx,
-    motor_control_topology_entry_t *out,
-    size_t capacity) {
-  if (ctx == NULL || out == NULL) {
-    return 0U;
-  }
-  // 发布顺序确定化：按 motor_id 升序（同 copy_motion_states 注释）。
-  bool taken[MOTOR_CONTROL_MAX_MOTORS] = {false};
-  size_t count = 0U;
-  for (;;) {
-    if (count >= capacity) {
-      break;
-    }
-    const motor_control_entry_t *entry =
-        motor_control_entry_take_sorted(ctx, taken);
-    if (entry == NULL) {
-      break;
-    }
-    motor_control_topology_entry_t *t = &out[count++];
-    t->motor_id = entry->motor_id;
-    t->bus_index = entry->bus_index;
-    t->protocol = entry->adapter;
-    t->model_name = entry->profile != NULL ? entry->profile->model_name : NULL;
-    t->capability_flags =
-        entry->profile != NULL ? entry->profile->capability_flags : 0U;
-    t->online = entry->online;
-    t->lifecycle = entry->lifecycle;
-  }
-  return count;
-}
-
-static size_t diag_copy_str(char *out, size_t capacity, const char *text) {
-  size_t len = 0U;
-  while (text[len] != '\0' && len + 1U < capacity) {
-    out[len] = text[len];
-    ++len;
-  }
-  out[len] = '\0';
-  return len;
-}
-
-size_t motor_control_format_identity_diag(const motor_control_context_t *ctx,
-    uint16_t motor_id, char *out, size_t capacity) {
-  if (out == NULL || capacity == 0U) {
-    return 0U;
-  }
-  out[0] = '\0';
-  if (ctx == NULL) {
-    return 0U;
-  }
-  const motor_control_entry_t *entry = NULL;
-  for (size_t i = 0U; i < ctx->entry_count; ++i) {
-    if (ctx->entries[i].used && ctx->entries[i].motor_id == motor_id) {
-      entry = &ctx->entries[i];
-      break;
-    }
-  }
-  if (entry == NULL || entry->profile != NULL) {
-    return 0U;
-  }
-  if (!entry->identity_read_done) {
-    return diag_copy_str(out, capacity, "?sdo:pending");
-  }
-  if (entry->identity_read_overflow) {
-    return diag_copy_str(out, capacity, "?sdo:overflow");
-  }
-  if (entry->identity_read_result != MOTOR_PROTOCOL_CONFIG_OK) {
-    if (entry->identity_read_result == MOTOR_PROTOCOL_CONFIG_TIMEOUT) {
-      return diag_copy_str(out, capacity, "?sdo:timeout");
-    }
-    size_t pos = diag_copy_str(out, capacity, "?sdo:err_");
-    uint16_t code = entry->identity_read_result;
-    char digits[6];
-    size_t d = 0U;
-    do {
-      digits[d++] = (char)('0' + (code % 10U));
-      code /= 10U;
-    } while (code > 0U && d < sizeof(digits));
-    while (d > 0U && pos + 1U < capacity) {
-      out[pos++] = digits[--d];
-    }
-    out[pos] = '\0';
-    return pos;
-  }
-  size_t raw_len = entry->identity_size;
-  if (raw_len > MOTOR_CONTROL_IDENTITY_CAPACITY) {
-    raw_len = MOTOR_CONTROL_IDENTITY_CAPACITY;
-  }
-  while (raw_len > 0U && entry->identity[raw_len - 1U] == '\0') {
-    --raw_len;
-  }
-  if (raw_len == 0U) {
-    return diag_copy_str(out, capacity, "?id:<empty>");
-  }
-  size_t pos = diag_copy_str(out, capacity, "?id:");
-  for (size_t i = 0U; i < raw_len && pos + 1U < capacity; ++i) {
-    const uint8_t b = entry->identity[i];
-    out[pos++] = (b >= 0x20U && b <= 0x7EU) ? (char)b : '.';
-  }
-  out[pos] = '\0';
-  return pos;
-}
-
-bool motor_control_is_identity_unresolved(const motor_control_context_t *ctx,
-    uint16_t motor_id) {
-  if (ctx == NULL) {
-    return false;
-  }
-  for (size_t i = 0U; i < ctx->entry_count; ++i) {
-    const motor_control_entry_t *entry = &ctx->entries[i];
-    if (entry->used && entry->motor_id == motor_id) {
-      return entry->online && entry->profile == NULL &&
-             entry->identity_read_done && !entry->tx_active &&
-             (entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_DISCOVERED ||
-              entry->lifecycle == MOTOR_CONTROL_LIFECYCLE_IDENTIFYING);
-    }
-  }
-  return false;
-}
-
-size_t motor_control_drain_events(motor_control_context_t *ctx,
-    motor_control_event_t *out, size_t capacity) {
-  if (ctx == NULL || out == NULL || capacity == 0U) {
-    return 0U;
-  }
-  const size_t count = ctx->event_count < capacity ? ctx->event_count : capacity;
-  memcpy(out, ctx->events, count * sizeof(ctx->events[0]));
-  const size_t remainder = ctx->event_count - count;
-  if (remainder > 0U) {
-    memmove(&ctx->events[0], &ctx->events[count],
-        remainder * sizeof(ctx->events[0]));
-  }
-  ctx->event_count = remainder;
-  return count;
-}

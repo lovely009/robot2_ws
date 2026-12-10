@@ -58,7 +58,7 @@ def measurements():
     types = ('MotorCommandArray', 'MotorMotionStateArray', 'MotorSystemState',
              'MotorDeviceInfo', 'MotorEvent', 'ConfigRequest')
     values = {name: len(serialize_message(maximum_message(
-        get_message('can_bridge_msgs/msg/' + name)))) for name in types}
+        get_message('firmware_msgs/msg/' + name)))) for name in types}
     for name in ('Imu', 'Temperature'):
         values[name] = len(serialize_message(maximum_message(
             get_message('sensor_msgs/msg/' + name))))

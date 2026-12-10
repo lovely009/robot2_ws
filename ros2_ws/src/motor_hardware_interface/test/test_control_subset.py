@@ -12,8 +12,15 @@ def test_spatial_subset_preserves_parameters_and_rejects_split_group(tmp_path):
     for ids in ('4', '5'):
         with pytest.raises(ValueError):
             materialize_control_subset(str(driver), ids, tmp_path)
+    disabled_doc = yaml.safe_load(driver.read_text())
+    disabled_doc['motor_hardware']['disabled_groups'] = ['waist']
+    for rel_key in ('motor_specs_file', 'transmissions_file', 'coupled_limits_file'):
+        if disabled_doc['motor_hardware'].get(rel_key):
+            disabled_doc['motor_hardware'][rel_key] = str((driver.parent / disabled_doc['motor_hardware'][rel_key]).resolve())
+    disabled_driver = tmp_path / 'disabled_driver.yaml'
+    disabled_driver.write_text(yaml.safe_dump(disabled_doc))
     with pytest.raises(ValueError, match='关闭'):
-        materialize_control_subset(str(driver), '2,3', tmp_path)
+        materialize_control_subset(str(disabled_driver), '2,3', tmp_path / 'disabled_out')
     subset = Model.load(materialize_control_subset(str(driver), '4,5', tmp_path))
     assert subset.actuator_ids == {'motor_04': 4, 'motor_05': 5}
     group = subset.groups[0]

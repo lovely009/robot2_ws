@@ -10,7 +10,6 @@
 
 #include "motor_control_internal.h"
 #include "motor_control_profile.h"
-#include "config_transaction.hpp"
 
 // ---------------------------------------------------------------------------
 // 助手
@@ -317,7 +316,7 @@ static void bring_vaxor_to_ready(motor_control_context_t *ctx, uint16_t motor_id
 
 // 设备六个管理对象的顺序（与 adapter 的 REFRESH 阶段同序）。
 static const uint16_t kDevIndex[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {
-  0x607DU, 0x607DU, 0x6080U, 0x2538U, 0x2650U, 0x2541U, 0x2546U, 0x2530U, 0x2544U, 0x2545U};
+  0x607DU, 0x607DU, 0x6080U, 0x2538U, 0x2650U, 0x2541U, 0x2546U, 0x2530U, 0x2544U, 0x2545U, 0x2542U, 0x2543U};
 // 子索引与 adapter 的 REFRESH 阶段表一致；安全槽为 0x2650:00，
 // :01/:02 返回 ABORT 0x06090011。
 static const uint8_t kDevSub[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {1U, 2U, 0U,
@@ -624,7 +623,7 @@ static motor_control_stored_params_t make_device_record(
 // v3 末两槽：保护开关 0（保护开）、方向 0（CW）——出厂默认。非 const：
 // 安全槽用例需要临时改一台的期望值再还原。
 static uint32_t kR58Raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {
-  0xFFFF8000U, 32768U, 3030U, kR58PeakMa, 0U, 0U};
+  0xFFFF8000U, 32768U, 3030U, kR58PeakMa, 0U, 0U, 300U, 0U, 2500U, 500U, 314U, 314U};
 // 关节侧 N·m/A（限值口径）。
 #define kR58LimitNmPerAmp (45.0f / 10.8f)
 
@@ -659,8 +658,17 @@ static void bring_cerb_to_bound(motor_control_context_t *ctx, uint16_t motor_id,
   (void)flush_tx(ctx, drain, MOTOR_CONTROL_MAX_TX_PENDING);
   motor_control_set_agent_connected(ctx, true, tick);
   assert(motor_control_set_authorization(ctx, true, tick));
-  motor_control_find_entry(ctx, motor_id)->dev_raw_present |= (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
-  motor_control_find_entry(ctx, motor_id)->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+  auto *ent = motor_control_find_entry(ctx, motor_id);
+  ent->dev_raw_present |= (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+  ent->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+  ent->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000;
+  ent->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500;
+  ent->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250;
+  ent->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000;
   enable_test_motor(ctx, motor_id, tick + 2U);
 }
 
@@ -1163,24 +1171,35 @@ static void test_identity_read_binds_and_unknown_stays_unbound() {
   assert(ev.reason == MOTOR_CONTROL_FAULT_PROFILE_UNAVAILABLE);
 }
 
-// 身份串比较规则：尾随 NUL/空白剪掉后整串精确匹配，不做前缀/模糊匹配。
+// 身份串比较规则：尾随 NUL/空白剪掉后按前缀匹配（兼容同型号后缀变体如 R48LITE_V2_AS），
+// 截断串、大小写不符、跨版本与跨协议均不命中。
 static void test_identity_string_match_is_exact() {
   const motor_protocol_adapter_t *cerb = &motor_protocol_cerb_adapter;
   const uint8_t exact[] = {'R', '4', '8', 'L', 'I', 'T', 'E', '_', 'V', '2'};
-  assert(motor_control_profile_by_identity(cerb, exact, sizeof(exact)) != NULL);
+  const motor_protocol_model_profile_t *r48 =
+      motor_control_profile_by_identity(cerb, exact, sizeof(exact));
+  assert(r48 != NULL && strcmp(r48->model_name, "cerb_r48_101") == 0);
   // 尾随填充（SDO 按对象声明长度回传常见形态）不影响判定。
   const uint8_t padded[] = {'R', '4', '8', 'L', 'I', 'T', 'E', '_',
                             'V', '2', 0, 0, 32};
-  assert(motor_control_profile_by_identity(cerb, padded, sizeof(padded)) != NULL);
-  // 前缀、大小写与多一字符都不许命中。
+  assert(motor_control_profile_by_identity(cerb, padded, sizeof(padded)) == r48);
+  // 同型号前缀带后缀变体（如实机 R48LITE_V2_AS / R58LITE_V2_AS）自动命中对应型号。
+  const uint8_t r48_as[] = {'R', '4', '8', 'L', 'I', 'T', 'E', '_',
+                            'V', '2', '_', 'A', 'S'};
+  assert(motor_control_profile_by_identity(cerb, r48_as, sizeof(r48_as)) == r48);
+  const uint8_t r58_as[] = {'R', '5', '8', 'L', 'I', 'T', 'E', '_',
+                            'V', '2', '_', 'A', 'S'};
+  const motor_protocol_model_profile_t *r58 =
+      motor_control_profile_by_identity(cerb, r58_as, sizeof(r58_as));
+  assert(r58 != NULL && strcmp(r58->model_name, "cerb_r58_101") == 0);
+  // 截断前缀、大小写不符与不同主版本仍不许命中。
   const uint8_t prefix[] = {'R', '4', '8'};
   assert(motor_control_profile_by_identity(cerb, prefix, sizeof(prefix)) == NULL);
   const uint8_t lower[] = {'r', '4', '8', 'l', 'i', 't', 'e', '_',
                            'v', '2'};
   assert(motor_control_profile_by_identity(cerb, lower, sizeof(lower)) == NULL);
-  const uint8_t longer[] = {'R', '4', '8', 'L', 'I', 'T', 'E', '_',
-                            'V', '2', 'X'};
-  assert(motor_control_profile_by_identity(cerb, longer, sizeof(longer)) == NULL);
+  const uint8_t v1[] = {'R', '4', '8', 'L', 'I', 'T', 'E', '_', 'V', '1'};
+  assert(motor_control_profile_by_identity(cerb, v1, sizeof(v1)) == NULL);
   // 协议不符不得命中（同一身份串拿去 vaxor 上查）。
   assert(motor_control_profile_by_identity(&motor_protocol_vaxor_adapter, exact,
       sizeof(exact)) == NULL);
@@ -1764,7 +1783,8 @@ static void test_cerb_enable_settle_gate() {
   assert(frames[0].can_id == 0x110U + 7U); // CERB 使能帧
   assert(frames[0].data[0] == 0xccU);      // 使能位
 
-  // 整定期内的后续快照也不得产生 MIT 帧。
+  // 整定期内的后续快照继续发对齐当前实测角的零增益 0xCC（kp=kd=tau_ff=0），
+  // 状态仍保持 READY_DISABLED，不得提前进入 ACTIVE。
   // （各步喂 20ms 间隔心跳帧：CERB SYNC 上报帧承担总线检测，静默 100ms 即离线。）
   motor_control_command_snapshot_t s2 = make_snapshot(2, 150);
   snapshot_add(&s2, 7, 0.1f, 0.0f, 0.0f);
@@ -1772,7 +1792,12 @@ static void test_cerb_enable_settle_gate() {
   motor_protocol_raw_frame_t hb1 = cerb_feedback(7, 158);
   motor_control_on_raw_frame(&ctx, &hb1);
   motor_control_service(&ctx, 170);
-  assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0);
+  assert(entry_of(&ctx, 7)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+  n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+  assert(n == 1U && frames[0].can_id == 0x110U + 7U && frames[0].data[0] == 0xccU);
+  const uint32_t kp_raw = ((uint32_t)(frames[0].data[4] & 0x0FU) << 8U) | frames[0].data[5];
+  const uint32_t kd_raw = ((uint32_t)frames[0].data[6] << 4U) | (frames[0].data[7] >> 4U);
+  assert(kp_raw == 0U && kd_raw == 0U);
 
   motor_control_command_snapshot_t s3 = make_snapshot(3, 180);
   snapshot_add(&s3, 7, 0.1f, 0.0f, 0.0f);
@@ -1780,7 +1805,8 @@ static void test_cerb_enable_settle_gate() {
   motor_protocol_raw_frame_t hb2 = cerb_feedback(7, 188);
   motor_control_on_raw_frame(&ctx, &hb2);
   motor_control_service(&ctx, 190); // 整定 60ms，仍在窗内
-  assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0);
+  assert(entry_of(&ctx, 7)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+  (void)flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
 
   motor_control_command_snapshot_t s4 = make_snapshot(4, 220);
   snapshot_add(&s4, 7, 0.1f, 0.0f, 0.0f);
@@ -1788,7 +1814,7 @@ static void test_cerb_enable_settle_gate() {
   motor_protocol_raw_frame_t hb3 = cerb_feedback(7, 228);
   motor_control_on_raw_frame(&ctx, &hb3);
   motor_control_service(&ctx, 235); // 整定 105ms ≥ 100ms → 到期
-  assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0);
+  (void)flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
 
   // 整定到期后的下一个边界 → MIT + ACTIVE。
   motor_control_command_snapshot_t s5 = make_snapshot(5, 245);
@@ -1932,33 +1958,22 @@ static void test_vaxor_mode_transaction_gates_motion() {
   mode.mode = MOTOR_PROTOCOL_MODE_MIT;
   assert(motor_control_submit_config(&ctx, &mode, 150));
 
-  // 边界 1：事务进行中 → 只有 P2 control(run=0) 阶段帧，无 MIT。
+  // 边界 1：单阶段 SET_MODE 仅发 P2 control(run=0) 并立刻收敛 UNCONFIRMED（禁止通过 P2 发 run=1）。
   motor_control_command_snapshot_t s2 = make_snapshot(2, 152);
   snapshot_add(&s2, 5, 0.1f, 0.0f, 0.0f);
   assert(motor_control_apply_command_snapshot(&ctx, &s2, 155));
-  motor_control_service(&ctx, 160); // 阶段 0 发出并推进
+  motor_control_service(&ctx, 160); // 阶段 0 发出并收尾
   size_t n1 = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
   assert(n1 == 1);
   assert(frames[0].can_id == motor_protocol_vaxor_control_id(5));
   assert(frames[0].size == 8U);
   assert(frames[0].tx_class == MOTOR_PROTOCOL_TX_CLASS_P2);
   assert(frames[0].data[0] == 0U); // run=false
-
-  // 边界 2：事务仍在 → 无 MIT；阶段 1 发出后事务完成。
-  motor_control_command_snapshot_t s3 = make_snapshot(3, 162);
-  snapshot_add(&s3, 5, 0.1f, 0.0f, 0.0f);
-  assert(motor_control_apply_command_snapshot(&ctx, &s3, 165));
-  motor_control_service(&ctx, 170);
-  size_t n2 = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
-  assert(n2 == 1);
-  assert(frames[0].data[0] == 1U); // run=true
   // vaxor 模式切换无厂家确认对象（config_verify_required）→ 收敛 UNCONFIRMED
   // 而非 OK（ARD §20.5 / 禁止项 9：不谎报"已确认"）。
   assert(has_result_event(&ctx, 7U, MOTOR_PROTOCOL_CONFIG_UNCONFIRMED));
 
-  // 边界 3：事务完成 → 先发使能帧重走使能序列，再发 MIT（事务以 stop/start
-  // 驱动过厂家使能序列，内核不复用事务前的 motion_enabled——若事务异常停在
-  // stop 态，内核误认为已使能会让电机哑掉；强制重使能对两种结局都安全）。
+  // 边界 2：事务完成 → 先发使能帧重走使能序列，再发 MIT。
   motor_control_command_snapshot_t s4 = make_snapshot(4, 172);
   snapshot_add(&s4, 5, 0.1f, 0.0f, 0.0f);
   assert(motor_control_apply_command_snapshot(&ctx, &s4, 175));
@@ -3280,6 +3295,10 @@ static void test_cerb_refresh_params_transaction() {
   r = sdo_read(0, 0x2544, 2500, t + 1); motor_control_on_raw_frame(&ctx, &r);
   t += 10; motor_control_service(&ctx, t);
   r = sdo_read(0, 0x2545, 500, t + 1); motor_control_on_raw_frame(&ctx, &r);
+  t += 10; motor_control_service(&ctx, t);
+  r = sdo_read(0, 0x2542, 314, t + 1); motor_control_on_raw_frame(&ctx, &r);
+  t += 10; motor_control_service(&ctx, t);
+  r = sdo_read(0, 0x2543, 314, t + 1); motor_control_on_raw_frame(&ctx, &r);
   assert(has_result_event(&ctx, 41U, MOTOR_PROTOCOL_CONFIG_OK));
   const motor_control_param_view_t *v = view_of(&ctx, 7);
   assert(v->limits_valid);
@@ -3476,6 +3495,10 @@ static void test_stored_apply_does_not_override_refreshed_shadow() {
   auto f9 = sdo(0, 0x2544, 2500, t + 1); motor_control_on_raw_frame(&ctx, &f9);
   t += 10; motor_control_service(&ctx, t);
   auto f10 = sdo(0, 0x2545, 500, t + 1); motor_control_on_raw_frame(&ctx, &f10);
+  t += 10; motor_control_service(&ctx, t);
+  auto f11 = sdo(0, 0x2542, 314, t + 1); motor_control_on_raw_frame(&ctx, &f11);
+  t += 10; motor_control_service(&ctx, t);
+  auto f12 = sdo(0, 0x2543, 314, t + 1); motor_control_on_raw_frame(&ctx, &f12);
   assert(has_result_event(&ctx, 51U, MOTOR_PROTOCOL_CONFIG_OK));
 
   // 回读之后：来源转为设备，记录不得再覆盖影子（设备为准）。
@@ -3777,7 +3800,7 @@ static void test_device_param_mismatch_reports_without_gate() {
   motor_control_stored_params_t rec = make_device_record(7, kR58Raw, 0x0FU);
   motor_control_apply_stored_params(&ctx, &rec, 1, 110);
   const uint32_t device_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {
-    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U};
+    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U, 300U, 7U, 2500U, 500U, 314U, 314U};
   (void)feed_device_params(&ctx, 7, device_raw, 120, false);
 
   const motor_control_entry_t *e = entry_of(&ctx, 7);
@@ -4044,7 +4067,7 @@ static void test_device_param_runtime_mismatch_reports_only() {
   refresh.kind = MOTOR_PROTOCOL_CONFIG_REFRESH_PARAMS;
   assert(motor_control_submit_config(&ctx, &refresh, 320));
   const uint32_t bad_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {
-    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U};
+    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U, 300U, 7U, 2500U, 500U, 314U, 314U};
   bool saw_p0 = false;
   (void)feed_device_params(&ctx, 7, bad_raw, 321, true, &saw_p0);
 
@@ -4069,7 +4092,8 @@ static void test_device_param_partial_record_compare() {
   const uint32_t device_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {1024U, 2048U,
                                                                 100U,
                                                                 kR58PeakMa,
-                                                                0U, 0U};
+                                                                0U, 0U, 300U, 7U,
+                                                                2500U, 500U, 314U, 314U};
   (void)feed_device_params(&ctx, 7, device_raw, 120, false);
   const motor_control_entry_t *e = entry_of(&ctx, 7);
   assert(e->dev_init == MOTOR_CONTROL_DEV_INIT_OK);
@@ -4086,7 +4110,8 @@ static void test_device_param_partial_record_compare() {
   motor_control_apply_stored_params(&ctx2, &rec2, 1, 110);
   const uint32_t bad_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {1024U, 2048U,
                                                              100U, 13300U, 0U,
-                                                             0U};
+                                                             0U, 300U, 9U, 2500U,
+                                                             500U, 314U, 314U};
   (void)feed_device_params(&ctx2, 9, bad_raw, 120, false);
   assert(entry_of(&ctx2, 9)->dev_init == MOTOR_CONTROL_DEV_INIT_MISMATCH);
 }
@@ -4109,7 +4134,7 @@ static void test_device_param_view_exposes_record() {
 
   // 回读成功后：设备端原值就位，记录仍保留（比对依据）。
   const uint32_t device_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT] = {
-    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U};
+    0xFFFF8000U, 32768U, 3030U, 13300U, 0U, 0U, 300U, 7U, 2500U, 500U, 314U, 314U};
   (void)feed_device_params(&ctx, 7, device_raw, 120, false);
   v = view_of(&ctx, 7);
   assert(v->dev_raw_present == MOTOR_CONTROL_DEV_RAW_ALL);
@@ -4248,6 +4273,10 @@ static void test_device_param_four_reads_per_motor() {
         slot = 8U;
       } else if (index == 0x2545U) {
         slot = 9U;
+      } else if (index == 0x2542U) {
+        slot = 10U;
+      } else if (index == 0x2543U) {
+        slot = 11U;
       }
       if (read_seen[node - 1U] == 0U) {
         // 该台的第一条读请求必须是归一保护写的读回核验（0x2650:00）。
@@ -4264,7 +4293,8 @@ static void test_device_param_four_reads_per_motor() {
       motor_protocol_raw_frame_t ack =
           sdo_read_ack(node, (uint8_t)slot,
               slot == 6U ? 300U : slot == 7U ? node :
-              slot == 8U ? 2500U : slot == 9U ? 500U : kR58Raw[slot], t + 1U);
+              slot == 8U ? 2500U : slot == 9U ? 500U :
+              (slot == 10U || slot == 11U) ? 314U : kR58Raw[slot], t + 1U);
       motor_control_on_raw_frame(&ctx, &ack);
     }
     // 一问一答：同一总线上不允许出现两条同时在飞的 SDO 请求。
@@ -4387,11 +4417,14 @@ static void test_clear_fault_protocol_capability() {
   motor_protocol_config_request_t request = {};
   request.motor_id = 1U;
   request.kind = MOTOR_PROTOCOL_CONFIG_CLEAR_FAULT;
-  assert(adapter->config_stage_count(cerb, &request) == 1U);
+  assert(adapter->config_stage_count(cerb, &request) == 2U);
 
   motor_protocol_config_stage_info_t info = {};
   assert(adapter->config_stage_info(0U, cerb, &request, &info));
   assert(!info.waits_response); // 设备不对清错帧应答：发完即推进
+  assert(!info.param_raw_valid);
+  assert(adapter->config_stage_info(1U, cerb, &request, &info));
+  assert(!info.waits_response);
   assert(!info.param_raw_valid);
 
   motor_protocol_tx_frame_t frame = {};
@@ -4402,6 +4435,10 @@ static void test_clear_fault_protocol_capability() {
   assert((frame.data[0] & 0x20U) != 0U);
   assert((frame.data[0] & 0x80U) == 0U);
   assert((frame.data[0] & 0x1EU) == 0x0CU);
+  motor_protocol_tx_frame_t reset_frame = {};
+  assert(adapter->config_encode_stage(1U, cerb, 3U, 0U, &request, &reset_frame));
+  assert(reset_frame.size == 12U);
+  assert(reset_frame.data[0] == 0x0CU);
 
   // Vaxor 的控制帧没有清错位（Data0=运行/停止、Data1=设零点、Data2=模式），
   // 故 0 阶段——内核统一回 UNSUPPORTED，不猜厂家字节。
@@ -4817,6 +4854,64 @@ static void test_hold_step_linear_interpolation() {
   assert(fabsf(entry_of(&ctx, 5)->interp_velocity_rad_s - 0.8f) < 1e-5f);
 }
 
+// 200Hz → 500Hz 线性插帧：5ms 快照在 2ms 边界下平滑过渡，2~25ms 抖动自适应，>25ms 回落 20ms。
+static void test_hold_step_200hz_to_500hz_interpolation() {
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  bring_vaxor_to_ready(&ctx, 5, "vaxor_2550", 100);
+
+  // 第 1 帧直接到位
+  motor_control_command_snapshot_t s1 = make_snapshot(1U, 100U);
+  snapshot_add(&s1, 5, 0.0f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s1, 100U));
+  (void)count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1);
+
+  // 第 2 帧 5ms 后到达，span 应直接采纳 5ms，起点为 0.0
+  feed_vaxor_heartbeat(&ctx, 5, 5, 105U);
+  motor_control_command_snapshot_t s2 = make_snapshot(2U, 105U);
+  snapshot_add(&s2, 5, 0.5f, 1.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s2, 105U));
+  assert(entry_of(&ctx, 5)->target_span_ms == 5U);
+  assert(fabsf(entry_of(&ctx, 5)->interp_position_rad - 0.0f) < 1e-5f);
+  (void)count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1);
+
+  // +2ms (alpha=0.4), +4ms (alpha=0.8), +6ms (钳位到终点)
+  feed_vaxor_heartbeat(&ctx, 5, 5, 107U);
+  motor_control_hold_step(&ctx, 107U);
+  assert(fabsf(entry_of(&ctx, 5)->interp_position_rad - 0.2f) < 1e-5f);
+  assert(fabsf(entry_of(&ctx, 5)->interp_velocity_rad_s - 0.4f) < 1e-5f);
+
+  feed_vaxor_heartbeat(&ctx, 5, 5, 109U);
+  motor_control_hold_step(&ctx, 109U);
+  assert(fabsf(entry_of(&ctx, 5)->interp_position_rad - 0.4f) < 1e-5f);
+  assert(fabsf(entry_of(&ctx, 5)->interp_velocity_rad_s - 0.8f) < 1e-5f);
+
+  feed_vaxor_heartbeat(&ctx, 5, 5, 111U);
+  motor_control_hold_step(&ctx, 111U);
+  assert(fabsf(entry_of(&ctx, 5)->interp_position_rad - 0.5f) < 1e-5f);
+  assert(fabsf(entry_of(&ctx, 5)->interp_velocity_rad_s - 1.0f) < 1e-5f);
+  (void)count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1);
+
+  // 抖动 3ms 间隔 (112U -> 115U) 应被采纳为 3ms，不回退 20ms
+  feed_vaxor_heartbeat(&ctx, 5, 5, 112U);
+  motor_control_command_snapshot_t s3 = make_snapshot(3U, 112U);
+  snapshot_add(&s3, 5, 0.5f, 1.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s3, 112U));
+  feed_vaxor_heartbeat(&ctx, 5, 5, 115U);
+  motor_control_command_snapshot_t s4 = make_snapshot(4U, 115U);
+  snapshot_add(&s4, 5, 0.8f, 0.4f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s4, 115U));
+  assert(entry_of(&ctx, 5)->target_span_ms == 3U);
+  (void)count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1);
+
+  // 长间隔 40ms (>25ms) 安全回落至 20ms
+  feed_vaxor_heartbeat(&ctx, 5, 5, 155U);
+  motor_control_command_snapshot_t s5 = make_snapshot(5U, 155U);
+  snapshot_add(&s5, 5, 0.9f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s5, 155U));
+  assert(entry_of(&ctx, 5)->target_span_ms == 20U);
+}
+
 static void test_control_state_projection_is_authoritative_without_motion() {
   motor_control_context_t ctx;
   motor_control_init(&ctx, g_adapters, 2);
@@ -4915,7 +5010,7 @@ static void test_aged_motion_feedback_soft_stops_and_requires_explicit_enable() 
   snapshot_add(&s, 7, 0.4f, 0.0f, 0.0f);
   assert(motor_control_apply_command_snapshot(&ctx, &s, 160U));
   motor_control_service(&ctx, 170U);
-  assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0);
+  assert(entry_of(&ctx, 7)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
 
   fresh = cerb_feedback(7, 188U);
   motor_control_on_raw_frame(&ctx, &fresh);
@@ -4923,7 +5018,7 @@ static void test_aged_motion_feedback_soft_stops_and_requires_explicit_enable() 
   snapshot_add(&s, 7, 0.4f, 0.0f, 0.0f);
   assert(motor_control_apply_command_snapshot(&ctx, &s, 185U));
   motor_control_service(&ctx, 190U);
-  assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0);
+  assert(entry_of(&ctx, 7)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
 
   fresh = cerb_feedback(7, 228U);
   motor_control_on_raw_frame(&ctx, &fresh);
@@ -5023,18 +5118,9 @@ static void test_set_zero_waits_for_device_ack_and_invalidates_old_feedback() {
   (void)motor_control_take_tx_cancellations(&ctx);
   motor_protocol_config_request_t zero{};
   zero.request_id = 301; zero.motor_id = 7; zero.kind = MOTOR_PROTOCOL_CONFIG_SET_ZERO;
-  config_transaction::Coordinator coordinator;
-  config_transaction::Request wire{};
-  wire.session_id = 9; wire.request_id = 1; wire.command = 3; wire.motor_id = 7;
-  wire.valid_until_tick_ms = 1000;
-  const int slot = coordinator.begin(wire, 9, 110);
-  assert(slot >= 0 && coordinator.track(slot, zero.request_id, 7));
-  coordinator.submitted(slot, 1, 0);
   assert(motor_control_submit_config(&ctx, &zero, 110));
   assert(motor_control_take_tx_cancellations(&ctx) == 0); // 不得取消已排队的安全 P0。
   assert(motor_control_take_zero_tx_cancellations(&ctx) == 1);
-  assert(coordinator.begin(wire, 9, 111) < 0); // 同一请求不再次提交设备。
-  assert(coordinator.pending_device_command(3, 7));
   assert(!has_result_event(&ctx, 301, MOTOR_PROTOCOL_CONFIG_OK));
   motor_control_service(&ctx, 111);
   motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
@@ -5055,16 +5141,7 @@ static void test_set_zero_waits_for_device_ack_and_invalidates_old_feedback() {
   motor_control_on_raw_frame(&ctx, &old_feedback);
   auto ack = sdo_write_ack(7, 0x2531, 0, 113);
   motor_control_on_raw_frame(&ctx, &ack);
-  assert(coordinator.pending_device_command(3, 7)); // ACK 尚未回告桥时仍挡住新启用。
-  motor_control_event_t events[64];
-  const size_t count = motor_control_drain_events(&ctx, events, 64);
-  for (size_t i = 0; i < count; ++i) {
-    const auto &event = events[i];
-    if (event.type == MOTOR_CONTROL_EVENT_CONFIG_RESULT)
-      coordinator.on_result(event.request_id, event.reason == MOTOR_PROTOCOL_CONFIG_OK, event.reason, event.motor_id);
-  }
-  assert(coordinator.result(slot)->status == config_transaction::kSucceeded);
-  assert(!coordinator.pending_device_command(3, 7));
+  assert(has_result_event(&ctx, 301, MOTOR_PROTOCOL_CONFIG_OK));
   const auto &entry = ctx.entries[0];
   assert(!entry.tx_active && !entry.has_measured && !entry.has_target && !entry.fresh_target_pending);
   assert(!entry.policy_enable && !entry.motion_enabled && !entry.motion_authorized);
@@ -5221,7 +5298,10 @@ static void test_driver_direction_and_save_require_idle_and_block_enable() {
         motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
         unsigned saves = 0U;
         uint8_t save_codes = 0U;
-        for (unsigned tick = 112; tick < 120; ++tick) {
+        const unsigned ticks[] = {112U, 612U, 1112U, 1612U};
+        for (unsigned tick : ticks) {
+          motor_protocol_raw_frame_t fb = cerb_feedback(7, tick);
+          motor_control_on_raw_frame(&ctx, &fb);
           motor_control_config_step(&ctx, tick);
           const size_t n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
           for (size_t i = 0; i < n; ++i) {
@@ -5239,21 +5319,34 @@ static void test_driver_direction_and_save_require_idle_and_block_enable() {
   }
 }
 
-// 厂家准入按内置实例地址判断；副本不能继承 CERB 的额外门禁。
+// 厂家准入按适配器能力标志（MOTOR_PROTOCOL_ADAPTER_CAP_SCALE_GATED_MOTION）判断，
+// 不依赖指针身份；移除该能力位的副本不再继承 CERB 标度门禁。
 static void test_vendor_admission_preserves_pointer_identity() {
-  const motor_protocol_adapter_t cerb_copy = motor_protocol_cerb_adapter;
+  motor_protocol_adapter_t cerb_uncapped = motor_protocol_cerb_adapter;
+  cerb_uncapped.adapter_caps &= ~(MOTOR_PROTOCOL_ADAPTER_CAP_SCALE_GATED_MOTION |
+                                  MOTOR_PROTOCOL_ADAPTER_CAP_DRIVER_CONFIG);
   const motor_protocol_adapter_t *adapters[] = {
       &motor_protocol_cerb_adapter, &motor_protocol_vaxor_adapter,
-      &g_mock_adapter, &cerb_copy, nullptr};
+      &g_mock_adapter, &cerb_uncapped, nullptr};
   assert(!motor_control_dev_params_allow_motion(nullptr));
   for (const auto *adapter : adapters) {
     for (unsigned state = 0; state < 3; ++state) {
       motor_control_entry_t entry{};
       entry.adapter = adapter;
       entry.dev_raw_present = state == 0 ? 0U :
-          (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
+          (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                     (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
       entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = state == 1 ? 0U : 300U;
-      const bool allowed = adapter != &motor_protocol_cerb_adapter || state == 2;
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000U;
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500U;
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250U;
+      entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000U;
+      const bool requires_scales = adapter != nullptr &&
+          (adapter->adapter_caps & MOTOR_PROTOCOL_ADAPTER_CAP_SCALE_GATED_MOTION) != 0U;
+      const bool allowed = !requires_scales || state == 2;
       assert(motor_control_dev_params_allow_motion(&entry) == allowed);
       motor_control_context_t ctx;
       motor_control_init(&ctx, g_adapters, 2);
@@ -5261,10 +5354,18 @@ static void test_vendor_admission_preserves_pointer_identity() {
       disable_for_zero(&ctx, 7);
       auto &bound = ctx.entries[0];
       bound.adapter = adapter;
-      // 夹具会补 T_MAX，必须在夹具之后覆盖，才真正验证缺位和零值。
+      // 夹具会补 5 标度，必须在夹具之后覆盖，才真正验证缺位和零值。
       bound.dev_raw_present = entry.dev_raw_present;
       bound.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] =
           entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX];
+      bound.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] =
+          entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX];
+      bound.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] =
+          entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX];
+      bound.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] =
+          entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX];
+      bound.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] =
+          entry.dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX];
       motor_protocol_config_request_t policy{};
       policy.request_id = 919; policy.motor_id = 7;
       policy.kind = MOTOR_PROTOCOL_CONFIG_SET_POLICY; policy.enable = true;
@@ -5380,6 +5481,165 @@ static double unpack_cerb_mit_pos(const uint8_t *data) {
   return ((double)raw / 65535.0 * 2.0 - 1.0) * 3.14;
 }
 
+static double unpack_cerb_mit_vel(const uint8_t *data) {
+  const uint16_t raw = (uint16_t)(((uint16_t)data[3] << 4U) | ((uint16_t)data[4] >> 4U));
+  return ((double)raw / 4095.0 * 2.0 - 1.0) * 3.14;
+}
+
+static double unpack_cerb_mit_kd(const uint8_t *data) {
+  const uint16_t raw = (uint16_t)(((uint16_t)data[6] << 4U) | ((uint16_t)data[7] >> 4U));
+  return (double)raw / 4095.0 * 500.0;
+}
+
+static motor_protocol_raw_frame_t cerb_feedback_vel(uint16_t node, uint32_t tick,
+    int16_t motor_rpm) {
+  motor_protocol_raw_frame_t f = cerb_feedback(node, tick);
+  f.data[2] = (uint8_t)(((uint16_t)motor_rpm >> 8U) & 0xFFU);
+  f.data[3] = (uint8_t)((uint16_t)motor_rpm & 0xFFU);
+  return f;
+}
+
+static void test_impedance_limit_deducts_damping_and_caps_kd() {
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  bring_cerb_to_ready(&ctx, 7, "cerb_r48_101", 100);
+  uint32_t t = 150U;
+  motor_protocol_raw_frame_t fb0 = cerb_feedback_vel(7, t, 0);
+  motor_control_on_raw_frame(&ctx, &fb0);
+  motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  motor_control_policy_snapshot_t pol = {};
+  pol.received_tick_ms = t;
+  pol.request_id = 712U;
+  pol.policy_generation = 2U;
+  pol.target_count = 1U;
+  pol.targets[0] = {7U, true, 30.0f, 1.0f, true, 2.0f};
+  assert(motor_control_apply_policy(&ctx, &pol, t));
+
+  motor_control_command_snapshot_t s0 = make_snapshot(1U, t + 1U);
+  snapshot_add(&s0, 7U, 0.2f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s0, t + 2U));
+  for (uint32_t dt = 20U; dt <= 120U; dt += 20U) {
+    motor_protocol_raw_frame_t fb_settle = cerb_feedback_vel(7, t + dt, 0);
+    motor_control_on_raw_frame(&ctx, &fb_settle);
+    motor_control_service(&ctx, t + dt);
+  }
+  t += 120U;
+  assert(!entry_of(&ctx, 7)->enable_pending);
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  auto run_vel = [&](uint32_t seq, int16_t rpm, double expected_dq, double expected_kd) {
+    t += 20U;
+    motor_protocol_raw_frame_t fb = cerb_feedback_vel(7, t, rpm);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_command_snapshot_t snap = make_snapshot(seq, t + 2U);
+    snapshot_add(&snap, 7U, 1.5f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, t + 5U));
+    while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+    t += 25U;
+    fb = cerb_feedback_vel(7, t, rpm);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_hold_step(&ctx, t);
+    const size_t n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+    bool found = false;
+    const double q_meas = (double)entry_of(&ctx, 7)->measured.position_rad;
+    for (size_t i = 0; i < n; ++i) {
+      if (frames[i].can_id == (0x110U | 7U) && frames[i].size == 12U) {
+        assert(fabs(unpack_cerb_mit_pos(frames[i].data) - (q_meas + expected_dq)) < 0.003);
+        assert(fabs(unpack_cerb_mit_kd(frames[i].data) - expected_kd) < 0.15);
+        found = true;
+      }
+    }
+    assert(found);
+    assert((entry_of(&ctx, 7)->limit_flags & MOTOR_PROTOCOL_LIMIT_SPRING) != 0U);
+  };
+
+  // -964 rpm ~= -1.0 rad/s (pushing away from target) -> tau_damp=+1.0 -> spring budget=1.0 Nm
+  run_vel(2U, -964, 1.0 / 30.0, 1.0);
+  // -3858 rpm ~= -4.0 rad/s (tau_damp=+4.0 > 2.0) -> 0 spring, kd capped to 2.0/4.0 = 0.5
+  run_vel(3U, -3858, 0.0, 0.5);
+  // +964 rpm ~= +1.0 rad/s (retreating towards target) -> spring budget stays 2.0 Nm, kd=1.0
+  run_vel(4U, 964, 2.0 / 30.0, 1.0);
+}
+
+static void test_spring_torque_limit_suppresses_pushing_velocity() {
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  bring_cerb_to_ready(&ctx, 7, "cerb_r48_101", 100);
+  uint32_t t = 150U;
+  motor_protocol_raw_frame_t fb0 = cerb_feedback(7, t);
+  motor_control_on_raw_frame(&ctx, &fb0);
+  motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  motor_control_policy_snapshot_t pol = {};
+  pol.received_tick_ms = t;
+  pol.request_id = 711U;
+  pol.policy_generation = 2U;
+  pol.target_count = 1U;
+  pol.targets[0] = {7U, true, 30.0f, 1.0f, true, 4.0f};
+  assert(motor_control_apply_policy(&ctx, &pol, t));
+
+  motor_control_command_snapshot_t s0 = make_snapshot(1U, t + 1U);
+  snapshot_add(&s0, 7U, 0.2f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s0, t + 2U));
+  for (uint32_t dt = 20U; dt <= 120U; dt += 20U) {
+    motor_protocol_raw_frame_t fb_settle = cerb_feedback(7, t + dt);
+    motor_control_on_raw_frame(&ctx, &fb_settle);
+    motor_control_service(&ctx, t + dt);
+  }
+  t += 120U;
+  assert(!entry_of(&ctx, 7)->enable_pending);
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  const float q_meas = (float)entry_of(&ctx, 7)->measured.position_rad;
+  const double expected_hi = (double)q_meas + 4.0 / 30.0;
+  const double expected_lo = (double)q_meas - 4.0 / 30.0;
+
+  auto run_case = [&](uint32_t seq, float pos, float vel, double expected_pos,
+                      double expected_vel, bool expect_clamp) {
+    t += 20U;
+    motor_protocol_raw_frame_t fb = cerb_feedback_vel(7, t, 0);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_command_snapshot_t snap = make_snapshot(seq, t + 2U);
+    snapshot_add(&snap, 7U, pos, vel, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, t + 5U));
+    while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+    t += 25U;
+    fb = cerb_feedback_vel(7, t, 0);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_hold_step(&ctx, t);
+    const size_t n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+    bool found = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (frames[i].can_id == (0x110U | 7U) && frames[i].size == 12U) {
+        assert(fabs(unpack_cerb_mit_pos(frames[i].data) - expected_pos) < 0.002);
+        assert(fabs(unpack_cerb_mit_vel(frames[i].data) - expected_vel) < 0.01);
+        found = true;
+      }
+    }
+    assert(found);
+    if (expect_clamp) {
+      assert((entry_of(&ctx, 7)->limit_flags & MOTOR_PROTOCOL_LIMIT_SPRING) != 0U);
+    } else {
+      assert((entry_of(&ctx, 7)->limit_flags & MOTOR_PROTOCOL_LIMIT_SPRING) == 0U);
+    }
+  };
+
+  // Case 1: positive clamp + pushing velocity (+2.0) -> velocity zeroed, internal target kept
+  run_case(2U, 1.5f, 2.0f, expected_hi, 0.0, true);
+  assert(fabsf(entry_of(&ctx, 7)->target_velocity_rad_s - 2.0f) < 1e-5f);
+  // Case 2: positive clamp + retreating velocity (-1.0) -> preserved
+  run_case(3U, 1.5f, -1.0f, expected_hi, -1.0, true);
+  // Case 3: negative clamp + pushing velocity (-2.0) -> velocity zeroed
+  run_case(4U, -1.5f, -2.0f, expected_lo, 0.0, true);
+  // Case 4: negative clamp + retreating velocity (+1.0) -> preserved
+  run_case(5U, -1.5f, 1.0f, expected_lo, 1.0, true);
+  // Case 5: inside linear window -> velocity preserved, flag cleared
+  run_case(6U, q_meas + 0.05f, 1.5f, (double)q_meas + 0.05, 1.5, false);
+}
+
 static void test_spring_torque_limit_directional_rebound_and_keep() {
   motor_control_context_t ctx;
   motor_control_init(&ctx, g_adapters, 2);
@@ -5467,16 +5727,16 @@ static void test_spring_torque_limit_directional_rebound_and_keep() {
   // 回弹不变性：内部 target_position_rad 保持 1.5f 不被改写
   assert(fabsf(entry_of(&ctx, 7)->target_position_rad - 1.5f) < 1e-5f);
 
-  // 负向超限验证：目标 -1.5 rad，同一 tau_ff=+6.0 Nm，负向预算 8 Nm
+  // 负向超限验证：目标 -1.5 rad，同一 tau_ff=+6.0 Nm，负向预算 8 Nm（静态零速）
   t += 20U;
-  fb = cerb_feedback(7, t);
+  fb = cerb_feedback_vel(7, t, 0);
   motor_control_on_raw_frame(&ctx, &fb);
   motor_control_command_snapshot_t s3 = make_snapshot(4U, t + 2U);
   snapshot_add(&s3, 7U, -1.5f, 0.0f, 6.0f);
   assert(motor_control_apply_command_snapshot(&ctx, &s3, t + 5U));
   while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
   t += 25U;
-  fb = cerb_feedback(7, t);
+  fb = cerb_feedback_vel(7, t, 0);
   motor_control_on_raw_frame(&ctx, &fb);
   motor_control_hold_step(&ctx, t);
   n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
@@ -6007,11 +6267,805 @@ static void test_enable_stagger_by_can_bus() {
   assert(count_motion_enabled(&wrap) == 4U);
 }
 
+static void test_save_device_flash_dwells_500ms_between_stages() {
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  bring_cerb_to_ready(&ctx, 7, "cerb_r58_101", 100);
+  disable_for_zero(&ctx, 7);
+  motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  motor_protocol_config_request_t save{};
+  save.request_id = 950U;
+  save.motor_id = 7U;
+  save.kind = MOTOR_PROTOCOL_CONFIG_SAVE_DEVICE_FLASH;
+  save.save_slots = MOTOR_PROTOCOL_PARAM_SAVE_SLOTS_MASK;
+  assert(motor_control_submit_config(&ctx, &save, 200U));
+
+  // t=200: stage 0 (code 1) sent; enters 500ms dwell.
+  motor_control_service(&ctx, 200U);
+  size_t n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+  assert(n == 1U && frames[0].can_id == 0x607U && frames[0].data[4] == 1U);
+  assert(entry_of(&ctx, 7)->tx_active);
+
+  // Optional 0x60 ACK during dwell must not terminate dwell early.
+  motor_protocol_raw_frame_t ack = sdo_write_ack(7U, 0x2539U, 0U, 210U);
+  motor_control_on_raw_frame(&ctx, &ack);
+  for (uint32_t t = 250U; t <= 650U; t += 50U) {
+    motor_protocol_raw_frame_t fb = cerb_feedback(7U, t);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_service(&ctx, t);
+  }
+  motor_control_service(&ctx, 699U);
+  assert(flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) == 0U);
+  assert(entry_of(&ctx, 7)->tx_active);
+
+  // t=700 (>=500ms): stage 1 (code 4) sent.
+  motor_control_service(&ctx, 700U);
+  n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+  assert(n == 1U && frames[0].can_id == 0x607U && frames[0].data[4] == 4U);
+
+  for (uint32_t t = 750U; t <= 1150U; t += 50U) {
+    motor_protocol_raw_frame_t fb = cerb_feedback(7U, t);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_service(&ctx, t);
+  }
+  // t=1200 (>=500ms): stage 2 (code 2) sent.
+  motor_control_service(&ctx, 1200U);
+  n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+  assert(n == 1U && frames[0].can_id == 0x607U && frames[0].data[4] == 2U);
+  assert(entry_of(&ctx, 7)->tx_active);
+
+  for (uint32_t t = 1250U; t <= 1650U; t += 50U) {
+    motor_protocol_raw_frame_t fb = cerb_feedback(7U, t);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_service(&ctx, t);
+  }
+  // t=1699: still dwelling after final save code.
+  motor_control_service(&ctx, 1699U);
+  assert(entry_of(&ctx, 7)->tx_active);
+
+  // t=1700: completes OK.
+  motor_control_service(&ctx, 1700U);
+  assert(!entry_of(&ctx, 7)->tx_active);
+  assert(has_result_event(&ctx, 950U, MOTOR_PROTOCOL_CONFIG_OK));
+}
+
+static void test_effective_profile_uses_device_p_max_and_v_max() {
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  bring_cerb_to_ready(&ctx, 7, "cerb_r58_101", 100);
+  auto *entry = &ctx.entries[0];
+  assert(entry->motor_id == 7U);
+  entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 628U; // 6.28 rad
+  entry->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 628U; // 6.28 rad/s
+  entry->dev_raw_present |= (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+      (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+
+  motor_protocol_tx_frame_t frames[MOTOR_CONTROL_MAX_TX_PENDING];
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+
+  motor_control_command_snapshot_t s = make_snapshot(1U, 120U);
+  snapshot_add(&s, 7U, 3.14f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s, 125U));
+  for (uint32_t t = 140U; t <= 260U; t += 20U) {
+    motor_protocol_raw_frame_t fb = cerb_feedback(7U, t);
+    motor_control_on_raw_frame(&ctx, &fb);
+    motor_control_service(&ctx, t);
+  }
+  while (flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING) > 0) {}
+  motor_control_command_snapshot_t s2 = make_snapshot(2U, 270U);
+  snapshot_add(&s2, 7U, 3.14f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &s2, 275U));
+  size_t n = flush_tx(&ctx, frames, MOTOR_CONTROL_MAX_TX_PENDING);
+  assert(n == 1U && frames[0].can_id == 0x117U);
+  const uint32_t pos_raw = ((uint32_t)frames[0].data[1] << 8U) | frames[0].data[2];
+  // 3.14 rad out of +/-6.28 rad -> ~0.75 * 65535 = 49151
+  assert(pos_raw >= 49140U && pos_raw <= 49160U);
+}
+
+static void test_bus_sync_mode() {
+  // 1) VAXOR-only registry: never needs 0x080 SYNC.
+  const motor_protocol_adapter_t *vaxor_only[1] = {&motor_protocol_vaxor_adapter};
+  motor_control_context_t vctx;
+  motor_control_init(&vctx, vaxor_only, 1);
+  assert(motor_control_bus_sync_mode(&vctx, 0, 100) == MOTOR_CONTROL_BUS_SYNC_NONE);
+
+  // 2) CERB-capable registry: empty bus starts IDLE.
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 100) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+
+  // Discover & bind motor 1 and 2 on bus 0, and motor 3 on bus 1 (disabled).
+  bring_cerb_to_bound(&ctx, 1, "cerb_r58_101", 100);
+  bring_cerb_to_bound(&ctx, 2, "cerb_r58_101", 100);
+
+  motor_protocol_raw_frame_t f3 = cerb_feedback(3, 100);
+  f3.bus_index = 1;
+  motor_control_on_raw_frame(&ctx, &f3);
+  size_t idx = 0;
+  assert(find_profile("cerb_r58_101", &idx));
+  const motor_protocol_model_profile_t *prof = motor_control_profile_at(idx);
+  feed_identity(&ctx, 3, prof->identity_string, 101);
+  motor_protocol_raw_frame_t f3b = cerb_feedback(3, 102);
+  f3b.bus_index = 1;
+  motor_control_on_raw_frame(&ctx, &f3b);
+  auto *ent3 = motor_control_find_entry(&ctx, 3);
+  ent3->dev_raw_present |= (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                                      (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                                      (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                                      (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                                      (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+  ent3->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_T_MAX] = 300;
+  ent3->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX] = 50000;
+  ent3->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX] = 500;
+  ent3->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_P_MAX] = 1250;
+  ent3->dev_raw[MOTOR_PROTOCOL_PARAM_SLOT_V_MAX] = 3000;
+  // Motor 3 stays disabled (policy_enable = false).
+  assert(motor_control_bus_sync_mode(&ctx, 0, 102) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+  assert(motor_control_bus_sync_mode(&ctx, 1, 102) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+
+  // Apply snapshot for motor 1 only -> bus 0 is PARTIAL (motor 2 has no target).
+  motor_control_command_snapshot_t snap1 = make_snapshot(1, 104);
+  snap1.target_count = 1;
+  snap1.targets[0].motor_id = 1;
+  assert(motor_control_apply_command_snapshot(&ctx, &snap1, 104));
+  assert(motor_control_bus_sync_mode(&ctx, 0, 104) == MOTOR_CONTROL_BUS_SYNC_PARTIAL);
+  assert(motor_control_bus_sync_mode(&ctx, 1, 104) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+
+  // Apply snapshot for both motor 1 & 2 on bus 0 -> during 100ms enable settle window,
+  // both are actively receiving control frames (0xCC), so bus 0 is NONE while bus 1 stays IDLE.
+  motor_control_command_snapshot_t snap12 = make_snapshot(2, 106);
+  snap12.target_count = 2;
+  snap12.targets[0].motor_id = 1;
+  snap12.targets[1].motor_id = 2;
+  assert(motor_control_apply_command_snapshot(&ctx, &snap12, 106));
+  assert(entry_of(&ctx, 1)->enable_pending && entry_of(&ctx, 2)->enable_pending);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 106) == MOTOR_CONTROL_BUS_SYNC_NONE);
+  assert(motor_control_bus_sync_mode(&ctx, 1, 106) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+
+  // Refresh feedback at t=115 and check age=20ms (t=135) vs age=21ms (t=136).
+  motor_protocol_raw_frame_t fb1 = cerb_feedback(1, 115);
+  motor_protocol_raw_frame_t fb2 = cerb_feedback(2, 115);
+  motor_control_on_raw_frame(&ctx, &fb1);
+  motor_control_on_raw_frame(&ctx, &fb2);
+  motor_control_command_snapshot_t snap_fresh = make_snapshot(3, 120);
+  snap_fresh.target_count = 2;
+  snap_fresh.targets[0].motor_id = 1;
+  snap_fresh.targets[1].motor_id = 2;
+  assert(motor_control_apply_command_snapshot(&ctx, &snap_fresh, 120));
+  assert(motor_control_bus_sync_mode(&ctx, 0, 135) == MOTOR_CONTROL_BUS_SYNC_NONE);  // age=20ms
+  assert(motor_control_bus_sync_mode(&ctx, 0, 136) == MOTOR_CONTROL_BUS_SYNC_PARTIAL); // age=21ms
+
+  // Fresh 0x300+node restores NONE.
+  fb1 = cerb_feedback(1, 136);
+  fb2 = cerb_feedback(2, 136);
+  motor_control_on_raw_frame(&ctx, &fb1);
+  motor_control_on_raw_frame(&ctx, &fb2);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 136) == MOTOR_CONTROL_BUS_SYNC_NONE);
+
+  // Advance past 100ms settle window (t=206) -> service clears enable_pending while
+  // lifecycle is still READY_DISABLED for 1ms before next control_boundary: stays NONE.
+  // Keep motor 3 on bus 1 alive so its offline timeout doesn't set require_new_snapshot.
+  f3b = cerb_feedback(3, 180);
+  f3b.bus_index = 1;
+  motor_control_on_raw_frame(&ctx, &f3b);
+  fb1 = cerb_feedback(1, 206);
+  fb2 = cerb_feedback(2, 206);
+  motor_control_on_raw_frame(&ctx, &fb1);
+  motor_control_on_raw_frame(&ctx, &fb2);
+  motor_control_command_snapshot_t snap_active = make_snapshot(4, 206);
+  snap_active.target_count = 2;
+  snap_active.targets[0].motor_id = 1;
+  snap_active.targets[1].motor_id = 2;
+  assert(motor_control_apply_command_snapshot(&ctx, &snap_active, 206));
+  motor_control_service(&ctx, 206);
+  assert(!entry_of(&ctx, 1)->enable_pending);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 206) == MOTOR_CONTROL_BUS_SYNC_NONE);
+
+  // Soft-stop motor 2 via absence in snapshot -> bus 0 switches to PARTIAL.
+  motor_control_command_snapshot_t snap_only1 = make_snapshot(5, 208);
+  snap_only1.target_count = 1;
+  snap_only1.targets[0].motor_id = 1;
+  assert(motor_control_apply_command_snapshot(&ctx, &snap_only1, 208));
+  assert(entry_of(&ctx, 2)->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 208) == MOTOR_CONTROL_BUS_SYNC_PARTIAL);
+
+  // Revoke motion -> bus 0 returns to IDLE.
+  motor_control_revoke_motion(&ctx, 210);
+  assert(motor_control_bus_sync_mode(&ctx, 0, 210) == MOTOR_CONTROL_BUS_SYNC_IDLE);
+}
+
+static void test_motor_core_audit_regressions() {
+  auto mut_entry_of = [](motor_control_context_t *ctx, uint16_t id) {
+    return const_cast<motor_control_entry_t *>(entry_of(ctx, id));
+  };
+  // 1) Finding #4: SET_T_MAX failure while OFFLINE must not overwrite OFFLINE
+  //    lifecycle with IDENTIFYING, while still clearing dev_raw_present/read state.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 7, "cerb_r58_101", 100);
+    auto *e = mut_entry_of(&ctx, 7);
+    e->dev_raw_present = MOTOR_CONTROL_DEV_RAW_ALL;
+    e->dev_read_done = true;
+    e->dev_read_attempts = 2U;
+    e->online = false;
+    e->lifecycle = MOTOR_CONTROL_LIFECYCLE_OFFLINE;
+    e->tx_active = true;
+    e->tx_kind = MOTOR_PROTOCOL_CONFIG_SET_T_MAX;
+    e->tx_request_id = 701U;
+    motor_control_finish_tx(&ctx, e, MOTOR_PROTOCOL_CONFIG_UNCONFIRMED, 200U);
+    assert(e->lifecycle == MOTOR_CONTROL_LIFECYCLE_OFFLINE);
+    assert(e->profile != nullptr);
+    assert(!e->dev_read_done);
+    assert(e->dev_read_attempts == 0U);
+    assert((e->dev_raw_present & (1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX)) == 0U);
+  }
+
+  // 2) Finding #8 & #7: motor_control_disable_mask uses apply_entry_disable,
+  //    and motor_control_clear_record_dirty clears record_dirty_slots.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 1, "cerb_r58_101", 100);
+    auto *e = mut_entry_of(&ctx, 1);
+    e->lifecycle = MOTOR_CONTROL_LIFECYCLE_ACTIVE;
+    e->policy_enable = true;
+    e->motion_authorized = true;
+    e->motion_enabled = true;
+    e->has_target = true;
+    e->record_dirty_slots = 0x000FU;
+    motor_control_disable_mask(&ctx, 1ULL, 150U);
+    assert(!e->policy_enable);
+    assert(!e->motion_authorized);
+    assert(!e->motion_enabled);
+    assert(!e->has_target);
+    assert(e->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+    motor_control_clear_record_dirty(&ctx);
+    assert(e->record_dirty_slots == 0U);
+  }
+
+  // 3) Finding #9: hold_step emitting fresh_target_pending preserves limit_flags
+  //    and target_start_tick_ms / target_span_ms.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    motor_control_set_agent_connected(&ctx, true, 100U);
+    motor_control_set_authorization(&ctx, true, 100U);
+    const motor_protocol_raw_frame_t vax_fb = vaxor_reply(2, 0.0, 0.0, 0.0, 100);
+    motor_control_on_raw_frame(&ctx, &vax_fb);
+    motor_control_service(&ctx, 101U);
+    const motor_protocol_raw_frame_t vax_fb2 = vaxor_reply(2, 0.0, 0.0, 0.0, 102U);
+    motor_control_on_raw_frame(&ctx, &vax_fb2);
+    auto *e = mut_entry_of(&ctx, 2);
+    assert(e != nullptr && e->profile != nullptr);
+    e->policy_enable = true;
+    e->motion_authorized = true;
+    e->motion_enabled = true;
+    e->lifecycle = MOTOR_CONTROL_LIFECYCLE_ACTIVE;
+    e->has_soft_limits = true;
+    e->soft_min_rad = -1.0f;
+    e->soft_max_rad = 1.0f;
+
+    motor_control_command_snapshot_t snap = make_snapshot(10U, 102U);
+    snap.target_count = 1U;
+    snap.targets[0].motor_id = 2U;
+    snap.targets[0].position_rad = 5.0f; // exceeds soft_max_rad
+    assert(motor_control_admit_command_snapshot(&ctx, &snap, 102U));
+    assert(e->fresh_target_pending);
+    assert((e->limit_flags & MOTOR_PROTOCOL_LIMIT_POS_MAX) != 0U);
+    assert(e->target_start_tick_ms == 102U);
+    assert(e->target_span_ms == 20U);
+
+    motor_control_hold_step(&ctx, 106U);
+    assert(!e->fresh_target_pending);
+    assert((e->limit_flags & MOTOR_PROTOCOL_LIMIT_POS_MAX) != 0U);
+    assert(e->target_start_tick_ms == 102U);
+    assert(e->target_span_ms == 20U);
+  }
+
+  // 4) Finding #15: submit_config clamps velocity/torque and rejects collapsed CERB pos limits.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 7, "cerb_r58_101", 100);
+    disable_for_zero(&ctx, 7);
+    auto *e = mut_entry_of(&ctx, 7);
+
+    motor_protocol_config_request_t pos_bad{};
+    pos_bad.request_id = 801U;
+    pos_bad.motor_id = 7U;
+    pos_bad.kind = MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS;
+    pos_bad.position_limits.min_position_rad = 10.0f;
+    pos_bad.position_limits.max_position_rad = 20.0f;
+    assert(!motor_control_submit_config(&ctx, &pos_bad, 200U));
+    assert(has_result_event(&ctx, 801U, MOTOR_PROTOCOL_CONFIG_INVALID));
+
+    motor_protocol_config_request_t vel_hi{};
+    vel_hi.request_id = 802U;
+    vel_hi.motor_id = 7U;
+    vel_hi.kind = MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT;
+    vel_hi.max_velocity_rad_s = 1000.0f;
+    assert(motor_control_submit_config(&ctx, &vel_hi, 201U));
+    assert(e->tx_request.max_velocity_rad_s == e->profile->rated_speed_rad_s);
+    motor_control_abort_tx(&ctx, e, 202U);
+
+    motor_protocol_config_request_t tq_hi{};
+    tq_hi.request_id = 803U;
+    tq_hi.motor_id = 7U;
+    tq_hi.kind = MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT;
+    tq_hi.max_torque_nm = 1000.0f;
+    assert(motor_control_submit_config(&ctx, &tq_hi, 203U));
+    const float nm_per_amp = motor_protocol_profile_limit_nm_per_amp(e->profile);
+    const float expected_max =
+        fminf(e->profile->peak_torque_nm, e->profile->peak_current_amp * nm_per_amp);
+    assert(e->tx_request.max_torque_nm == expected_max);
+    motor_control_abort_tx(&ctx, e, 204U);
+  }
+
+  // 5) Finding #17: negative signed tick delta clamps state_age_ms to 0.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 7, "cerb_r58_101", 1000);
+    auto *e = mut_entry_of(&ctx, 7);
+    e->last_motion_rx_tick_ms = 1005U;
+    motor_control_motion_state_t ms[1]{};
+    assert(motor_control_copy_motion_states(&ctx, ms, 1U, 1000U) == 1U);
+    assert(ms[0].state_age_ms == 0U);
+    motor_control_status_t st[1]{};
+    assert(motor_control_copy_statuses(&ctx, st, 1U, 1000U) == 1U);
+    assert(st[0].state_age_ms == 0U);
+  }
+
+  // 6) Finding #18: SET_NODE_ID Stage 1 uses tx_node_override, and
+  //    SAVE_DEVICE_FLASH dwell is not marked offline before dwell finishes.
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 5, "cerb_r58_101", 100);
+    disable_for_zero(&ctx, 5);
+    motor_protocol_tx_frame_t tx[8]{};
+    while (flush_tx(&ctx, tx, 8) > 0) {}
+
+    motor_protocol_config_request_t nid{};
+    nid.request_id = 804U;
+    nid.motor_id = 5U;
+    nid.kind = MOTOR_PROTOCOL_CONFIG_SET_NODE_ID;
+    nid.new_node_id = 9U;
+    assert(motor_control_submit_config(&ctx, &nid, 200U));
+    motor_control_service(&ctx, 200U);
+    assert(flush_tx(&ctx, tx, 8) == 1U);
+    assert(tx[0].can_id == 0x605U);
+    // Stage 0 ACK arrives from new node ID 0x589
+    motor_protocol_raw_frame_t ack = sdo_write_ack(9U, 0x2530U, 0U, 201U);
+    motor_control_on_raw_frame(&ctx, &ack);
+    assert(entry_of(&ctx, 5)->tx_node_override == 9U);
+    motor_control_service(&ctx, 202U);
+    assert(flush_tx(&ctx, tx, 8) == 1U);
+    assert(tx[0].can_id == 0x609U); // Stage 1 readback targets new node ID!
+    motor_control_abort_tx(&ctx, mut_entry_of(&ctx, 5), 203U);
+    assert(entry_of(&ctx, 5)->tx_node_override == 0U);
+
+    // SAVE_DEVICE_FLASH dwell vs offline
+    motor_protocol_config_request_t save{};
+    save.request_id = 805U;
+    save.motor_id = 5U;
+    save.kind = MOTOR_PROTOCOL_CONFIG_SAVE_DEVICE_FLASH;
+    save.save_slots = MOTOR_PROTOCOL_PARAM_SAVE_SLOTS_MASK;
+    assert(motor_control_submit_config(&ctx, &save, 300U));
+    motor_control_service(&ctx, 300U);
+    (void)flush_tx(&ctx, tx, 8);
+    assert(entry_of(&ctx, 5)->tx_active && entry_of(&ctx, 5)->tx_dwelling);
+    // Advance past offline_timeout_ms without feedback while dwelling
+    motor_control_service(&ctx, 650U);
+    assert(entry_of(&ctx, 5)->online);
+    assert(entry_of(&ctx, 5)->lifecycle != MOTOR_CONTROL_LIFECYCLE_OFFLINE);
+    // Complete all 3 dwell stages (800, 1300, 1800) without feedback;
+    // grace window keeps motor online right after dwell ends, then marks offline after offline_timeout_ms.
+    motor_control_service(&ctx, 800U);
+    (void)flush_tx(&ctx, tx, 8);
+    motor_control_service(&ctx, 1300U);
+    (void)flush_tx(&ctx, tx, 8);
+    motor_control_service(&ctx, 1800U);
+    assert(!entry_of(&ctx, 5)->tx_active);
+    assert(has_result_event(&ctx, 805U, MOTOR_PROTOCOL_CONFIG_OK));
+    motor_control_service(&ctx, 1850U);
+    assert(entry_of(&ctx, 5)->online);
+    motor_control_service(&ctx, 1950U);
+    assert(!entry_of(&ctx, 5)->online);
+    assert(entry_of(&ctx, 5)->lifecycle == MOTOR_CONTROL_LIFECYCLE_OFFLINE);
+  }
+}
+
+static void test_batch1_4_regressions() {
+  // 1. Soft-stop 100ms escalation (SAFE_STOP -> P0_DISABLE)
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_vaxor_to_ready(&ctx, 5, "vaxor_2550", 100);
+    motor_control_command_snapshot_t snap = {};
+    snap.sequence = 1U;
+    snap.received_tick_ms = 105U;
+    snap.valid_until_tick_ms = 200U;
+    snap.target_count = 1U;
+    snap.targets[0].motor_id = 5U;
+    snap.targets[0].position_rad = 0.25f;
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 106U));
+    motor_protocol_tx_frame_t tx[8] = {};
+    (void)motor_control_collect_tx(&ctx, tx, 8U);
+    assert(entry_of(&ctx, 5U)->motion_enabled);
+    snap.sequence = 2U;
+    snap.received_tick_ms = 107U;
+    snap.valid_until_tick_ms = 120U;
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 107U));
+    (void)motor_control_collect_tx(&ctx, tx, 8U);
+    assert(entry_of(&ctx, 5U)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+
+    motor_control_service(&ctx, 121U);
+    assert(entry_of(&ctx, 5U)->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP);
+    (void)motor_control_collect_tx(&ctx, tx, 8U);
+    assert(entry_of(&ctx, 5U)->motion_enabled);
+
+    for (uint32_t t = 150U; t <= 210U; t += 30U) {
+      motor_protocol_raw_frame_t fb = vaxor_reply(5U, 0.25, 0.0, 0.0, t);
+      motor_control_on_raw_frame(&ctx, &fb);
+    }
+    motor_control_service(&ctx, 221U);
+    assert(entry_of(&ctx, 5U)->motion_enabled);
+    motor_control_service(&ctx, 222U);
+    assert(!entry_of(&ctx, 5U)->motion_enabled);
+    const size_t n = motor_control_collect_tx(&ctx, tx, 8U);
+    assert(n >= 1U);
+  }
+
+  // 2. Vaxor 12B status frame does not clear a latched fault
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_vaxor_to_ready(&ctx, 5, "vaxor_2550", 100);
+    motor_control_entry_t *e = motor_control_find_entry(&ctx, 5U);
+    assert(e != nullptr);
+    e->unified_fault_code = MOTOR_CONTROL_FAULT_VENDOR;
+    e->protection_flags = MOTOR_PROTOCOL_PROT_VENDOR_FAULT;
+    e->lifecycle = MOTOR_CONTROL_LIFECYCLE_FAULT;
+    motor_protocol_raw_frame_t f12 = vaxor_reply(5U, 0.1, 0.0, 0.0, 120U);
+    motor_control_on_raw_frame(&ctx, &f12);
+    assert(e->unified_fault_code == MOTOR_CONTROL_FAULT_VENDOR);
+    assert(e->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT);
+  }
+
+  // 3. Vaxor CAP_LIMIT_SOFTWARE runtime limits
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_vaxor_to_ready(&ctx, 5, "vaxor_2550", 100);
+    motor_protocol_config_request_t req = {};
+    req.motor_id = 5U;
+    req.request_id = 10U;
+    req.kind = MOTOR_PROTOCOL_CONFIG_SET_POSITION_LIMITS;
+    req.position_limits.min_position_rad = -1.0f;
+    req.position_limits.max_position_rad = 1.0f;
+    assert(motor_control_submit_config(&ctx, &req, 110U));
+    req.request_id = 11U;
+    req.kind = MOTOR_PROTOCOL_CONFIG_SET_VELOCITY_LIMIT;
+    req.max_velocity_rad_s = 3.0f;
+    assert(motor_control_submit_config(&ctx, &req, 111U));
+    req.request_id = 12U;
+    req.kind = MOTOR_PROTOCOL_CONFIG_SET_TORQUE_LIMIT;
+    req.max_torque_nm = 0.5f;
+    assert(motor_control_submit_config(&ctx, &req, 112U));
+    const motor_control_entry_t *e = entry_of(&ctx, 5U);
+    assert(e->has_soft_limits && e->soft_min_rad == -1.0f && e->soft_max_rad == 1.0f);
+    assert(e->has_soft_vel_limit && e->soft_max_velocity_rad_s == 3.0f);
+    assert(e->has_soft_torque_limit && e->soft_max_torque_nm == 0.5f);
+  }
+
+  // 4. motor_control_clear_record_dirty_matching preserves mutated slots
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_bound(&ctx, 7, "cerb_r58_101", 100);
+    motor_control_entry_t *e = motor_control_find_entry(&ctx, 7U);
+    assert(e != nullptr);
+    e->record_raw_present = 0x03U;
+    e->record_raw[0] = 10U;
+    e->record_raw[1] = 20U;
+    e->record_dirty_slots = 0x03U;
+    motor_control_param_view_t view = {};
+    view.motor_id = 7U;
+    view.record_raw_present = 0x03U;
+    view.record_raw[0] = 10U;
+    view.record_raw[1] = 99U;
+    motor_control_clear_record_dirty_matching(&ctx, &view, 1U);
+    assert(e->record_dirty_slots == 0x02U);
+  }
+
+  // 5. SET_POLICY(enable=false) succeeds with NaN gains and keeps generation
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_vaxor_to_ready(&ctx, 5, "vaxor_2550", 100);
+    motor_control_entry_t *e = motor_control_find_entry(&ctx, 5U);
+    assert(e != nullptr);
+    e->policy_generation = 5U;
+    motor_protocol_config_request_t req = {};
+    req.motor_id = 5U;
+    req.request_id = 20U;
+    req.kind = MOTOR_PROTOCOL_CONFIG_SET_POLICY;
+    req.enable = false;
+    req.policy_generation = 1U;
+    req.kp = NAN;
+    req.kd = NAN;
+    assert(motor_control_submit_config(&ctx, &req, 120U));
+    assert(!e->policy_enable);
+    assert(e->policy_generation == 5U);
+  }
+}
+
+static void test_cerb_over_temperature_protection() {
+  bind_real_adapters();
+  motor_control_context_t ctx;
+  motor_control_init(&ctx, g_adapters, 2);
+
+  auto cerb_fb_temp = [](uint16_t node, int16_t deci_c, bool vendor_fault, uint32_t tick) {
+    motor_protocol_raw_frame_t f = cerb_feedback(node, tick);
+    f.data[8] = (uint8_t)((deci_c >> 8) & 0xFF);
+    f.data[9] = (uint8_t)(deci_c & 0xFF);
+    if (vendor_fault) {
+      f.data[11] |= 0x20U;
+    }
+    return f;
+  };
+  auto feed = [&](const motor_protocol_raw_frame_t &frame) {
+    motor_control_on_raw_frame(&ctx, &frame);
+  };
+
+  // 发现并绑定 node 1 为 cerb_r58_101（over_temp_c = 80.0 °C）。
+  bring_cerb_to_ready(&ctx, 1, "cerb_r58_101", 10);
+  motor_protocol_tx_frame_t tx[16];
+  (void)flush_tx(&ctx, tx, 16);
+  assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+
+  // 武装使能 + 整定期内每 20 ms 喂心跳与快照，100 ms 后进入 ACTIVE。
+  motor_control_policy_snapshot_t arm = {};
+  arm.policy_generation = 1;
+  arm.target_count = 1;
+  arm.targets[0].motor_id = 1;
+  arm.targets[0].enabled = true;
+  arm.targets[0].kp = 30.0f;
+  arm.targets[0].kd = 1.0f;
+  arm.targets[0].confirm_unprotected = true;
+  assert(motor_control_apply_policy(&ctx, &arm, 20));
+  uint32_t snap_seq = 1U;
+  for (uint32_t t = 25U; t <= 145U; t += 20U) {
+    feed(cerb_fb_temp(1, 300, false, t));
+    motor_control_command_snapshot_t s = make_snapshot(snap_seq++, t);
+    snapshot_add(&s, 1U, 0.0f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &s, t));
+    motor_control_service(&ctx, t);
+    (void)flush_tx(&ctx, tx, 16);
+  }
+  assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+  assert(entry_of(&ctx, 1)->motion_enabled);
+
+  // 4 帧 80.0 °C 不足以触发（去抖为 5 帧），第 5 帧触发 FAULT + 失能。
+  for (uint32_t k = 0; k < 4U; ++k) {
+    feed(cerb_fb_temp(1, 800, false, 148 + k * 2));
+    assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+  }
+  (void)flush_tx(&ctx, tx, 16);
+  feed(cerb_fb_temp(1, 800, false, 156));
+  const motor_control_entry_t *e = entry_of(&ctx, 1);
+  assert(e->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT);
+  assert(!e->motion_enabled);
+  assert(!e->policy_enable);
+  assert((e->protection_flags & MOTOR_PROTOCOL_PROT_OVERTEMPERATURE) != 0U);
+  assert(e->unified_fault_code == MOTOR_CONTROL_FAULT_OVER_TEMP);
+  assert(e->last_failure_reason == MOTOR_CONTROL_FAULT_OVER_TEMP);
+  assert(events_contain(&ctx, MOTOR_CONTROL_EVENT_FAULT, 1));
+
+  // 迟滞带内（78.0 °C > 75.0 °C）保持 FAULT，禁止恢复与重新武装。
+  feed(cerb_fb_temp(1, 780, false, 150));
+  assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT);
+  arm.policy_generation = 2;
+  assert(motor_control_apply_policy(&ctx, &arm, 155));
+  assert(!entry_of(&ctx, 1)->policy_enable);
+
+  // 叠加厂家故障，先清厂家故障时因仍过温不得提前回到 READY_DISABLED。
+  feed(cerb_fb_temp(1, 780, true, 160));
+  assert(entry_of(&ctx, 1)->unified_fault_code == MOTOR_CONTROL_FAULT_VENDOR);
+  feed(cerb_fb_temp(1, 780, false, 165));
+  assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_FAULT);
+  assert(entry_of(&ctx, 1)->unified_fault_code == MOTOR_CONTROL_FAULT_OVER_TEMP);
+
+  // 降至 75.0 °C（80 - 5）以下，清除过温保护并恢复 READY_DISABLED。
+  feed(cerb_fb_temp(1, 750, false, 170));
+  assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+  assert((entry_of(&ctx, 1)->protection_flags & MOTOR_PROTOCOL_PROT_OVERTEMPERATURE) == 0U);
+  assert(entry_of(&ctx, 1)->unified_fault_code == MOTOR_CONTROL_FAULT_NONE);
+  assert(events_contain(&ctx, MOTOR_CONTROL_EVENT_READY, 1));
+
+  // VAXOR（over_temp_c = 0.0f）无温度来源，不触发软件过温保护。
+  feed(vaxor_reply(2, 0.0, 0.0, 0.0, 180));
+  motor_control_service(&ctx, 180);
+  assert(entry_of(&ctx, 2)->lifecycle == MOTOR_CONTROL_LIFECYCLE_READY_DISABLED);
+  assert((entry_of(&ctx, 2)->protection_flags & MOTOR_PROTOCOL_PROT_OVERTEMPERATURE) == 0U);
+
+  // 50 Hz 快照（20 ms 间隔）在多个 2 ms / 500 Hz 控制边界下持续保持 EXECUTION_COMMAND。
+  assert(motor_control_apply_policy(&ctx, &arm, 190));
+  for (uint32_t t = 195U; t <= 315U; t += 20U) {
+    feed(cerb_fb_temp(1, 300, false, t));
+    motor_control_command_snapshot_t s = make_snapshot(snap_seq++, t);
+    snapshot_add(&s, 1U, 0.0f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &s, t));
+    motor_control_service(&ctx, t);
+    (void)flush_tx(&ctx, tx, 16);
+  }
+  motor_control_command_snapshot_t snap = make_snapshot(snap_seq++, 320U);
+  snap.valid_until_tick_ms = 350U;
+  snapshot_add(&snap, 1U, 0.25f, 0.0f, 0.0f);
+  assert(motor_control_apply_command_snapshot(&ctx, &snap, 320U));
+  for (uint32_t t = 322U; t <= 340U; t += 2U) {
+    feed(cerb_fb_temp(1, 300, false, t));
+    motor_control_service(&ctx, t);
+    assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+    assert(entry_of(&ctx, 1)->target_position_rad == 0.25f);
+  }
+}
+
+static void test_phase1_p0_safety_invariants() {
+  // 1) 单轴离线与重连只隔离本轴（entry->require_new_snapshot），不冻结健康同袍轴。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    motor_control_set_agent_connected(&ctx, true, 100U);
+    motor_control_set_authorization(&ctx, true, 100U);
+
+    motor_protocol_raw_frame_t fb1 = vaxor_reply(1, 0.0, 0.0, 0.0, 100U);
+    motor_protocol_raw_frame_t fb2 = vaxor_reply(2, 0.0, 0.0, 0.0, 100U);
+    motor_control_on_raw_frame(&ctx, &fb1);
+    motor_control_on_raw_frame(&ctx, &fb2);
+    assert(motor_control_bind_profile(&ctx, 1, 0, 100U));
+    assert(motor_control_bind_profile(&ctx, 2, 0, 100U));
+    enable_test_motor(&ctx, 1, 101U);
+    enable_test_motor(&ctx, 2, 101U);
+    motor_protocol_raw_frame_t fb1_fresh = vaxor_reply(1, 0.0, 0.0, 0.0, 245U);
+    motor_protocol_raw_frame_t fb2_fresh = vaxor_reply(2, 0.0, 0.0, 0.0, 245U);
+    motor_control_on_raw_frame(&ctx, &fb1_fresh);
+    motor_control_on_raw_frame(&ctx, &fb2_fresh);
+    motor_control_service(&ctx, 250U);
+
+    motor_control_command_snapshot_t snap = make_snapshot(1, 250U);
+    snapshot_add(&snap, 1, 0.2f, 0.0f, 0.0f);
+    snapshot_add(&snap, 2, 0.3f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 255U));
+    assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+    assert(entry_of(&ctx, 2)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+
+    // 保持主机命令流新鲜（模拟 50Hz/200Hz 正常控制），仅刷新轴 1 反馈直至轴 2 离线超时（>500ms）
+    uint32_t seq = 2U;
+    for (uint32_t t = 300U; t <= 900U; t += 50U) {
+      motor_protocol_raw_frame_t keep1 = vaxor_reply(1, 0.2, 0.0, 0.0, t);
+      motor_control_on_raw_frame(&ctx, &keep1);
+      motor_control_command_snapshot_t cur = make_snapshot(seq++, t);
+      snapshot_add(&cur, 1, 0.2f, 0.0f, 0.0f);
+      snapshot_add(&cur, 2, 0.3f, 0.0f, 0.0f);
+      assert(motor_control_apply_command_snapshot(&ctx, &cur, t));
+      motor_control_service(&ctx, t);
+    }
+    assert(entry_of(&ctx, 2)->lifecycle == MOTOR_CONTROL_LIFECYCLE_OFFLINE);
+    assert(entry_of(&ctx, 2)->require_new_snapshot);
+    assert(!ctx.require_new_snapshot);
+    assert(!entry_of(&ctx, 1)->require_new_snapshot);
+    assert(motor_control_entry_may_move(&ctx, entry_of(&ctx, 1), 900U));
+
+    // 轴 2 重连也只隔离轴 2，不冻结轴 1
+    motor_protocol_raw_frame_t back2 = vaxor_reply(2, 0.0, 0.0, 0.0, 910U);
+    motor_control_on_raw_frame(&ctx, &back2);
+    assert(entry_of(&ctx, 2)->require_new_snapshot);
+    assert(!ctx.require_new_snapshot);
+    assert(motor_control_entry_may_move(&ctx, entry_of(&ctx, 1), 910U));
+  }
+
+  // 2) 局部 disable 关掉最后一台使能电机后，同步清理全局 authorized 与兄弟轴 motion_authorized，
+  //    使未曾使能的兄弟轴可立即执行 SET_ZERO。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    bring_cerb_to_ready(&ctx, 1, "cerb_r58_101", 100U);
+    bring_cerb_to_ready(&ctx, 2, "cerb_r58_101", 100U);
+    // 复现真实场景：轴 2 未使能（policy_enable=false），仅轴 1 使能，但全局授权给轴 2 置了 motion_authorized=true。
+    auto *e2 = motor_control_find_entry(&ctx, 2);
+    e2->policy_enable = false;
+    e2->motion_enabled = false;
+    e2->enable_pending = false;
+    motor_control_set_agent_connected(&ctx, true, 120U);
+    assert(motor_control_set_authorization(&ctx, true, 120U));
+    assert(entry_of(&ctx, 2)->motion_authorized);
+    enable_test_motor(&ctx, 1, 125U);
+
+    // 仅禁用轴 1（唯一已使能轴）
+    motor_control_disable_mask(&ctx, 1ULL << 0U, 150U);
+    assert(!ctx.authorized);
+    assert(!entry_of(&ctx, 1)->motion_authorized);
+    assert(!entry_of(&ctx, 2)->motion_authorized);
+
+    // 兄弟轴 2 应可立即受理 SET_ZERO，不被残留 motion_authorized 误拒
+    motor_protocol_config_request_t zero_req{};
+    zero_req.kind = MOTOR_PROTOCOL_CONFIG_SET_ZERO;
+    zero_req.motor_id = 2U;
+    zero_req.request_id = 0x40000055U;
+    assert(motor_control_submit_config(&ctx, &zero_req, 160U));
+  }
+
+  // 3) 独占配置完成槽：即使其他事务结果紧随其后且 128 项事件环被故障风暴冲刷丢旧，
+  //    被 watch 的目标 request_id 仍不被覆写且可精确 peek。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    motor_control_watch_config_result(&ctx, 0x40000099U);
+    motor_control_report_config_result(&ctx, 0x40000099U, 7U,
+                                       MOTOR_PROTOCOL_CONFIG_OK, 200U);
+    // 无关事务完成结果不能覆写已监听的独占完成槽
+    motor_control_report_config_result(&ctx, 0x400000AAU, 8U,
+                                       MOTOR_PROTOCOL_CONFIG_BUSY, 201U);
+    for (uint32_t i = 0U; i < MOTOR_CONTROL_MAX_EVENTS + 32U; ++i) {
+      motor_control_push_event(&ctx, 202U + i, MOTOR_CONTROL_EVENT_OFFLINE,
+                               1U, 0U, MOTOR_CONTROL_FAULT_OFFLINE, 0U);
+    }
+    assert(ctx.event_dropped_count > 0U);
+    uint16_t reason = 0xFFFFU;
+    uint16_t mid = 0U;
+    assert(motor_control_peek_config_result(&ctx, 0x40000099U, &reason, &mid));
+    assert(reason == MOTOR_PROTOCOL_CONFIG_OK);
+    assert(mid == 7U);
+    assert(!motor_control_peek_config_result(&ctx, 0x400000AAU, &reason, &mid));
+    assert(!motor_control_peek_config_result(&ctx, 0x40000098U, &reason, &mid));
+  }
+
+  // 4) motor_control_is_safely_quiescent: 使能态或待发 P0 失能帧未排空时返回 false，
+  //    仅在失能完成且内核 TX 缓冲全部排空后返回 true。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    assert(motor_control_is_safely_quiescent(&ctx));
+    motor_control_set_agent_connected(&ctx, true, 100U);
+    assert(motor_control_set_authorization(&ctx, true, 100U));
+    motor_protocol_raw_frame_t fb1 = vaxor_reply(1, 0.0, 0.0, 0.0, 100U);
+    motor_control_on_raw_frame(&ctx, &fb1);
+    assert(motor_control_bind_profile(&ctx, 1, 0, 100U));
+    enable_test_motor(&ctx, 1, 101U);
+    motor_protocol_raw_frame_t fb1_fresh = vaxor_reply(1, 0.0, 0.0, 0.0, 245U);
+    motor_control_on_raw_frame(&ctx, &fb1_fresh);
+    motor_control_service(&ctx, 250U);
+    motor_control_command_snapshot_t snap = make_snapshot(1, 250U);
+    snapshot_add(&snap, 1, 0.1f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 255U));
+    motor_protocol_tx_frame_t tx_buf[MOTOR_CONTROL_MAX_TX_PENDING];
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {
+    }
+    assert(entry_of(&ctx, 1)->motion_enabled);
+    assert(!motor_control_is_safely_quiescent(&ctx));
+
+    motor_control_disable_mask(&ctx, 1ULL << 0U, 260U);
+    // 失能刚产生 P0_DISABLE 待发帧，未排空前仍不得判为静默
+    assert(ctx.tx_count > 0U);
+    assert(!motor_control_is_safely_quiescent(&ctx));
+
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {
+    }
+    assert(motor_control_is_safely_quiescent(&ctx));
+  }
+}
+
 int main() {
   bind_real_adapters();
   test_cerb_spring_torque_uses_wire_clamped_kp_and_torque_limit();
   test_driver_kp_kd_max_write_verifies_updates_mit_and_rejects_invalid();
   test_spring_torque_limit_directional_rebound_and_keep();
+  test_spring_torque_limit_suppresses_pushing_velocity();
   test_vaxor_spring_torque_limit_converts_protocol_kp();
   test_driver_direction_and_save_require_idle_and_block_enable();
   test_vendor_admission_preserves_pointer_identity();
@@ -6058,6 +7112,8 @@ int main() {
   test_hold_step_emits_held_target_every_boundary();
   test_hold_step_yields_to_pending_p0();
   test_hold_step_linear_interpolation();
+  test_hold_step_200hz_to_500hz_interpolation();
+  test_impedance_limit_deducts_damping_and_caps_kd();
   test_clear_fault_protocol_capability();
   test_clear_fault_kernel_unsupported_without_protocol_support();
   test_policy_arms_atomically_with_clamped_gains();
@@ -6070,6 +7126,13 @@ int main() {
   run_all_tests();
   test_execute_config_five_kinds_and_node_id_routing();
   test_enable_stagger_by_can_bus();
+  test_save_device_flash_dwells_500ms_between_stages();
+  test_effective_profile_uses_device_p_max_and_v_max();
+  test_bus_sync_mode();
+  test_motor_core_audit_regressions();
+  test_batch1_4_regressions();
+  test_cerb_over_temperature_protection();
+  test_phase1_p0_safety_invariants();
   printf("test_motor_control: all passed\n");
   return 0;
 }

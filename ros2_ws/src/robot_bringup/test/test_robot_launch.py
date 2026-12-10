@@ -30,3 +30,8 @@ def test_bench_owns_sessions_and_exposes_normal_workbench():
     includes=[a for a in actions if isinstance(a,IncludeLaunchDescription)]
     web=next(a for a in includes if 'control_mode' in dict(a.launch_arguments))
     assert dict(web.launch_arguments)['control_mode']=='bench'
+    declared = {
+        a.name for a in actions if isinstance(a, DeclareLaunchArgument)
+    }
+    assert 'pin' in declared
+    assert 'pin' in dict(web.launch_arguments)

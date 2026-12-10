@@ -28,15 +28,18 @@ lifecycle 语义（`robot_bringup` 的 `robot.launch.py` 负责 configure → ac
 from functools import partial
 import json
 import os
+import signal
+import time
 
 import rclpy
 from rcl_interfaces.srv import SetParametersAtomically
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.executors import ExternalShutdownException
 from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String, Empty
-from can_bridge_msgs.msg import MotorSystemState
+from firmware_msgs.msg import MotorSystemState, NeckServoState
 
 from bench_msgs.srv import (
     GetAgentStatus,
@@ -136,11 +139,17 @@ class BenchManager(LifecycleNode):
         # 所有会话共用一个可注入的 systemd 访问层。
         self._systemd = SystemdUnits()
         self.feedback = FirmwareFeedbackManager(models_root, self._systemd,
-            stop_control=lambda: self._feedback_stop_pub.publish(Empty()))
+            stop_control=lambda: (
+                self._feedback_stop_pub.publish(Empty())
+                if self._feedback_stop_pub is not None else None
+            ))
         self._feedback_inventory = FeedbackInventory()
         self._feedback_inventory_sub = None
+        self._neck_inventory_sub = None
         self._feedback_stop_pub = None
+        self._services = []
         self._feedback_error = ''
+        self._last_inventory_warn_at = 0.0
         self.add_on_set_parameters_callback(self._validate_feedback_parameters)
         self.agent = AgentProcessManager(systemd=self._systemd)
         self.simulation = SimulationProcessManager(
@@ -178,32 +187,37 @@ class BenchManager(LifecycleNode):
         self._status_pub = self.create_publisher(String, '/bench/status', 10)
         self._feedback_stop_pub = self.create_publisher(Empty, '/control/stop', 10)
         self._feedback_inventory_sub = self.create_subscription(
-            MotorSystemState, '/motor/state', self._feedback_inventory.observe,
+            MotorSystemState, '/motor/state', self._on_motor_state,
+            qos_profile_sensor_data)
+        self._neck_inventory_sub = self.create_subscription(
+            NeckServoState, '/neck/state', self._on_neck_state,
             qos_profile_sensor_data)
         self._control_status_sub = self.create_subscription(
             String, '/control/status', self._on_control_status, 10)
-        for srv_type, name, callback in (
-            (GetBenchOptions, '/bench/options', self._on_options),
-            (GetAgentStatus, '/bench/agent_status', self._on_agent_status),
-            (StartSimulation, '/bench/start_simulation', self._on_start_simulation),
-            (StopSimulation, '/bench/stop_simulation', self._on_stop_simulation),
-            (StartAgent, '/bench/start_agent', self._on_start_agent),
-            (StopAgent, '/bench/stop_agent', self._on_stop_agent),
-            (StartMotorBackend, '/bench/start_motor_backend',
-             self._on_start_motor_backend),
-            (StopMotorBackend, '/bench/stop_motor_backend',
-             self._on_stop_motor_backend),
-            (MotorBackendCommand, '/bench/motor_backend_command',
-             self._on_motor_backend_command),
-            (GetUnitLog, '/bench/get_unit_log', self._on_get_unit_log),
-            (StartGravityFeedforward, '/bench/start_gravity_feedforward',
-             self._on_start_gravity_feedforward),
-            (StopGravityFeedforward, '/bench/stop_gravity_feedforward',
-             self._on_stop_gravity_feedforward),
-            (SetGravityFeedforwardGain, '/bench/set_gravity_feedforward_gain',
-             self._on_set_gravity_feedforward_gain),
-        ):
+        self._services = [
             self.create_service(srv_type, name, callback)
+            for srv_type, name, callback in (
+                (GetBenchOptions, '/bench/options', self._on_options),
+                (GetAgentStatus, '/bench/agent_status', self._on_agent_status),
+                (StartSimulation, '/bench/start_simulation', self._on_start_simulation),
+                (StopSimulation, '/bench/stop_simulation', self._on_stop_simulation),
+                (StartAgent, '/bench/start_agent', self._on_start_agent),
+                (StopAgent, '/bench/stop_agent', self._on_stop_agent),
+                (StartMotorBackend, '/bench/start_motor_backend',
+                 self._on_start_motor_backend),
+                (StopMotorBackend, '/bench/stop_motor_backend',
+                 self._on_stop_motor_backend),
+                (MotorBackendCommand, '/bench/motor_backend_command',
+                 self._on_motor_backend_command),
+                (GetUnitLog, '/bench/get_unit_log', self._on_get_unit_log),
+                (StartGravityFeedforward, '/bench/start_gravity_feedforward',
+                 self._on_start_gravity_feedforward),
+                (StopGravityFeedforward, '/bench/stop_gravity_feedforward',
+                 self._on_stop_gravity_feedforward),
+                (SetGravityFeedforwardGain, '/bench/set_gravity_feedforward_gain',
+                 self._on_set_gravity_feedforward_gain),
+            )
+        ]
         self._timer = self.create_timer(_STATUS_PERIOD_S, self._tick)
         return TransitionCallbackReturn.SUCCESS
 
@@ -269,12 +283,18 @@ class BenchManager(LifecycleNode):
 
     def on_cleanup(self, _state):
         # 只释放句柄：会话不回收（见模块 docstring）。
+        for srv in getattr(self, '_services', ()):
+            self.destroy_service(srv)
+        self._services = []
         self.destroy_timer(self._timer)
         self.destroy_publisher(self._status_pub)
         self.feedforward.close()
         if self._feedback_inventory_sub is not None:
             self.destroy_subscription(self._feedback_inventory_sub)
             self._feedback_inventory_sub = None
+        if getattr(self, '_neck_inventory_sub', None) is not None:
+            self.destroy_subscription(self._neck_inventory_sub)
+            self._neck_inventory_sub = None
         if self._feedback_stop_pub is not None:
             self.destroy_publisher(self._feedback_stop_pub)
             self._feedback_stop_pub = None
@@ -295,6 +315,22 @@ class BenchManager(LifecycleNode):
                 ('gravity feedforward', self.feedforward),
                 ('joint feedback', self.feedback))
 
+    def _on_motor_state(self, message):
+        if self._feedback_inventory.observe(message):
+            return
+        now = time.monotonic()
+        if now - self._last_inventory_warn_at >= 5.0:
+            self._last_inventory_warn_at = now
+            self.get_logger().warn(
+                '忽略 /motor/state 帧：reason=%s skew_ms=%.1f' % (
+                    self._feedback_inventory.last_reject_reason,
+                    self._feedback_inventory.last_reject_skew_ms,
+                )
+            )
+
+    def _on_neck_state(self, message):
+        self._feedback_inventory.observe_neck(message)
+
     def _validate_feedback_parameters(self, parameters):
         try:
             for parameter in parameters:
@@ -308,6 +344,8 @@ class BenchManager(LifecycleNode):
 
     def _tick(self):
         self.feedforward.tick()
+        simulation = None
+        agent = None
         try:
             simulation = self.simulation.status()
             simulation_running = simulation['state'] == 'running'
@@ -326,9 +364,14 @@ class BenchManager(LifecycleNode):
             external = [p.node_name for p in publishers
                         if p.node_name not in _OWN_FEEDBACK_NODES or not publishes_feedback or own_count > 1]
             motor_ids, session_id = self._feedback_inventory.current()
+            lost_device = self.agent.reconcile_device()
+            if lost_device:
+                self.get_logger().warn(
+                    '控制板串口已断开（%s），自动停止残留 Agent' % lost_device)
+            agent = self.agent.status()
             self.feedback.reconcile(
                 config.get('model', '') if hil else self.get_parameter('feedback_model').value,
-                agent_running=self.agent.status()['state'] == 'running',
+                agent_running=agent['state'] == 'running',
                 simulation_running=simulation_running, firmware_simulation=hil,
                 external_publishers=external, motor_ids=motor_ids, session_id=session_id,
                 faulted_motor_ids=self._feedback_inventory.faulted())
@@ -336,28 +379,29 @@ class BenchManager(LifecycleNode):
         except _EXPECTED_ERRORS as exc:
             self._feedback_error = str(exc)
             self.get_logger().error('关节反馈自动管理失败：%s' % exc)
-        self._publish_status()
+        self._publish_status(simulation=simulation, agent=agent)
 
     # ---------- 状态快照与响应收尾 ----------
 
-    def _snapshot_json(self):
+    def _snapshot_json(self, *, simulation=None, agent=None):
         feedback = self.feedback.status()
         if self._feedback_error:
             feedback.update(error=self._feedback_error, state='failed')
         return json.dumps({
-            'simulation': self.simulation.status(),
-            'agent': self.agent.status(),
+            'simulation': self.simulation.status() if simulation is None else simulation,
+            'agent': self.agent.status() if agent is None else agent,
             'motor_backend': self.motor_backend.status(),
             'gravity_feedforward': self.feedforward.status(),
             'feedback': feedback,
         }, ensure_ascii=False)
 
-    def _publish_status(self):
+    def _publish_status(self, *, simulation=None, agent=None):
         if self._status_pub is None:
             return
         if self._status_pub.get_subscription_count() == 0:
             return
-        self._status_pub.publish(String(data=self._snapshot_json()))
+        self._status_pub.publish(String(data=self._snapshot_json(
+            simulation=simulation, agent=agent)))
 
     def _finish(self, response, error=None):
         response.ok = error is None
@@ -417,7 +461,7 @@ class BenchManager(LifecycleNode):
 
     def _on_stop_simulation(self, _request, response):
         try:
-            if self.simulation.status().get('config', {}).get('controller_mode') == 'firmware':
+            if (self.simulation.status().get('config') or {}).get('controller_mode') == 'firmware':
                 self.feedback.stop()
             self.simulation.stop()
         except _EXPECTED_ERRORS as exc:
@@ -565,9 +609,14 @@ def main(args=None):
     node = BenchManager()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
         # 干净退出＝会话结束：停掉整个 slice。异常死亡走不到这里，那些 unit 留给下一个
         # bench_manager 认领（见 stop_sessions 的 docstring）。
         try:

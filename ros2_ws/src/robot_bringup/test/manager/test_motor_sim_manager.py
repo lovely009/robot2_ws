@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import socket
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,12 @@ def canable(tmp_path: Path) -> str:
     path = tmp_path / 'canable-tty'
     path.write_text('')
     return str(path)
+
+
+@pytest.fixture
+def sock_dir() -> Path:
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='msim_') as d:
+        yield Path(d)
 
 
 def _serial(path: str) -> tuple[dict[str, Any], ...]:
@@ -290,10 +297,10 @@ def test_motor_request_requires_running_backend() -> None:
 
 
 def test_motor_request_forwards_through_manager(
-        canable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        canable: str, sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 控制通道路径是模块常量、指向 /tmp 上的固定名——台架上真跑着 HIL 时它会被人占着，
     # 所以这里改指临时目录，测试不碰台架状态。
-    socket_path = str(tmp_path / 'motor-backend.sock')
+    socket_path = str(sock_dir / 'motor-backend.sock')
     monkeypatch.setattr(
         'bench_manager.motor_sim_manager._CONTROL_SOCKET', socket_path)
     systemd = _systemd()
@@ -310,8 +317,8 @@ def test_motor_request_forwards_through_manager(
     assert seen == [{'cmd': 'status'}]
 
 
-def test_query_motor_sim_roundtrip(tmp_path: Path) -> None:
-    socket_path = str(tmp_path / 'sim.sock')
+def test_query_motor_sim_roundtrip(sock_dir: Path) -> None:
+    socket_path = str(sock_dir / 'sim.sock')
     seen: list[dict[str, Any]] = []
     response = {'ok': True, 'motors': [{'id': 1, 'linked': True}]}
     server, thread = _serve_control_once(socket_path, response, seen)
@@ -323,12 +330,12 @@ def test_query_motor_sim_roundtrip(tmp_path: Path) -> None:
     assert seen == [{'cmd': 'add', 'id': 9}]
 
 
-def test_query_motor_sim_unreachable_and_silent(tmp_path: Path) -> None:
+def test_query_motor_sim_unreachable_and_silent(sock_dir: Path) -> None:
     # 路径不存在（模拟器没开控制通道）→ 明确报"不可用"
     with pytest.raises(RuntimeError, match='不可用'):
-        query_motor_sim(str(tmp_path / 'missing.sock'), {'cmd': 'status'})
+        query_motor_sim(str(sock_dir / 'missing.sock'), {'cmd': 'status'})
     # 连接被静默关闭（模拟器崩溃）→ 报"无响应"，不能挂死
-    silent_path = str(tmp_path / 'silent.sock')
+    silent_path = str(sock_dir / 'silent.sock')
     server, thread = _serve_control_once(silent_path, {}, [],
                                          close_immediately=True)
     try:
@@ -397,8 +404,8 @@ def test_multichannel_backend_accepts_channels_without_manual_ids():
 
 
 def test_start_waits_for_fresh_control_socket_and_allows_waiting_sync(
-        canable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    socket_path = tmp_path / 'motor-backend.sock'
+        canable: str, sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    socket_path = sock_dir / 'motor-backend.sock'
     # 预先放一个已监听的旧 socket（模拟手工进程残留）：start() 必须忽略旧 socket
     # 直到新路径换绑后再探活，且在 waiting_sync（无对端）状态下仍判定就绪。
     stale_seen: list[dict[str, Any]] = []

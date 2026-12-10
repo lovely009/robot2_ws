@@ -3,6 +3,7 @@
 // 若后续改用 DMA，设备句柄和回调仍归本库，控制器资源向 src/board/dma.c 登记。
 // 设备层必须显式调用 imu_spi2_board_init；HAL_SPI_MspInit 仅作幂等兜底。
 
+#include "fatal_error.h"
 #include "imu_spi2_transport.h"
 #include "stm32h7xx_hal.h"
 #include "stm32_def.h"      // Error_Handler

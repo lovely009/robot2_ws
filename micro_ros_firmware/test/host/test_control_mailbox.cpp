@@ -352,12 +352,14 @@ static void test_config_set_enable_queues() {
   request.request_id = 21U;
   request.motor_id = 5U;
   request.kind = CONTROL_MAILBOX_CONFIG_SET_ENABLE;
-  request.value.enable = true;
+  request.value.set_enable.enable = true;
+  request.value.set_enable.confirm_unprotected = false;
   assert(control_mailbox_submit_config(&mailbox, &request));
   control_mailbox_config_request_t out{};
   assert(control_mailbox_take_config(&mailbox, &out));
   assert(out.kind == CONTROL_MAILBOX_CONFIG_SET_ENABLE);
-  assert(out.value.enable == true);
+  assert(out.value.set_enable.enable == true);
+  assert(out.value.set_enable.confirm_unprotected == false);
 }
 
 // 配置提交与命令路径同序：会话门先于数据校验——断链期的非法载荷
@@ -462,7 +464,7 @@ static void test_config_set_kp_kd_max_value_range() {
   assert(!control_mailbox_submit_config(&mailbox, &req));
 
   req.request_id = 3U;
-  req.value.kp_max_raw = 16777216U;
+  req.value.kp_max_raw = 5001U;
   assert(!control_mailbox_submit_config(&mailbox, &req));
 
   req.request_id = 4U;
@@ -471,7 +473,25 @@ static void test_config_set_kp_kd_max_value_range() {
   assert(control_mailbox_submit_config(&mailbox, &req));
 
   req.request_id = 5U;
-  req.value.kd_max_raw = 0U;
+  req.value.kd_max_raw = 501U;
+  assert(!control_mailbox_submit_config(&mailbox, &req));
+
+  req.request_id = 6U;
+  req.kind = CONTROL_MAILBOX_CONFIG_SET_P_MAX;
+  req.value.p_max_raw = 1000U;
+  assert(control_mailbox_submit_config(&mailbox, &req));
+
+  req.request_id = 7U;
+  req.value.p_max_raw = 1001U;
+  assert(!control_mailbox_submit_config(&mailbox, &req));
+
+  req.request_id = 8U;
+  req.kind = CONTROL_MAILBOX_CONFIG_SET_V_MAX;
+  req.value.v_max_raw = 1000U;
+  assert(control_mailbox_submit_config(&mailbox, &req));
+
+  req.request_id = 9U;
+  req.value.v_max_raw = 0U;
   assert(!control_mailbox_submit_config(&mailbox, &req));
 }
 

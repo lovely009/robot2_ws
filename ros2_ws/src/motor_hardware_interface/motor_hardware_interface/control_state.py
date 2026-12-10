@@ -2,6 +2,11 @@
 import math
 
 _LIFECYCLES = {0, 1, 2, 3, 4, 10, 13, 14, 15}
+try:
+    from firmware_msgs.msg import MotorSystemState as _MotorSystemState
+    SCHEMA_VERSION = int(_MotorSystemState.SCHEMA_VERSION)
+except ImportError:
+    SCHEMA_VERSION = 8
 
 
 class ControlStateTracker:
@@ -16,7 +21,7 @@ class ControlStateTracker:
     def update(self, schema: int, session: int, sequence: int,
                states: list, now: float) -> bool:
         self.seen = True
-        if (type(schema) is not int or schema != 2 or type(session) is not int or session <= 0
+        if (type(schema) is not int or schema != SCHEMA_VERSION or type(session) is not int or session <= 0
                 or type(sequence) is not int or not 0 <= sequence <= 0xFFFFFFFF
                 or not math.isfinite(now) or not isinstance(states, (list, tuple))
                 or len(states) > 64):

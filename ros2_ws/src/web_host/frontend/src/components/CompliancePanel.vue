@@ -326,7 +326,7 @@ async function submitReturnMode(enabled: boolean) {
 </script>
 
 <template>
-  <section v-show="active" class="legacy-panel compliance-panel">
+  <section v-show="active" class="workbench-panel compliance-panel">
     <div class="panel-content">
       <details class="card" open>
         <summary>

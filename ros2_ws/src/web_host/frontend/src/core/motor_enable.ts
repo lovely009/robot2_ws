@@ -31,7 +31,7 @@ let submittingPolicy = false;
 
 export function isSimulationExternal(state: any, model: string): boolean {
   const config = state.bench.simulation?.config;
-  return model === 'full_body_robot' && config?.model === model
+  return Boolean(model) && config?.model === model
     && config.backend === 'mujoco' && config.controller_mode === 'external';
 }
 
@@ -81,13 +81,14 @@ export function describeMotorEnable(state: any, model: string, now = Date.now())
 
   const simSelected = isSimulationExternal(state, model);
   const reason = controlError || enableError;
+  const anyPolicyEnabled = controlled.some(id => state.policy?.get(id)?.enabled === true);
   return {
     hidden: simSelected,
     checked: anyEnabled,
     indeterminate: submittingPolicy || Boolean(pendingPolicy) || (anyEnabled && !allEnabled),
     disabled: simSelected || !state.conn.connected || !controlled.length
       || submittingPolicy || Boolean(pendingPolicy) || (Boolean(enableError) && !anyEnabled),
-    showDisableButton: !simSelected && controlled.length > 0 && Boolean(enableError) && anyEnabled,
+    showDisableButton: !simSelected && controlled.length > 0 && Boolean(enableError) && !anyEnabled && anyPolicyEnabled,
     disableDisabled: !state.conn.connected || submittingPolicy || Boolean(pendingPolicy),
     title: reason || '使能当前模型的在线电机（整机上电）；关闭时同时关闭重力补偿并停止控制',
     statusText: submittingPolicy ? '正在提交使能请求…'

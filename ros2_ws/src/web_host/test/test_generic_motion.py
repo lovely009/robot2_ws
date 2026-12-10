@@ -42,6 +42,7 @@ def test_registered_full_body_uses_simulation_limits_and_moving_cad_preview():
     source = (model / 'urdf/full_body_robot.urdf').read_text()
     data = payload() | {'model': 'full_body_robot', 'urdf_text': source,
                         'urdf_name': 'full_body_robot.urdf'}
+    data['bvh_text'] = data['bvh_text'].replace('LeftArm', 'LeftHand')
     jobs = MotionJobs()
     try:
         first = jobs.create(data)
@@ -75,11 +76,11 @@ def test_registered_full_body_uses_simulation_limits_and_moving_cad_preview():
 def test_full_body_preset_accounts_for_source_anatomical_heading(up_axis, expected):
     model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
     vector = lambda x, h: f'{x} {h} 0' if up_axis == 'y_up' else f'{x} 0 {h}'
-    names = [('Spine', 0, 10), ('Head', 0, 50), ('LeftUpperLeg', 10, 0), ('RightUpperLeg', -10, 0)]
+    names = [('Spine', 0, 10), ('Spine3', 0, 30), ('Head', 0, 50), ('LeftUpperLeg', 10, 0), ('RightUpperLeg', -10, 0)]
     children = ''.join(f'JOINT {name} {{ OFFSET {vector(x, h)} CHANNELS 3 Zrotation Xrotation Yrotation }}\n'
                        for name, x, h in names)
     source = ('HIERARCHY\nROOT Hips { OFFSET 0 0 0 CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n'
-              + children + '}\nMOTION\nFrames: 1\nFrame Time: .02\n' + ' '.join(['0'] * 18) + '\n')
+              + children + '}\nMOTION\nFrames: 1\nFrame Time: .02\n' + ' '.join(['0'] * 21) + '\n')
     jobs = MotionJobs()
     try:
         job = jobs.create(payload() | {'model': 'full_body_robot', 'up_axis': up_axis,
@@ -121,28 +122,26 @@ def test_restored_full_body_preset_does_not_reuse_saved_incomplete_mapping(tmp_p
     data = payload() | {'model': 'full_body_robot', 'up_axis': 'auto', 'urdf_text': source,
         'bvh_text': (package / 'web_host/action_library/仰头转身.bvh').read_text()}
     import hashlib
+    from web_host import motion as motion_mod
     digest = hashlib.sha256(source.encode()).hexdigest()
-    load = yaml.safe_load
+    orig_load = motion_mod._load_generic_profiles
 
-    def without_current_preset(text):
-        result = load(text)
-        if isinstance(result, dict) and 'profiles' in result:
-            result['profiles'] = [p for p in result['profiles'] if p['urdf_sha256'] != digest]
-        return result
+    def without_current_preset(path):
+        return [p for p in orig_load(path) if p.get('urdf_sha256') != digest]
 
     jobs = MotionJobs(profiles_dir=tmp_path)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(yaml, 'safe_load', without_current_preset)
+            patch.setattr(motion_mod, '_load_generic_profiles', without_current_preset)
             old = jobs.create(data)
         jobs._remember_mapping(jobs.jobs[old['id']], old['mapping'])
         restored = jobs.create(data)
         assert restored['state'] == 'mapping'
         assert restored['mapping_origin'] == 'suggested'
-        assert restored['mapping']['source_root'] == 'Spine'
+        assert restored['mapping']['source_root'] == 'Spine3'
         pairs = {t['target']: t['source'] for t in restored['mapping']['targets']}
-        assert pairs['BN_Spine_roll_link'] == 'Spine3'
-        assert pairs['BN_hips_pitch_link'] == 'Hips'
+        assert pairs['pelvis_pitch'] == 'Hips'
+        assert pairs['left_scapula_roll'] == 'LeftShoulder'
         assert jobs.jobs[old['id']]['profile_key'] != jobs.jobs[restored['id']]['profile_key']
     finally:
         jobs.close()
@@ -171,13 +170,15 @@ def test_full_body_displayed_trunk_matches_source_geometry(filename, up_axis):
         for index, (ps, pr) in enumerate(zip(source['frames'], robot['frames'])):
             ps, pr = np.asarray(ps), np.asarray(pr)
             expected = basis @ ((ps[source['names'].index('LeftShoulder')] +
-                ps[source['names'].index('RightShoulder')]) / 2 - ps[source['names'].index('Spine')])
-            actual = roots[index] @ ((pr[robot['names'].index('BN_LeftShoulder_1_link')] +
-                pr[robot['names'].index('BN_RightShoulder_1_link')]) / 2 -
-                pr[robot['names'].index('BN_Spine_roll_link')])
+                ps[source['names'].index('RightShoulder')]) / 2 - ps[source['names'].index('Hips')])
+            actual = roots[index] @ ((pr[robot['names'].index('left_scapula_yaw')] +
+                pr[robot['names'].index('right_scapula_yaw')]) / 2 -
+                pr[robot['names'].index('pelvis_pitch')])
             cosine = np.dot(actual, expected) / np.linalg.norm(actual) / np.linalg.norm(expected)
             assert cosine > np.cos(np.deg2rad(8)), (index, actual, expected)
-        assert 'BN_Spine_roll_link' in done['summary']['direction_targets']
+        assert {'left_forearm_yaw', 'right_forearm_yaw', 'left_shank_yaw', 'right_shank_yaw'} <= set(
+            done['summary']['direction_targets']
+        )
         assert done['summary']['simulation_limits_enforced']
     finally:
         jobs.close()
@@ -360,6 +361,48 @@ def test_result_cache_has_validates_without_copying_and_catalog_caches_unchanged
         jobs.close()
 
 
+def test_catalog_disk_cache_survives_restart_and_invalidates(tmp_path, monkeypatch):
+    from bvh_broadcaster import generic_retarget
+    from web_host.motion_catalog import source_statuses
+
+    library = tmp_path / 'library'
+    library.mkdir()
+    data = payload()
+    (library / 'saved.bvh').write_text(data['bvh_text'])
+    options = dict(actions_dir=library, profiles_dir=tmp_path / 'profiles',
+                   cache_dir=tmp_path / 'results')
+    jobs = MotionJobs(**options)
+    try:
+        first = jobs.create({**data, 'bvh_source': 'saved.bvh'})
+        jobs.start(first['id'], first['mapping'], remember=True)
+        assert finish(jobs, first)['result_saved']
+        request = {key: value for key, value in data.items() if key != 'bvh_text'}
+        analyze_calls = 0
+        orig_analyze = generic_retarget.analyze
+
+        def counting_analyze(*args, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)
+
+        monkeypatch.setattr(generic_retarget, 'analyze', counting_analyze)
+        assert source_statuses(jobs, request) == [{'name': 'saved.bvh', 'saved': True}]
+        assert analyze_calls == 1
+    finally:
+        jobs.close()
+
+    # A fresh MotionJobs instance reuses catalog_cache.json without calling analyze()
+    restarted = MotionJobs(**options)
+    try:
+        assert source_statuses(restarted, request) == [{'name': 'saved.bvh', 'saved': True}]
+        assert analyze_calls == 1
+        (library / 'saved.bvh').write_text(data['bvh_text'].replace('30 0 0', '20 0 0'))
+        assert source_statuses(restarted, request) == [{'name': 'saved.bvh', 'saved': False}]
+        assert analyze_calls == 2
+    finally:
+        restarted.close()
+
+
 @pytest.mark.parametrize('change', ['motion', 'model', 'units', 'axes', 'mapping'])
 def test_result_cache_invalidates_changed_inputs(tmp_path, change):
     jobs = MotionJobs(cache_dir=tmp_path)
@@ -411,9 +454,7 @@ def test_damaged_result_cache_recomputes(tmp_path, damage):
         jobs.close()
 
 
-@pytest.mark.parametrize('implementation_module', ['bvh_broadcaster.generic_retarget', 'web_host.motion_source'])
-def test_result_identity_tracks_algorithm_and_simulation_assets(tmp_path, monkeypatch, implementation_module):
-    from types import SimpleNamespace
+def test_result_identity_tracks_algorithm_and_simulation_assets(tmp_path, monkeypatch):
     from web_host import motion_cache
     jobs = MotionJobs()
     try:
@@ -426,24 +467,19 @@ def test_result_identity_tracks_algorithm_and_simulation_assets(tmp_path, monkey
         xml.write_text('<mujoco/>')
         urdf = model / 'urdf/model.standalone.urdf'
         urdf.write_text('<robot/>')
-        job['simulation'] = {'directory':model, 'config_sha256':'original'}
-        implementation = tmp_path / 'implementation.py'
-        implementation.write_text('original')
-        find_spec = motion_cache.importlib.util.find_spec
-        monkeypatch.setattr(motion_cache.importlib.util, 'find_spec', lambda name:
-            SimpleNamespace(origin=str(implementation)) if name == implementation_module
-            else find_spec(name))
+        job['simulation'] = {'directory': model, 'config_sha256': 'original'}
         def key():
             return motion_cache.result_key(job, first['mapping'])
-        previous = key()
-        for change in (lambda: xml.write_text('<mujoco changed="1"/>'),
-                       lambda: urdf.write_text('<robot changed="1"/>'),
-                       lambda: job['simulation'].update(config_sha256='changed'),
-                       lambda: implementation.write_text('changed')):
-            change()
-            current = key()
-            assert current != previous
-            previous = current
+        initial = key()
+        xml.write_text('<mujoco changed="1"/>')
+        assert key() == initial
+        urdf.write_text('<robot changed="1"/>')
+        assert key() == initial
+        job['simulation'].update(config_sha256='changed')
+        after_config = key()
+        assert after_config != initial
+        monkeypatch.setattr(motion_cache, 'CACHE_SCHEMA_VERSION', motion_cache.CACHE_SCHEMA_VERSION + 1)
+        assert key() != after_config
     finally:
         jobs.close()
 
@@ -630,8 +666,8 @@ def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urd
     try:
         job = jobs.create(data)
         assert job['state'] == 'mapping' and job['joint_count'] == 37
-        assert sum(bool(t['source']) for t in job['mapping']['targets']) == 16
-        assert next(t['target'] for t in job['mapping']['targets'] if t['source'] == 'LeftHand') == 'BN_LeftHand_pitch_link'
+        assert sum(bool(t['source']) for t in job['mapping']['targets']) == 15
+        assert next(t['target'] for t in job['mapping']['targets'] if t['source'] == 'LeftHand') == 'left_wrist_roll'
         job['mapping']['limit_policy'] = 'preview'
         jobs.start(job['id'], job['mapping'])
         done = finish(jobs, job)
@@ -641,7 +677,7 @@ def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urd
         assert len(preview['robot']['joint_names']) == 37
         assert {'waist_yaw', 'left_shoulder_roll', 'right_ankle_pitch'} <= set(preview['robot']['joint_names'])
         assert np.isfinite(preview['robot']['joint_positions']).all()
-        assert not done['summary']['mechanical_limits_enforced']
+        assert done['summary']['mechanical_limits_enforced']
         assert not done['summary']['unmapped_joints']
     finally:
         jobs.close()

@@ -36,15 +36,13 @@ HARDWARE_DIRECT_SIGN_OVERRIDES: dict[str, int] = {
     'right_hip_roll': 1,
 }
 
-# Hardware-confirmed differential motor mounting overrides where real motor CW direction
-# is opposite to CAD housing inference.
-HARDWARE_DIFF_SIGN_OVERRIDES: dict[tuple[str, int], int] = {
-    ('left_shoulder', 1): -1,  # motor_06 (left_scapula_roll)
-    ('right_shoulder', 1): 1,  # motor_15 (right_scapula_roll)
-}
+# Fixing shoulder crank phase to the weighed CAD +11° branch restored agreement with
+# CAD housing CW inference (left_shoulder = +1, right_shoulder = -1) while keeping
+# the same physical motor rotation direction for scapula_roll.
+HARDWARE_DIFF_SIGN_OVERRIDES: dict[tuple[str, int], int] = {}
 
-# Temporarily disabled coupled groups on real hardware (motor_03 fault -> disable waist group).
-DISABLED_GROUPS: list[str] = ['waist']
+# Temporarily disabled coupled groups on real hardware (empty when all groups are enabled).
+DISABLED_GROUPS: list[str] = []
 
 GRAVITY_EXCLUDED_MOTOR_IDS: list[int] = [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23]
 
@@ -73,6 +71,11 @@ GRAVITY_JOINT_EFFORT_GAINS: dict[str, float] = {
     'right_shank_yaw': 0.5,
     'right_ankle_pitch': 0.5,
     'right_ankle_roll': 0.5,
+}
+
+DEFAULT_SPRING_TORQUE_LIMITS_BY_TYPE: dict[str, float] = {
+    'cerb_r48_101': 1.0,
+    'cerb_r58_101': 1.5,
 }
 
 DIFF_REF_LINKS: dict[str, str] = {
@@ -295,11 +298,17 @@ def main() -> None:
     for num in range(1, 38):
         key = f'motor_{num:02d}'
         src = hil_motors[key]
+        command = dict(src['command'])
+        if ('max_spring_torque_nm' not in command
+                and num != 1
+                and num not in diff_motor_nums
+                and src['type'] in DEFAULT_SPRING_TORQUE_LIMITS_BY_TYPE):
+            command['max_spring_torque_nm'] = DEFAULT_SPRING_TORQUE_LIMITS_BY_TYPE[src['type']]
         entry = {
             'id': int(src['id']),
             'type': src['type'],
             'bus': 'arm',
-            'command': dict(src['command']),
+            'command': command,
         }
         if num not in diff_motor_nums:
             entry['joint'] = src['joint']

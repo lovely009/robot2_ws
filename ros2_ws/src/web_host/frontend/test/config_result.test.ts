@@ -1,64 +1,20 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { installBffTestHarness } from "./helpers/bff_mock";
 
-class Socket {
-  static instances: Socket[] = [];
-  handlers = new Map<string, (() => void)[]>();
-  constructor() { Socket.instances.push(this); }
-  on(name: string, callback: () => void) {
-    this.handlers.set(name, [...(this.handlers.get(name) || []), callback]);
-  }
-  emit(name: string) { for (const callback of this.handlers.get(name) || []) callback(); }
-  close() {}
-}
+let harness: ReturnType<typeof installBffTestHarness>;
+const Topic = { get published() { return harness.published; } };
+const Service = { get calls() { return harness.serviceCalls; } };
 
-class Topic {
-  static instances: Topic[] = [];
-  static published: { topic: string; message: any }[] = [];
-  name: string;
-  options: { name: string; [key: string]: unknown };
-  callback?: (message: any) => void;
-  constructor(options: { name: string; [key: string]: unknown }) {
-    this.name = options.name;
-    this.options = options;
-    Topic.instances.push(this);
-  }
-  subscribe(callback: (message: any) => void) { this.callback = callback; }
-  publish(message: any) { Topic.published.push({ topic: this.name, message }); }
-  unsubscribe() {}
-  advertise() {}
-  unadvertise() {}
-}
-
-class Service {
-  static calls: { name: string; request: any; complete: (response: any) => void; fail: (err: any) => void }[] = [];
-  name: string;
-  constructor(options: { name: string }) { this.name = options.name; }
-  callService(request: any, complete: (response: any) => void, fail: (err: any) => void) {
-    Service.calls.push({ name: this.name, request, complete, fail });
-  }
-}
-
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules();
-  Socket.instances = [];
-  Topic.instances = [];
-  Topic.published = [];
-  Service.calls = [];
-  vi.stubGlobal("location", { search: "" });
-  vi.stubGlobal("localStorage", { getItem: () => null });
-  vi.stubGlobal("document", {
-    getElementById: () => ({ value: "ws://example.test:9090" }),
-    body: { classList: { toggle() {} } },
-  });
-  vi.stubGlobal("ROSLIB", {
-    Ros: Socket,
-    Topic,
-    Service,
-    Message: class { constructor(value: object) { Object.assign(this, value); } },
-  });
+  harness = installBffTestHarness();
+  const { bffClient } = await import("../src/api/bff_client.ts");
+  harness.attach(bffClient);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  const ros = await import("../src/core/ros.ts");
+  ros.disconnect();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -68,12 +24,10 @@ async function connected() {
   const ros = await import("../src/core/ros.ts");
   ros.configureControl({ control_mode: "bench" });
   ros.connect();
-  Socket.instances[0].emit("connection");
+  harness.Socket.instances[0]!.emitHello("bench");
   const { store } = await import("../src/core/store.ts");
   store.controlStates.sourceTimeNs = 9000000000;
-  const stateTopic = Topic.instances.find((topic) => topic.name === "/motor/state")!;
-  expect(stateTopic).toBeDefined();
-  return { ros, stateTopic };
+  return { ros };
 }
 
 const result = (request_id: number, status: number, session_id = 9) => ({
@@ -192,7 +146,7 @@ it("收到全 NaN 参数报告不能判为读取成功或已核对", async () =>
   await pending;
   expect(paramReadState(1)).toEqual({ device: 0, record: 0, usable: 0, verified: false });
   expect(store.results.get("paramResult")).toMatchObject({ ok: false });
-  expect(store.results.get("paramResult").text).toContain("0/10 项");
+  expect(store.results.get("paramResult").text).toContain("0/12 项");
   ros.disconnect();
 });
 
@@ -230,6 +184,7 @@ it("REFRESH 成功后请求参数快照，完整有效回读才显示成功", as
         dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
         dev_safety: 0, dev_direction: 0, rec_t_max: 300, dev_t_max: 300, rec_node_id: 1, dev_node_id: 1,
         rec_kp_max: 2500, dev_kp_max: 2500, rec_kd_max: 500, dev_kd_max: 500,
+        rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
       }],
     },
   });
@@ -295,6 +250,7 @@ it("混合 CERB 与 Vaxor 时 loadParams 跳过无驱动板参数的 Vaxor 且�
           dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
           dev_safety: 0, dev_direction: 0, rec_t_max: 300, dev_t_max: 300, rec_node_id: 17, dev_node_id: 17,
           rec_kp_max: 2500, dev_kp_max: 2500, rec_kd_max: 500, dev_kd_max: 500,
+          rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
         },
         {
           motor_id: 22, dev_init_state: 0, rec_pos_min: null, rec_pos_max: null,
@@ -359,7 +315,7 @@ it("未识别型号（model_name 为空）在 loadParams 中仍报 0/8 项不完
   });
   await pending;
   expect(store.results.get("paramResult")).toMatchObject({ ok: false });
-  expect(store.results.get("paramResult").text).toContain("电机 1（0/10 项）");
+  expect(store.results.get("paramResult").text).toContain("电机 1（0/12 项）");
   ros.disconnect();
 });
 
@@ -376,16 +332,23 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
 
   expect(await device.setMotorTMax(2, 0)).toBe(false);
   expect(await device.setMotorTMax(2, 1.5)).toBe(false);
-  expect(await device.setMotorTMax(2, 16777216)).toBe(false);
+  expect(await device.setMotorTMax(2, 501)).toBe(false);
   expect(await device.setMotorKpMax(2, 0)).toBe(false);
+  expect(await device.setMotorKpMax(2, 5001)).toBe(false);
   expect(await device.setMotorKdMax(2, 1.5)).toBe(false);
+  expect(await device.setMotorKdMax(2, 501)).toBe(false);
+  expect(await device.setMotorPMax(2, 0)).toBe(false);
+  expect(await device.setMotorPMax(2, 10.01)).toBe(false);
+  expect(await device.setMotorPMax(2, 3.145)).toBe(false);
+  expect(await device.setMotorVMax(2, 0)).toBe(false);
+  expect(await device.setMotorVMax(2, 10.01)).toBe(false);
   expect(Service.calls).toHaveLength(0);
 
   const pT = device.setMotorTMax(2, 45);
   await vi.waitFor(() => expect(Service.calls).toHaveLength(1));
   expect(Service.calls[0]!.name).toBe("/motor/execute_config");
   expect(Service.calls[0]!.request.request).toMatchObject({
-    kind: 0, count: 1, targets: [{ motor_id: 2, field: 6, value: 45 }],
+    kind: 0, targets: [{ motor_id: 2, field: 6, value: 45 }],
   });
   Service.calls[0]!.complete({ result: result(Service.calls[0]!.request.request.request_id, 1) });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(2));
@@ -399,6 +362,7 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
         dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
         dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 2, dev_node_id: 2,
         rec_kp_max: 2500, dev_kp_max: 2500, rec_kd_max: 500, dev_kd_max: 500,
+        rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
       }],
     },
   });
@@ -409,7 +373,7 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
   await vi.waitFor(() => expect(Service.calls).toHaveLength(3));
   expect(Service.calls[2]!.name).toBe("/motor/execute_config");
   expect(Service.calls[2]!.request.request).toMatchObject({
-    kind: 0, count: 1, targets: [{ motor_id: 2, field: 8, value: 1200 }],
+    kind: 0, targets: [{ motor_id: 2, field: 8, value: 1200 }],
   });
   Service.calls[2]!.complete({ result: result(Service.calls[2]!.request.request.request_id, 1) });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(4));
@@ -423,6 +387,7 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
         dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
         dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 2, dev_node_id: 2,
         rec_kp_max: 1200, dev_kp_max: 1200, rec_kd_max: 500, dev_kd_max: 500,
+        rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
       }],
     },
   });
@@ -432,7 +397,7 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
   const pKd = device.setMotorKdMax(2, 250);
   await vi.waitFor(() => expect(Service.calls).toHaveLength(5));
   expect(Service.calls[4]!.request.request).toMatchObject({
-    kind: 0, count: 1, targets: [{ motor_id: 2, field: 9, value: 250 }],
+    kind: 0, targets: [{ motor_id: 2, field: 9, value: 250 }],
   });
   Service.calls[4]!.complete({ result: result(Service.calls[4]!.request.request.request_id, 1) });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(6));
@@ -445,11 +410,58 @@ it("setMotorTMax / setMotorKpMax / setMotorKdMax 校验范围、发送 field=6/8
         dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
         dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 2, dev_node_id: 2,
         rec_kp_max: 1200, dev_kp_max: 1200, rec_kd_max: 250, dev_kd_max: 250,
+        rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
       }],
     },
   });
   expect(await pKd).toBe(true);
   expect(store.results.get("paramResult").text).toContain("Kd_max已回读核验（250");
+
+  const pP = device.setMotorPMax(2, 6.28);
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(7));
+  expect(Service.calls[6]!.request.request).toMatchObject({
+    kind: 0, targets: [{ motor_id: 2, field: 10, value: 6.28 }],
+  });
+  Service.calls[6]!.complete({ result: result(Service.calls[6]!.request.request.request_id, 1) });
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(8));
+  Service.calls[7]!.complete({
+    info: {
+      topology: [{ motor_id: 2, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 }],
+      params: [{
+        motor_id: 2, dev_init_state: 2, rec_pos_min: -1, rec_pos_max: 1,
+        rec_vel_limit: 2, rec_torque_limit: 3, rec_safety: 0, rec_direction: 0,
+        dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
+        dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 2, dev_node_id: 2,
+        rec_kp_max: 1200, dev_kp_max: 1200, rec_kd_max: 250, dev_kd_max: 250,
+        rec_p_max: 6.28, dev_p_max: 6.28, rec_v_max: 3.14, dev_v_max: 3.14,
+      }],
+    },
+  });
+  expect(await pP).toBe(true);
+  expect(store.results.get("paramResult").text).toContain("P_max已回读核验（6.28");
+
+  const pV = device.setMotorVMax(2, 5);
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(9));
+  expect(Service.calls[8]!.request.request).toMatchObject({
+    kind: 0, targets: [{ motor_id: 2, field: 11, value: 5 }],
+  });
+  Service.calls[8]!.complete({ result: result(Service.calls[8]!.request.request.request_id, 1) });
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(10));
+  Service.calls[9]!.complete({
+    info: {
+      topology: [{ motor_id: 2, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 }],
+      params: [{
+        motor_id: 2, dev_init_state: 2, rec_pos_min: -1, rec_pos_max: 1,
+        rec_vel_limit: 2, rec_torque_limit: 3, rec_safety: 0, rec_direction: 0,
+        dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
+        dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 2, dev_node_id: 2,
+        rec_kp_max: 1200, dev_kp_max: 1200, rec_kd_max: 250, dev_kd_max: 250,
+        rec_p_max: 6.28, dev_p_max: 6.28, rec_v_max: 5, dev_v_max: 5,
+      }],
+    },
+  });
+  expect(await pV).toBe(true);
+  expect(store.results.get("paramResult").text).toContain("V_max已回读核验（5");
   ros.disconnect();
 });
 
@@ -514,22 +526,17 @@ it("applyDefaultMitScalesToAllMotors 按型号下发默认量程(58:45/100/20, 4
 
   const p = device.applyDefaultMitScalesToAllMotors();
   await vi.waitFor(() => expect(Service.calls).toHaveLength(1));
-  expect(Service.calls[0]!.request.request).toMatchObject({ kind: 0, count: 16 });
-  expect(Service.calls[0]!.request.request.targets.slice(0, 6)).toEqual([
+  expect(Service.calls[0]!.request.request).toMatchObject({ kind: 0 });
+  expect(Service.calls[0]!.request.request.targets).toHaveLength(16);
+  expect(Service.calls[0]!.request.request.targets.slice(0, 5)).toEqual([
     { motor_id: 1, field: 6, value: 45 },
     { motor_id: 1, field: 8, value: 100 },
     { motor_id: 1, field: 9, value: 20 },
-    { motor_id: 2, field: 6, value: 45 },
-    { motor_id: 2, field: 8, value: 100 },
-    { motor_id: 2, field: 9, value: 20 },
+    { motor_id: 1, field: 10, value: 3.14 },
+    { motor_id: 1, field: 11, value: 3.14 },
   ]);
-  expect(Service.calls[0]!.request.request.targets.slice(9, 15)).toEqual([
+  expect(Service.calls[0]!.request.request.targets.slice(15, 16)).toEqual([
     { motor_id: 4, field: 6, value: 12 },
-    { motor_id: 4, field: 8, value: 50 },
-    { motor_id: 4, field: 9, value: 10 },
-    { motor_id: 5, field: 6, value: 12 },
-    { motor_id: 5, field: 8, value: 50 },
-    { motor_id: 5, field: 9, value: 10 },
   ]);
   Service.calls[0]!.complete({
     result: { ...result(Service.calls[0]!.request.request.request_id, 1), completed_targets: 16 },
@@ -538,14 +545,25 @@ it("applyDefaultMitScalesToAllMotors 按型号下发默认量程(58:45/100/20, 4
   await vi.waitFor(() => expect(Service.calls).toHaveLength(2));
   expect(Service.calls[1]!.request.request).toMatchObject({
     kind: 0,
-    count: 2,
     targets: [
+      { motor_id: 4, field: 8, value: 50 },
+      { motor_id: 4, field: 9, value: 10 },
+      { motor_id: 4, field: 10, value: 3.14 },
+      { motor_id: 4, field: 11, value: 3.14 },
+      { motor_id: 5, field: 6, value: 12 },
+      { motor_id: 5, field: 8, value: 50 },
+      { motor_id: 5, field: 9, value: 10 },
+      { motor_id: 5, field: 10, value: 3.14 },
+      { motor_id: 5, field: 11, value: 3.14 },
+      { motor_id: 6, field: 6, value: 12 },
       { motor_id: 6, field: 8, value: 50 },
       { motor_id: 6, field: 9, value: 10 },
+      { motor_id: 6, field: 10, value: 3.14 },
+      { motor_id: 6, field: 11, value: 3.14 },
     ],
   });
   Service.calls[1]!.complete({
-    result: { ...result(Service.calls[1]!.request.request.request_id, 1), completed_targets: 2 },
+    result: { ...result(Service.calls[1]!.request.request.request_id, 1), completed_targets: 14 },
   });
 
   for (let idx = 0; idx < 6; idx++) {
@@ -578,6 +596,8 @@ it("applyDefaultMitScalesToAllMotors 按型号下发默认量程(58:45/100/20, 4
         rec_node_id: id, dev_node_id: id,
         rec_kp_max: id <= 3 ? 100 : 50, dev_kp_max: id <= 3 ? 100 : 50,
         rec_kd_max: id <= 3 ? 20 : 10, dev_kd_max: id <= 3 ? 20 : 10,
+        rec_p_max: 3.14, dev_p_max: 3.14,
+        rec_v_max: 3.14, dev_v_max: 3.14,
       })),
     },
   });
@@ -628,7 +648,7 @@ it("无 /control/status 或其已过期时仍允许设零与下发默认量程�
   // 一键下发默认量程可正常完成
   const pMit = device.applyDefaultMitScalesToAllMotors();
   await vi.waitFor(() => expect(Service.calls).toHaveLength(2));
-  Service.calls[1]!.complete({ result: { ...result(Service.calls[1]!.request.request.request_id, 1), completed_targets: 3 } });
+  Service.calls[1]!.complete({ result: { ...result(Service.calls[1]!.request.request.request_id, 1), completed_targets: 5 } });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(3));
   Service.calls[2]!.complete({ result: { ...result(Service.calls[2]!.request.request.request_id, 1), completed_targets: 1 } });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(4));
@@ -687,7 +707,7 @@ it("confirm 阻塞超过 2.5s 后等待最新 /motor/state 到达再完成默认
 
   const pMit = device.applyDefaultMitScalesToAllMotors();
   await vi.waitFor(() => expect(Service.calls).toHaveLength(1));
-  Service.calls[0]!.complete({ result: { ...result(Service.calls[0]!.request.request.request_id, 1), completed_targets: 3 } });
+  Service.calls[0]!.complete({ result: { ...result(Service.calls[0]!.request.request.request_id, 1), completed_targets: 5 } });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(2));
   Service.calls[1]!.complete({ result: { ...result(Service.calls[1]!.request.request.request_id, 1), completed_targets: 1 } });
   await vi.waitFor(() => expect(Service.calls).toHaveLength(3));
@@ -741,11 +761,15 @@ it("全局设零与默认量程自动跳过 disabled_motor_ids，不因禁用电
     { motor_id: 1, field: 6, value: 45 },
     { motor_id: 1, field: 8, value: 100 },
     { motor_id: 1, field: 9, value: 20 },
+    { motor_id: 1, field: 10, value: 3.14 },
+    { motor_id: 1, field: 11, value: 3.14 },
     { motor_id: 4, field: 6, value: 12 },
     { motor_id: 4, field: 8, value: 50 },
     { motor_id: 4, field: 9, value: 10 },
+    { motor_id: 4, field: 10, value: 3.14 },
+    { motor_id: 4, field: 11, value: 3.14 },
   ]);
-  Service.calls[2]!.complete({ result: { ...result(Service.calls[2]!.request.request.request_id, 1), completed_targets: 6 } });
+  Service.calls[2]!.complete({ result: { ...result(Service.calls[2]!.request.request.request_id, 1), completed_targets: 10 } });
 
   for (const [idx, expectedId] of [1, 4].entries()) {
     const callIdx = 3 + idx;
@@ -765,6 +789,61 @@ it("全局设零与默认量程自动跳过 disabled_motor_ids，不因禁用电
   });
   expect(await pMit).toBe(true);
   expect(store.results.get("paramResult").text).toContain("已跳过 2 台配置禁用电机");
+
+  ros.disconnect();
+});
+
+it("setMotorNodeId 校验范围与 ID 冲突、发送 field=7 并刷新与切换选中电机", async () => {
+  const { ros } = await connected();
+  const { store } = await import("../src/core/store.ts");
+  const device = await import("../src/core/device.ts");
+  zeroReady(store);
+  store.motors.set(2, { topo: { motor_id: 2, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 } });
+  store.motors.set(5, { topo: { motor_id: 5, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 } });
+  store.paramCache.set(2, { rec: { node_id: 2 }, dev: { node_id: 2 }, pick: { node_id: 2 }, state: 2, dirty: false, mask: 0 });
+  store.selectedId = 2;
+  store.configSessionId = "9";
+  store.controlStates.session = 9;
+  store.commandStatus = { last: Date.now(), data: { mode: "stopped", active_controllers: [], pending_goal_ids: [] } };
+  vi.stubGlobal("window", { confirm: () => true });
+
+  expect(await device.setMotorNodeId(2, 0)).toBe(false);
+  expect(await device.setMotorNodeId(2, 65)).toBe(false);
+  expect(await device.setMotorNodeId(2, 3.5)).toBe(false);
+  expect(await device.setMotorNodeId(2, 5)).toBe(false);
+  expect(store.results.get("paramResult").text).toContain("已被当前已发现电机占用");
+  expect(Service.calls).toHaveLength(0);
+
+  const pId = device.setMotorNodeId(2, 7);
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(1));
+  expect(Service.calls[0]!.name).toBe("/motor/execute_config");
+  expect(Service.calls[0]!.request.request).toMatchObject({
+    kind: 0, targets: [{ motor_id: 2, field: 7, value: 7 }],
+  });
+  Service.calls[0]!.complete({ result: result(Service.calls[0]!.request.request.request_id, 1) });
+  await vi.waitFor(() => expect(Service.calls).toHaveLength(2));
+  expect(Service.calls[1]!.name).toBe("/motor/get_device_info");
+  Service.calls[1]!.complete({
+    info: {
+      topology: [
+        { motor_id: 5, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 },
+        { motor_id: 7, protocol: 1, model_name: "cerb_r48_101", capability_flags: 9 },
+      ],
+      params: [{
+        motor_id: 7, dev_init_state: 2, rec_pos_min: -1, rec_pos_max: 1,
+        rec_vel_limit: 2, rec_torque_limit: 3, rec_safety: 0, rec_direction: 0,
+        dev_pos_min: -1, dev_pos_max: 1, dev_vel_limit: 2, dev_torque_limit: 3,
+        dev_safety: 0, dev_direction: 0, rec_t_max: 45, dev_t_max: 45, rec_node_id: 7, dev_node_id: 7,
+        rec_kp_max: 100, dev_kp_max: 100, rec_kd_max: 20, dev_kd_max: 20,
+        rec_p_max: 3.14, dev_p_max: 3.14, rec_v_max: 3.14, dev_v_max: 3.14,
+      }],
+    },
+  });
+  expect(await pId).toBe(true);
+  expect(store.selectedId).toBe(7);
+  expect(store.paramCache.has(2)).toBe(false);
+  expect(store.paramCache.has(7)).toBe(true);
+  expect(store.results.get("paramResult").text).toContain("电机 2 ID 已修改为 7 并回读核验");
 
   ros.disconnect();
 });

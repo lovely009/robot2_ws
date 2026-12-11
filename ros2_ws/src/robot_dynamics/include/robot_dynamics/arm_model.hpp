@@ -42,6 +42,12 @@ public:
 
   bool has_joint(const std::string & name) const noexcept;
 
+  // 返回以 name 为祖先的全部可动关节（含标量与非标量；Pinocchio 已折叠 fixed 关节）。
+  std::vector<std::string> descendant_joint_names(const std::string & name) const;
+
+  // 返回从 name 到根路径上的全部可动祖先关节（不含 universe 与 fixed 关节）。
+  std::vector<std::string> ancestor_joint_names(const std::string & name) const;
+
   // 按名字更新内部构型；未出现的关节保留上一次的值（初始为 neutral）。
   // 返回未能生效的输入名字（模型里不存在，或存在但非可控），个别多余名字不会
   // 导致整帧拒绝。/joint_states 常带夹爪等无关关节，由调用方决定如何诊断。
@@ -57,6 +63,14 @@ public:
   GravityTorqueResult gravity_torque_at(
       const std::vector<std::string> & names,
       const std::vector<double> & positions) const;
+
+  // 实时路径无分配接口：按 joint_names() 下标写入位置并直接返回 Pinocchio data_.g。
+  void set_joint_position_by_index(std::size_t index, double position) noexcept;
+  const Eigen::VectorXd & compute_gravity_torque_rt() const noexcept;
+  int joint_v_index(std::size_t index) const noexcept;
+  double joint_effort_limit(std::size_t index) const noexcept;
+  const pinocchio::Model & pinocchio_model() const noexcept { return model_; }
+  const Eigen::VectorXd & current_q() const noexcept { return q_; }
 
 private:
   std::vector<std::string> apply_input(const std::vector<std::string> & names,

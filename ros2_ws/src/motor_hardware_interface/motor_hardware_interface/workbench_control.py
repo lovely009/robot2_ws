@@ -12,7 +12,12 @@ import numpy as np
 import yaml
 
 from action_msgs.msg import GoalStatus
-from builtin_interfaces.msg import Duration
+from builtin_interfaces.msg import Duration, Time
+from firmware_msgs.msg import (
+    MotorMotionStateArray, MotorMotionStateTarget, MotorPolicyTarget,
+    MotorSystemState, NeckServoState,
+)
+from firmware_msgs.srv import SubmitPolicy
 from control_msgs.action import FollowJointTrajectory
 from control_msgs.msg import JointTolerance
 from controller_manager_msgs.srv import ListControllers, SwitchController
@@ -22,7 +27,7 @@ from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -33,761 +38,72 @@ from std_msgs.msg import Empty, Int32, String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from .feedback_publisher import build_transmission_status
-from .transmission_bridge import parse_joint_limits
-
-FRESH_NS = 500_000_000
-RPC_TIMEOUT = 2.
-ASSEMBLY_TIMEOUT = 2.
-DYNAMIC_STATUS_PERIOD = 0.2
-DYNAMIC_LIMIT_EPS = 1e-4
-TRAJECTORY_MAX_POINTS = 8192  # 与网页一致，按展开后的电机路点计数。
-HOLD_COMPLIANCE_RAD = 0.02  # 软停/重力顺从导致未指令关节或起点轻微越过耦合箱式限位的容差。
-COMPLIANCE_BULGE_RAD = 0.002  # 三次 Hermite 首段因实测初速度产生的轻微减速凸起容差。
-ACTION = '/host_control/trajectory_controller/follow_joint_trajectory'
-CHANNELS = ('position', 'velocity', 'effort')
+from .helpers import (
+    analyze_gravity_subset, disabled_config_metadata,
+    gravity_excluded_metadata, gravity_ignored_joints, resolve_gravity_urdf,
+)
+from .topic_bridge import BridgeError
+from .transmission_bridge import (
+    load_persisted_joint_limits, parse_joint_limits, save_persisted_joint_limits,
+)
 
 
-def stamp_ns(stamp):
-    return stamp.sec * 10**9 + stamp.nanosec
+from .control_mode_mixin import _ControlModeMixin, _default_spring_cap
+from .trajectory_assembly import Run, TrajectoryAssembly, TrajectoryStateSnapshot
+from .trajectory_planner import (
+    ACTION, ASSEMBLY_TIMEOUT, CERB_KP_MAX, CHANNELS, COMPLIANCE_BULGE_RAD,
+    DYNAMIC_LIMIT_EPS, DYNAMIC_STATUS_PERIOD, FRESH_NS, GRAVITY_KD_SCALE,
+    HOLD_COMPLIANCE_RAD, POLICY_RETRY_DELAY_S, POLICY_RETRY_MAX,
+    RELEASE_HOLD_FRAME_ID, RPC_TIMEOUT, TRAJECTORY_MAX_POINTS,
+    VAXOR_KP_MAX, VAXOR_KP_TO_WIRE, WorkbenchModel,
+    _bounds_close, fresh, stamp_ns,
+)
 
 
-def fresh(stamp, now):
-    if stamp <= 0 or not -50_000_000 <= now - stamp <= FRESH_NS:
-        raise ValueError('输入或反馈时间戳无效、过期或来自未来')
-
-
-class WorkbenchModel:
-    """公开转换接口；所有未指定关节只从本次新鲜实测生成静止保持。"""
-    def __init__(self, config_file, urdf_file):
-        try:
-            self.model = Model.load(config_file)
-        except (ValueError, RuntimeError) as error:
-            raise ValueError(str(error)) from error
-        self.joint_names = list(self.model.joint_names)
-        self.ids = dict(self.model.actuator_ids)
-        self.names_by_id = {value: key for key, value in self.ids.items()}
-        if (not self.joint_names or not 0 < len(self.ids) <= 48
-                or len(self.names_by_id) != len(self.ids)
-                or any(not 1 <= value <= 64 for value in self.ids.values())):
-            raise ValueError('模型 motor_id 必须唯一、位于 1..64 且最多 48 台')
-        with open(config_file, encoding='utf-8') as handle:
-            hardware = yaml.safe_load(handle)['motor_hardware']
-        motors = hardware['motors']
-        self.policy_defaults = {}
-        for name, motor_id in self.ids.items():
-            command = motors[name].get('command') or {}
-            gains = {key: command.get(key) for key in ('kp', 'kd')}
-            if all(type(value) in (int, float) and math.isfinite(value) and value >= 0
-                   for value in gains.values()):
-                self.policy_defaults[motor_id] = gains
-        root = ET.parse(urdf_file).getroot()
-        joints = root.findall('joint')
-        nodes = {joint.get('name'): joint for joint in joints}
-        if (root.tag != 'robot' or len(nodes) != len(joints)
-                or any('xacro' in element.tag for element in root.iter())):
-            raise ValueError('必须提供关节名唯一、展开后的 URDF')
-        self.limits = {}
-        for name in self.joint_names:
-            joint = nodes.get(name)
-            if (joint is None or joint.get('type') not in ('revolute', 'prismatic', 'continuous')
-                    or joint.find('mimic') is not None):
-                raise ValueError(f'{name} 必须是 URDF 中独立的活动关节')
-            limit = joint.find('limit')
-            try:
-                velocity, effort = float(limit.get('velocity')), float(limit.get('effort'))
-                lower, upper = -math.inf, math.inf
-                if joint.get('type') != 'continuous':
-                    lower, upper = float(limit.get('lower')), float(limit.get('upper'))
-                    if not math.isfinite(lower) or not math.isfinite(upper) or lower >= upper:
-                        raise ValueError()
-                if not all(math.isfinite(v) and v > 0 for v in (velocity, effort)):
-                    raise ValueError()
-            except (AttributeError, TypeError, ValueError) as error:
-                raise ValueError(f'{name} 缺少有效的 URDF P/V/E 限位') from error
-            self.limits[name] = lower, upper, velocity, effort
-        workspace_config = {}
-        if hardware.get('coupled_limits_file'):
-            path = Path(config_file).resolve().parent / hardware['coupled_limits_file']
-            workspace_config = yaml.safe_load(path.read_text(encoding='utf-8'))
-            for name, bounds in workspace_config['joint_limits'].items():
-                if name not in self.limits:
-                    continue
-                lower, upper, velocity, effort = self.limits[name]
-                if len(bounds) != 2 or not all(math.isfinite(v) for v in bounds):
-                    raise ValueError(f'{name} 的耦合模型位置限位无效')
-                lower, upper = max(lower, bounds[0]), min(upper, bounds[1])
-                if lower >= upper:
-                    raise ValueError(f'{name} 的耦合模型与 URDF 位置范围无交集')
-                self.limits[name] = lower, upper, velocity, effort
-        # 部分注册组使用输入轴回退，只为会话中完整的输出关节对加载耦合区域。
-        groups = {name: group for name, group in workspace_config.get('coupled_limits', {}).items()
-                  if set(group['joints']).issubset(self.joint_names)}
-        self.workspace = CoupledLimits(groups, self.joint_names)
-        coupled_names = {joint for group in groups.values() for joint in group['joints']}
-        self.dynamic_joint_names = [name for name in self.joint_names if name in coupled_names]
-        coupled_tx_joints = {
-            joint for group in self.model.groups if len(group.joints) > 1 for joint in group.joints
-        }
-        self._coupled_joint_indices = [
-            idx for idx, name in enumerate(self.joint_names) if name in coupled_tx_joints
-        ]
-        zero = self.model.actuator_to_joint({a: Axis() for a in self.ids})
-        self.position_tolerance = dict.fromkeys(self.joint_names, 1e-7)
-        for actuator in self.ids:
-            delta = self.model.actuator_to_joint({a: Axis(
-                12.5 / 32767 if a == actuator else 0.) for a in self.ids})
-            for name in self.joint_names:
-                # 两次量化测量的差最多一格，再由同一传动 Model 换算到关节。
-                self.position_tolerance[name] += abs(delta[name].position - zero[name].position)
-
-    def active_limits(self, positions, *, groups=None):
-        selected = self.workspace.groups if groups is None else groups
-        if not all(name in positions and math.isfinite(positions[name])
-                   for group in selected for name in self.workspace.groups[group][0]):
-            raise ValueError('动态限位缺少有效关节位置')
-        self.workspace.validate(positions, groups=selected)
-        return self.workspace.active_limits(
-            {name: bounds[:2] for name, bounds in self.limits.items()}, positions, groups=selected)
-
-    def feedback(self, message, now_ns):
-        fresh(stamp_ns(message.header.stamp), now_ns)
-        names = list(message.name)
-        if (len(names) != len(set(names)) or not set(self.joint_names).issubset(names)
-                or any(len(values) != len(names) for values in
-                       (message.position, message.velocity, message.effort))):
-            raise ValueError('反馈必须包含全部受控关节及完整 P/V/E')
-        result = {name: Axis(p, v, e) for name, p, v, e in zip(
-            names, message.position, message.velocity, message.effort) if name in self.limits}
-        if not all(math.isfinite(v) for axis in result.values()
-                   for v in (axis.position, axis.velocity, axis.effort)):
-            raise ValueError('反馈包含非有限值')
-        # MCU 量化可能把边界回读推到相邻无效网格。仅在一格量化误差内
-        # 归一实测保持位置；显式目标仍使用原值执行严格的耦合区域校验。
-        for joints, lower, step, _ in self.workspace.groups.values():
-            for name, origin in zip(joints, lower):
-                axis = result[name]
-                tolerance = self.position_tolerance[name]
-                minimum, maximum = self.limits[name][:2]
-                if not minimum - tolerance <= axis.position <= maximum + tolerance:
-                    continue
-                grid_position = float(origin + round((axis.position - origin) / step) * step)
-                if abs(axis.position - grid_position) <= tolerance:
-                    result[name] = Axis(grid_position, axis.velocity, axis.effort)
-        return result
-
-    def _complete(self, targets, measured):
-        if set(measured) != set(self.joint_names):
-            raise ValueError('缺少全模型新鲜反馈')
-        result = {name: targets.get(name, Axis(measured[name].position))
-                  for name in self.joint_names}
-        for name, axis in result.items():
-            lower, upper, velocity, effort = self.limits[name]
-            uncommanded = name not in targets
-            values = []
-            for idx, (value, low, high) in enumerate(((axis.position, lower, upper),
-                                                      (axis.velocity, -velocity, velocity),
-                                                      (axis.effort, -effort, effort))):
-                if not math.isfinite(value):
-                    raise ValueError(f'{name} 目标非有限或超过 URDF P/V/E 限位')
-                if low <= value <= high:
-                    values.append(value)
-                else:
-                    bounded = low if value < low else high
-                    # 未指令保持关节允许软停/重力顺从产生的微小越界并钳位到边界；
-                    # 显式目标仅消除 float32 传输舍入误差。
-                    if idx == 0 and uncommanded and abs(value - bounded) <= HOLD_COMPLIANCE_RAD:
-                        values.append(bounded)
-                    elif math.isclose(value, bounded, rel_tol=2**-24, abs_tol=2**-150):
-                        values.append(bounded)
-                    else:
-                        raise ValueError(f'{name} 目标非有限或超过 URDF P/V/E 限位')
-            result[name] = Axis(*values)
-        # 其他组可原位保持；只校验本次会运动或施力的耦合组。
-        moving_groups = [name for name, (joints, _, _, _) in self.workspace.groups.items()
-                         if any(joint in targets and (
-                                result[joint].position != measured[joint].position
-                                or result[joint].velocity != 0. or result[joint].effort != 0.)
-                                for joint in joints)]
-        self.workspace.validate({name: axis.position for name, axis in result.items()}, groups=moving_groups)
-        # 同一 Model 验证完整传动组，禁止在客户端再实现混控。
-        self.model.joint_to_actuator(result)
-        return result
-
-    def _motors(self, targets, measured=None):
-        ids = [target.motor_id for target in targets]
-        if len(ids) != len(set(ids)) or not set(ids).issubset(self.names_by_id):
-            raise ValueError('motor_id 重复或不属于模型')
-        values = {self.names_by_id[p.motor_id]: Axis(p.position, p.velocity, p.effort)
-                  for p in targets}
-        if measured is not None:
-            holds = self.model.joint_to_actuator(
-                {name: Axis(axis.position) for name, axis in measured.items()})
-            values = {name: values.get(name, axis) for name, axis in holds.items()}
-        for group in self.model.groups:
-            present = set(group.actuators).intersection(values)
-            if present and present != set(group.actuators):
-                raise ValueError(f'{group.name} 必须提供完整传动组')
-        try:
-            return self.model.actuator_to_joint(values)
-        except (ValueError, RuntimeError) as error:
-            raise ValueError(str(error)) from error
-
-    def manual(self, message, measured, now_ns):
-        fresh(stamp_ns(message.header.stamp), now_ns)
-        if not 0 < message.count == len(message.targets) <= 37:
-            raise ValueError('手动快照数量无效')
-        values = self._complete(self._motors(message.targets, measured), measured)
-        return [getattr(values[name], channel) for name in self.joint_names for channel in CHANNELS]
-
-    def joint_target(self, message, measured, now_ns, previous=None):
-        fresh(stamp_ns(message.header.stamp), now_ns)
-        names = list(message.name)
-        if (not names or len(names) != len(set(names)) or not set(names).issubset(self.joint_names)
-                or len(message.position) != len(names) or message.velocity or message.effort):
-            raise ValueError('连续目标必须为模型内唯一关节及完整位置，不接受速度/力矩')
-        targets = dict(previous or {})
-        targets.update({name: Axis(value) for name, value in zip(names, message.position)})
-        values = self._complete(targets, measured)
-        output = JointState(name=self.joint_names, position=[values[n].position for n in self.joint_names])
-        output.header.stamp = message.header.stamp
-        return output
-
-    def joint_trajectory(self, message, measured, now_ns, *, linear=False):
-        if stamp_ns(message.header.stamp):
-            fresh(stamp_ns(message.header.stamp), now_ns)
-        names = list(message.joint_names)
-        if (not names or not message.points or len(names) != len(set(names))
-                or not set(names).issubset(self.joint_names)):
-            raise ValueError('轨迹为空、关节名重复或不属于模型')
-        if set(measured) != set(self.joint_names):
-            raise ValueError('缺少全模型新鲜反馈')
-        # Input stamp checks freshness; admission/switch latency must not shorten validated segments.
-        J = len(self.joint_names)
-        N = len(message.points)
-        joint_index = {n: j for j, n in enumerate(self.joint_names)}
-        col_idx = [joint_index[n] for n in names]
-        m_pos = np.array([measured[n].position for n in self.joint_names], dtype=np.float64)
-        m_vel = np.array([measured[n].velocity for n in self.joint_names], dtype=np.float64)
-        P = np.broadcast_to(m_pos, (N, J)).copy()
-        V = np.zeros((N, J), dtype=np.float64)
-        times_ns = np.empty(N, dtype=np.int64)
-        expected_len = len(names)
-        previous = 0
-        for index, point in enumerate(message.points):
-            t = stamp_ns(point.time_from_start)
-            if (not 0 <= point.time_from_start.nanosec < 10**9 or t < 0
-                    or t > 0xFFFFFFFF * 10**6 or (index and t <= previous)):
-                raise ValueError('轨迹时间必须非负、严格递增且可由状态毫秒表示')
-            if (len(point.positions) != expected_len
-                    or any(values and len(values) != expected_len
-                           for values in (point.velocities, point.effort, point.accelerations))):
-                raise ValueError('轨迹通道长度不匹配')
-            if point.accelerations:
-                raise ValueError('当前 P/V 轨迹入口不支持 acceleration')
-            if any(not math.isfinite(e) or e != 0 for e in point.effort):
-                raise ValueError('JTC 仅占 P/V；轨迹非零 effort 无执行接口，请使用手动 P/V/E')
-            times_ns[index] = t
-            previous = t
-            P[index, col_idx] = point.positions
-            if point.velocities:
-                V[index, col_idx] = point.velocities
-
-        lo = np.array([self.limits[n][0] for n in self.joint_names], dtype=np.float64)
-        hi = np.array([self.limits[n][1] for n in self.joint_names], dtype=np.float64)
-        vl = np.array([self.limits[n][2] for n in self.joint_names], dtype=np.float64)
-
-        if not np.isfinite(P).all():
-            i, j = np.argwhere(~np.isfinite(P))[0]
-            raise ValueError(f'{self.joint_names[j]} 目标非有限或超过 URDF P/V/E 限位')
-        if not np.isfinite(V).all():
-            i, j = np.argwhere(~np.isfinite(V))[0]
-            raise ValueError(f'{self.joint_names[j]} 目标非有限或超过 URDF P/V/E 限位')
-
-        commanded_mask = np.zeros(J, dtype=bool)
-        commanded_mask[col_idx] = True
-        start_idx = 1 if times_ns[0] == 0 else 0
-        for j in range(J):
-            if commanded_mask[j]:
-                continue
-            if m_pos[j] < lo[j] and lo[j] - m_pos[j] <= HOLD_COMPLIANCE_RAD:
-                P[start_idx:, j] = lo[j]
-            elif m_pos[j] > hi[j] and m_pos[j] - hi[j] <= HOLD_COMPLIANCE_RAD:
-                P[start_idx:, j] = hi[j]
-
-        bad_p = (P < lo) | (P > hi)
-        if bad_p.any():
-            for i, j in np.argwhere(bad_p):
-                bounded = float(lo[j] if P[i, j] < lo[j] else hi[j])
-                if (i == 0 and times_ns[0] == 0
-                        and abs(float(P[i, j]) - bounded) <= HOLD_COMPLIANCE_RAD
-                        and P[i, j] == m_pos[j]):
-                    continue
-                if not math.isclose(float(P[i, j]), bounded, rel_tol=2**-24, abs_tol=2**-150):
-                    raise ValueError(f'{self.joint_names[j]} 目标非有限或超过 URDF P/V/E 限位')
-                P[i, j] = bounded
-        bad_v = (V < -vl) | (V > vl)
-        if bad_v.any():
-            for i, j in np.argwhere(bad_v):
-                bounded = float(-vl[j] if V[i, j] < -vl[j] else vl[j])
-                if not math.isclose(float(V[i, j]), bounded, rel_tol=2**-24, abs_tol=2**-150):
-                    raise ValueError(f'{self.joint_names[j]} 目标非有限或超过 URDF P/V/E 限位')
-                V[i, j] = bounded
-
-        if times_ns[0] == 0:
-            pos_tol = (np.full(J, 1e-7, dtype=np.float64) if linear
-                       else np.array([self.position_tolerance[n] for n in self.joint_names], dtype=np.float64))
-            if np.any(np.abs(P[0] - m_pos) > pos_tol):
-                raise ValueError('零时刻目标未对齐实测位置，请改用未来路点')
-            P[0] = m_pos
-            V[0] = m_vel
-            for j, name in enumerate(self.joint_names):
-                for arr, low, high in ((P, lo[j], hi[j]), (V, -vl[j], vl[j])):
-                    val = float(arr[0, j])
-                    if not math.isfinite(val):
-                        raise ValueError(f'{name} 目标非有限或超过 URDF P/V/E 限位')
-                    if not low <= val <= high:
-                        bounded = low if val < low else high
-                        if arr is P and abs(val - bounded) <= HOLD_COMPLIANCE_RAD:
-                            continue
-                        if not math.isclose(val, bounded, rel_tol=2**-24, abs_tol=2**-150):
-                            raise ValueError(f'{name} 目标非有限或超过 URDF P/V/E 限位')
-                        arr[0, j] = bounded
-
-        for group_name, (joints, lower, step, mask) in self.workspace.groups.items():
-            j0, j1 = joint_index[joints[0]], joint_index[joints[1]]
-            if not commanded_mask[j0] and not commanded_mask[j1]:
-                continue
-            moving = (P[:, j0] != m_pos[j0]) | (P[:, j1] != m_pos[j1]) | (V[:, j0] != 0.0) | (V[:, j1] != 0.0)
-            if moving.any():
-                c0 = (P[moving, j0] - float(lower[0])) / step
-                c1 = (P[moving, j1] - float(lower[1])) / step
-                if not (np.isfinite(c0).all() and np.isfinite(c1).all()):
-                    raise ValueError(f'{group_name} 两轴组合超出 CAD 可动区域，请先将另一轴移回零位附近')
-                lo0 = np.floor(c0 + 1e-8).astype(int)
-                hi0 = np.ceil(c0 - 1e-8).astype(int)
-                lo1 = np.floor(c1 + 1e-8).astype(int)
-                hi1 = np.ceil(c1 - 1e-8).astype(int)
-                h0, h1 = mask.shape
-                if ((lo0 < 0).any() or (lo1 < 0).any() or (hi0 >= h0).any() or (hi1 >= h1).any()
-                        or not (mask[lo0, lo1] & mask[lo0, hi1] & mask[hi0, lo1] & mask[hi0, hi1]).all()):
-                    raise ValueError(f'{group_name} 两轴组合超出 CAD 可动区域，请先将另一轴移回零位附近')
-
-        if N > 32:
-            stride = max(16, N // 32)
-            idx_set = {0, N - 1, *range(0, N, stride)}
-            for j in self._coupled_joint_indices:
-                if commanded_mask[j]:
-                    idx_set.add(int(np.argmin(P[:, j])))
-                    idx_set.add(int(np.argmax(P[:, j])))
-            check_indices = sorted(idx_set)
-        else:
-            check_indices = range(N)
-        for i in check_indices:
-            self.model.joint_to_actuator(
-                {name: Axis(float(P[i, j]), float(V[i, j])) for j, name in enumerate(self.joint_names)})
-
-        P_prev = np.vstack([m_pos[None, :], P[:-1]])
-        V_prev = np.vstack([m_vel[None, :], V[:-1]])
-        dt_arr = np.diff(np.concatenate(([0], times_ns))) / 1e9
-        nz = dt_arr > 0
-        if nz.any():
-            p0, p1 = P_prev[nz], P[nz]
-            v0, v1 = V_prev[nz], V[nz]
-            dt = dt_arr[nz, None]
-            seg_lo = np.broadcast_to(lo, p0.shape).copy()
-            seg_hi = np.broadcast_to(hi, p0.shape).copy()
-            if len(p0):
-                for j in range(J):
-                    if linear:
-                        if 0 < lo[j] - m_pos[j] <= HOLD_COMPLIANCE_RAD:
-                            seg_lo[0, j] = float(m_pos[j])
-                        elif 0 < m_pos[j] - hi[j] <= HOLD_COMPLIANCE_RAD:
-                            seg_hi[0, j] = float(m_pos[j])
-                    else:
-                        if lo[j] - HOLD_COMPLIANCE_RAD <= m_pos[j] <= lo[j] + COMPLIANCE_BULGE_RAD:
-                            seg_lo[0, j] = max(
-                                float(lo[j] - HOLD_COMPLIANCE_RAD),
-                                min(float(m_pos[j]), float(lo[j])) - COMPLIANCE_BULGE_RAD,
-                            )
-                        if hi[j] - COMPLIANCE_BULGE_RAD <= m_pos[j] <= hi[j] + HOLD_COMPLIANCE_RAD:
-                            seg_hi[0, j] = min(
-                                float(hi[j] + HOLD_COMPLIANCE_RAD),
-                                max(float(m_pos[j]), float(hi[j])) + COMPLIANCE_BULGE_RAD,
-                            )
-            if linear:
-                bad_pos = (p0 < seg_lo) | (p0 > seg_hi) | (p1 < lo) | (p1 > hi)
-                if bad_pos.any():
-                    _, j = np.argwhere(bad_pos)[0]
-                    raise ValueError(f'{self.joint_names[j]} 线性插值越过位置限位')
-                speed = (p1 - p0) / dt
-                bad_vel = ~np.isfinite(speed) | (np.abs(speed) > vl + 1e-7)
-                if bad_vel.any():
-                    _, j = np.argwhere(bad_vel)[0]
-                    raise ValueError(f'{self.joint_names[j]} 线性插值越过速度限位')
-            else:
-                a = 2.0 * p0 - 2.0 * p1 + dt * (v0 + v1)
-                b = -3.0 * p0 + 3.0 * p1 - dt * (2.0 * v0 + v1)
-                c = dt * v0
-                lo_tol, hi_tol = seg_lo - 1e-7, seg_hi + 1e-7
-                bad_pos = (p0 < lo_tol) | (p0 > hi_tol) | (p1 < lo - 1e-7) | (p1 > hi + 1e-7)
-                has_a = np.abs(a) > 1e-14
-                disc = 4.0 * b * b - 12.0 * a * c
-                has_roots = has_a & (disc >= 0.0)
-                sqrt_disc = np.sqrt(np.where(has_roots, disc, 0.0))
-                denom_a = np.where(has_a, 6.0 * a, 1.0)
-                for s in ((-2.0 * b + sqrt_disc) / denom_a, (-2.0 * b - sqrt_disc) / denom_a):
-                    in_seg = has_roots & (s >= 0.0) & (s <= 1.0)
-                    if in_seg.any():
-                        pos_s = ((a * s + b) * s + c) * s + p0
-                        bad_pos |= in_seg & ((pos_s < lo_tol) | (pos_s > hi_tol))
-                has_b = (~has_a) & (np.abs(b) > 1e-14)
-                sb = -c / np.where(has_b, 2.0 * b, 1.0)
-                in_seg_b = has_b & (sb >= 0.0) & (sb <= 1.0)
-                if in_seg_b.any():
-                    pos_sb = ((a * sb + b) * sb + c) * sb + p0
-                    bad_pos |= in_seg_b & ((pos_sb < lo_tol) | (pos_sb > hi_tol))
-                if bad_pos.any():
-                    _, j = np.argwhere(bad_pos)[0]
-                    raise ValueError(f'{self.joint_names[j]} JTC 插值越过位置限位')
-
-                v_tol = vl + 1e-7
-                bad_vel = (np.abs(v0) > v_tol) | (np.abs(v1) > v_tol)
-                sv = -b / np.where(has_a, 3.0 * a, 1.0)
-                in_seg_v = has_a & (sv >= 0.0) & (sv <= 1.0)
-                if in_seg_v.any():
-                    vel_sv = np.abs((3.0 * a * sv * sv + 2.0 * b * sv + c) / dt)
-                    bad_vel |= in_seg_v & (vel_sv > v_tol)
-                if bad_vel.any():
-                    _, j = np.argwhere(bad_vel)[0]
-                    raise ValueError(f'{self.joint_names[j]} JTC 插值越过速度限位')
-
-            dt1 = dt_arr[nz]
-            for group, (joints, lower, step, mask) in self.workspace.groups.items():
-                j0, j1 = joint_index[joints[0]], joint_index[joints[1]]
-                if not commanded_mask[j0] and not commanded_mask[j1]:
-                    continue
-                o0, o1 = float(lower[0]), float(lower[1])
-                h0, h1 = mask.shape
-                x0, y0 = P_prev[nz, j0].copy(), P_prev[nz, j1].copy()
-                x3, y3 = P[nz, j0], P[nz, j1]
-                if len(x0):
-                    if m_pos[j0] < lo[j0] and lo[j0] - m_pos[j0] <= HOLD_COMPLIANCE_RAD:
-                        x0[0] = float(lo[j0])
-                    elif m_pos[j0] > hi[j0] and m_pos[j0] - hi[j0] <= HOLD_COMPLIANCE_RAD:
-                        x0[0] = float(hi[j0])
-                    if m_pos[j1] < lo[j1] and lo[j1] - m_pos[j1] <= HOLD_COMPLIANCE_RAD:
-                        y0[0] = float(lo[j1])
-                    elif m_pos[j1] > hi[j1] and m_pos[j1] - hi[j1] <= HOLD_COMPLIANCE_RAD:
-                        y0[0] = float(hi[j1])
-                if linear:
-                    x1, y1, x2, y2 = x0, y0, x3, y3
-                else:
-                    x1 = x0 + dt1 * V_prev[nz, j0] / 3.0
-                    y1 = y0 + dt1 * V_prev[nz, j1] / 3.0
-                    x2 = x3 - dt1 * V[nz, j0] / 3.0
-                    y2 = y3 - dt1 * V[nz, j1] / 3.0
-                x_min = np.minimum(np.minimum(x0, x1), np.minimum(x2, x3))
-                x_max = np.maximum(np.maximum(x0, x1), np.maximum(x2, x3))
-                y_min = np.minimum(np.minimum(y0, y1), np.minimum(y2, y3))
-                y_max = np.maximum(np.maximum(y0, y1), np.maximum(y2, y3))
-                lo0 = np.floor((x_min - o0) / step + 1e-8).astype(int)
-                hi0 = np.ceil((x_max - o0) / step - 1e-8).astype(int)
-                lo1 = np.floor((y_min - o1) / step + 1e-8).astype(int)
-                hi1 = np.ceil((y_max - o1) / step - 1e-8).astype(int)
-                for k in range(len(dt1)):
-                    if (x0[k] == x3[k] == x1[k] == x2[k]
-                            and y0[k] == y3[k] == y1[k] == y2[k]):
-                        continue
-                    if (0 <= lo0[k] <= hi0[k] < h0 and 0 <= lo1[k] <= hi1[k] < h1
-                            and mask[lo0[k]:hi0[k] + 1, lo1[k]:hi1[k] + 1].all()):
-                        continue
-                    pending = [(((float(x0[k]), float(y0[k])), (float(x1[k]), float(y1[k])),
-                                 (float(x2[k]), float(y2[k])), (float(x3[k]), float(y3[k]))), 0)]
-                    while pending:
-                        controls, depth = pending.pop()
-                        c0, c1, c2, c3 = controls
-                        bx_min = min(c0[0], c1[0], c2[0], c3[0])
-                        bx_max = max(c0[0], c1[0], c2[0], c3[0])
-                        by_min = min(c0[1], c1[1], c2[1], c3[1])
-                        by_max = max(c0[1], c1[1], c2[1], c3[1])
-                        blo0 = math.floor((bx_min - o0) / step + 1e-8)
-                        bhi0 = math.ceil((bx_max - o0) / step - 1e-8)
-                        blo1 = math.floor((by_min - o1) / step + 1e-8)
-                        bhi1 = math.ceil((by_max - o1) / step - 1e-8)
-                        if (0 <= blo0 <= bhi0 < h0 and 0 <= blo1 <= bhi1 < h1
-                                and mask[blo0:bhi0 + 1, blo1:bhi1 + 1].all()):
-                            continue
-                        if depth == 12:
-                            raise ValueError(f'{group} JTC 插值两轴组合超出 CAD 可动区域')
-                        m01x, m01y = (c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5
-                        m12x, m12y = (c1[0] + c2[0]) * 0.5, (c1[1] + c2[1]) * 0.5
-                        m23x, m23y = (c2[0] + c3[0]) * 0.5, (c2[1] + c3[1]) * 0.5
-                        q01x, q01y = (m01x + m12x) * 0.5, (m01y + m12y) * 0.5
-                        q12x, q12y = (m12x + m23x) * 0.5, (m12y + m23y) * 0.5
-                        mid = ((q01x + q12x) * 0.5, (q01y + q12y) * 0.5)
-                        pending.append(((mid, (q12x, q12y), (m23x, m23y), c3), depth + 1))
-                        pending.append(((c0, (m01x, m01y), (q01x, q01y), mid), depth + 1))
-
-        output = JointTrajectory(joint_names=self.joint_names)
-        output.header.frame_id = message.header.frame_id
-        P_list = P.tolist()
-        V_list = [] if linear else V.tolist()
-        times_list = times_ns.tolist()
-        output.points = [
-            JointTrajectoryPoint(
-                positions=P_list[i],
-                velocities=[] if linear else V_list[i],
-                time_from_start=Duration(sec=t // 10**9, nanosec=t % 10**9),
-            )
-            for i, t in enumerate(times_list)
-        ]
-        return output
-
-    def _interval(self, before, after, dt, *, linear=False):
-        # JTC P/V 使用三次 Hermite；端点合法还不足以保证段内位置/速度合法。
-        for name in self.joint_names:
-            p, q = before[name], after[name]
-            if dt == 0:
-                if abs(p.position - q.position) > 1e-7 or abs(p.velocity - q.velocity) > 1e-7:
-                    raise ValueError('零时刻目标必须与实测 P/V 连续')
-                continue
-            lower, upper, velocity, _ = self.limits[name]
-            if linear:
-                eff_lo = p.position if (math.isfinite(p.position) and p.position < lower
-                                        and lower - p.position <= HOLD_COMPLIANCE_RAD) else lower
-                eff_hi = p.position if (math.isfinite(p.position) and p.position > upper
-                                        and p.position - upper <= HOLD_COMPLIANCE_RAD) else upper
-                if not eff_lo <= p.position <= eff_hi or not lower <= q.position <= upper:
-                    raise ValueError(f'{name} 线性插值越过位置限位')
-                speed = (q.position - p.position)/dt
-                if not math.isfinite(speed) or abs(speed) > velocity+1e-7:
-                    raise ValueError(f'{name} 线性插值越过速度限位')
-                continue
-            eff_lo = (max(lower - HOLD_COMPLIANCE_RAD, min(p.position, lower) - COMPLIANCE_BULGE_RAD)
-                      if (math.isfinite(p.position)
-                          and lower - HOLD_COMPLIANCE_RAD <= p.position <= lower + COMPLIANCE_BULGE_RAD)
-                      else lower)
-            eff_hi = (min(upper + HOLD_COMPLIANCE_RAD, max(p.position, upper) + COMPLIANCE_BULGE_RAD)
-                      if (math.isfinite(p.position)
-                          and upper - COMPLIANCE_BULGE_RAD <= p.position <= upper + HOLD_COMPLIANCE_RAD)
-                      else upper)
-            if not lower - 1e-7 <= q.position <= upper + 1e-7:
-                raise ValueError(f'{name} JTC 插值越过位置限位')
-            a = 2*p.position - 2*q.position + dt*(p.velocity + q.velocity)
-            b = -3*p.position + 3*q.position - dt*(2*p.velocity + q.velocity)
-            c = dt*p.velocity
-            position_times = [0., 1.]
-            if abs(a) > 1e-14:
-                discriminant = 4*b*b - 12*a*c
-                if discriminant >= 0:
-                    position_times.extend(((-2*b + math.sqrt(discriminant))/(6*a),
-                                           (-2*b - math.sqrt(discriminant))/(6*a)))
-            elif abs(b) > 1e-14:
-                position_times.append(-c/(2*b))
-            lo_tol, hi_tol = eff_lo - 1e-7, eff_hi + 1e-7
-            p0 = p.position
-            for s in position_times:
-                if 0 <= s <= 1:
-                    pos = ((a*s + b)*s + c)*s + p0
-                    if not lo_tol <= pos <= hi_tol:
-                        raise ValueError(f'{name} JTC 插值越过位置限位')
-            velocity_times = [0., 1.] + ([-b/(3*a)] if abs(a) > 1e-14 else [])
-            v_tol = velocity + 1e-7
-            for s in velocity_times:
-                if 0 <= s <= 1:
-                    if abs((3*a*s*s + 2*b*s + c)/dt) > v_tol:
-                        raise ValueError(f'{name} JTC 插值越过速度限位')
-        if dt > 0:
-            self._workspace_interval(before, after, dt, linear=linear)
-
-    def _workspace_interval(self, before, after, dt, *, linear):
-        for group, (joints, lower, step, mask) in self.workspace.groups.items():
-            j0, j1 = joints
-            o0, o1 = float(lower[0]), float(lower[1])
-            h0, h1 = mask.shape
-            start = (before[j0].position, before[j1].position)
-            end = (after[j0].position, after[j1].position)
-            control_start = start if linear else (
-                before[j0].position + dt * before[j0].velocity / 3,
-                before[j1].position + dt * before[j1].velocity / 3)
-            control_end = end if linear else (
-                after[j0].position - dt * after[j0].velocity / 3,
-                after[j1].position - dt * after[j1].velocity / 3)
-            if start == end == control_start == control_end:
-                continue
-            # Hermite 转 Bezier 后，控制点的包围框包含整段曲线。
-            # 仅当框内全部网格有效才放行，二分收紧框，无法证明合法则拒绝。
-            pending = [((start, control_start, control_end, end), 0)]
-            while pending:
-                controls, depth = pending.pop()
-                c0, c1, c2, c3 = controls
-                x_min = min(c0[0], c1[0], c2[0], c3[0])
-                x_max = max(c0[0], c1[0], c2[0], c3[0])
-                y_min = min(c0[1], c1[1], c2[1], c3[1])
-                y_max = max(c0[1], c1[1], c2[1], c3[1])
-                lo0 = math.floor((x_min - o0) / step + 1e-8)
-                hi0 = math.ceil((x_max - o0) / step - 1e-8)
-                lo1 = math.floor((y_min - o1) / step + 1e-8)
-                hi1 = math.ceil((y_max - o1) / step - 1e-8)
-                if (0 <= lo0 <= hi0 < h0 and 0 <= lo1 <= hi1 < h1
-                        and mask[lo0:hi0 + 1, lo1:hi1 + 1].all()):
-                    continue
-                if depth == 12:
-                    raise ValueError(f'{group} JTC 插值两轴组合超出 CAD 可动区域')
-                m01x, m01y = (c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5
-                m12x, m12y = (c1[0] + c2[0]) * 0.5, (c1[1] + c2[1]) * 0.5
-                m23x, m23y = (c2[0] + c3[0]) * 0.5, (c2[1] + c3[1]) * 0.5
-                q01x, q01y = (m01x + m12x) * 0.5, (m01y + m12y) * 0.5
-                q12x, q12y = (m12x + m23x) * 0.5, (m12y + m23y) * 0.5
-                rx, ry = (q01x + q12x) * 0.5, (q01y + q12y) * 0.5
-                mid = (rx, ry)
-                pending.append(((mid, (q12x, q12y), (m23x, m23y), c3), depth + 1))
-                pending.append(((c0, (m01x, m01y), (q01x, q01y), mid), depth + 1))
-
-    def motor_trajectory(self, plan, measured, now_ns, *, linear=False):
-        fresh(plan.sync_time_ns, now_ns)
-        message = JointTrajectory(joint_names=self.joint_names)
-        frames = {}
-        for point in plan.points:
-            frames.setdefault(point.time_from_start_ms, []).append(point)
-        times = list(frames)
-        if (any(not 0 <= t <= 0xFFFFFFFF for t in times)
-                or any(b <= a for a, b in zip(times, times[1:]))):
-            raise ValueError('轨迹时间必须非负、严格递增且可由状态毫秒表示')
-        for t, points in frames.items():
-            if any(not math.isfinite(p.velocity) for p in points):
-                raise ValueError('轨迹诊断速度包含非有限值')
-            # MotorTrajectory 的 velocity 仅诊断；先映射位置，再在关节空间生成切矢。
-            targets = [MotorCommandTarget(motor_id=p.motor_id, position=p.position,
-                                         velocity=0., effort=p.effort) for p in points]
-            values = self._complete(self._motors(targets), measured)
-            message.points.append(JointTrajectoryPoint(
-                positions=[values[n].position for n in self.joint_names],
-                velocities=[values[n].velocity for n in self.joint_names],
-                effort=[values[n].effort for n in self.joint_names],
-                time_from_start=Duration(sec=t // 1000, nanosec=t % 1000 * 10**6)))
-        if linear:
-            return self.joint_trajectory(message, measured, now_ns, linear=True)
-        for index in range(1, len(message.points) - 1):
-            before, point, after = message.points[index-1:index+2]
-            dt0, dt1 = (times[index] - times[index-1])/1000., (times[index+1] - times[index])/1000.
-            w1, w2 = 2*dt1 + dt0, dt1 + 2*dt0
-            for joint in range(len(self.joint_names)):
-                d0 = (point.positions[joint] - before.positions[joint])/dt0
-                d1 = (after.positions[joint] - point.positions[joint])/dt1
-                if not math.isfinite(d0) or not math.isfinite(d1):
-                    raise ValueError('轨迹差分速度非有限')
-                if d0*d1 > 0.:
-                    limit = 3*min(abs(d0), abs(d1))
-                    point.velocities[joint] = max(-limit, min(limit, (w1+w2)/(w1/d0+w2/d1)))
-        return self.joint_trajectory(message, measured, now_ns)
-
-
-@dataclass
-class MotorPlan:
-    trajectory_id: int
-    target_ids: list
-    sync_time_ns: int
-    points: list = field(default_factory=list)
-
-
-class TrajectoryAssembly:
-    def __init__(self):
-        self.pending = None
-        self.closed = set()
-
-    def abort(self):
-        if self.pending:
-            self.closed.add(self.key)
-        self.pending = None
-
-    def add(self, message, now_ns, now, *, linear=False):
-        key = (message.session_id, message.trajectory_id)
-        try:
-            fresh(message.sync_time_ns, now_ns)
-            if message.segment_count > TRAJECTORY_MAX_POINTS:
-                raise ValueError(f'轨迹分段数超过 {TRAJECTORY_MAX_POINTS}')
-            if (not 0 < message.count == len(message.points) <= 256
-                    or not 0 < message.target_count == len(message.target_ids) <= 64
-                    or len(set(message.target_ids)) != message.target_count
-                    or not 0 <= message.segment_index < message.segment_count
-                    or key in self.closed):
-                raise ValueError('轨迹分段数量、ID 或序号无效/重复')
-            signature = (key, message.sequence, message.segment_count,
-                         tuple(message.target_ids), message.sync_time_ns, linear)
-            if self.pending is None:
-                if message.segment_index != 0:
-                    raise ValueError('必须从第 0 段开始')
-                self.key, self.signature, self.started = key, signature, now
-                self.next_index, self.last_time, self.frame_ids = 0, -1, set()
-                self.pending = MotorPlan(message.trajectory_id, list(message.target_ids),
-                                         message.sync_time_ns)
-            if (signature != self.signature or message.segment_index != self.next_index
-                    or now - self.started > ASSEMBLY_TIMEOUT):
-                raise ValueError('轨迹分段乱序、重复、不一致或收集超时')
-            if len(self.pending.points) + len(message.points) > TRAJECTORY_MAX_POINTS:
-                raise ValueError(f'轨迹总路点数超过 {TRAJECTORY_MAX_POINTS}')
-            ids = set(message.target_ids)
-            for point in message.points:
-                t = point.time_from_start_ms
-                if (t < self.last_time or point.motor_id not in ids
-                        or not all(math.isfinite(v) for v in
-                                   (point.position, point.velocity, point.effort))):
-                    raise ValueError('轨迹路点乱序、ID 无效或包含非有限值')
-                if t != self.last_time:
-                    if self.last_time >= 0 and self.frame_ids != ids:
-                        raise ValueError('每个时间点必须覆盖全部轨迹电机')
-                    self.frame_ids = set()
-                    self.last_time = t
-                if point.motor_id in self.frame_ids:
-                    raise ValueError('同一电机时间戳重复')
-                self.frame_ids.add(point.motor_id)
-            self.pending.points.extend(message.points)
-            self.next_index += 1
-            if self.next_index != message.segment_count:
-                return None
-            if self.frame_ids != ids:
-                raise ValueError('末时间点缺少轨迹电机')
-            result = self.pending
-            self.abort()
-            return result
-        except ValueError:
-            self.abort()
-            self.closed.add(key)
-            raise
-
-
-@dataclass
-class TrajectoryStateSnapshot:
-    trajectory_id: int = 0
-    active: bool = False
-    completed: bool = False
-    elapsed_ms: int = 0
-    total_ms: int = 0
-
-
-@dataclass
-class Run:
-    state: TrajectoryStateSnapshot
-    epoch: int
-    handle: object = None
-    submitted: bool = False
-    result_future: object = None
-    raw_linear: bool = False
-
-
-class WorkbenchControl(Node):
+class WorkbenchControl(_ControlModeMixin, Node):
     def __init__(self, **kwargs):
         super().__init__('workbench_control', **kwargs)
         self._lock = threading.RLock()
         immutable = ParameterDescriptor(read_only=True)
         self.config_file = self.declare_parameter('config_file', '', immutable).value
+        self.full_config_file = self.declare_parameter('full_config_file', '', immutable).value
         self.urdf_file = self.declare_parameter('urdf_file', '', immutable).value
         self.model_name = self.declare_parameter('model_name', '', immutable).value
+        self.joint_limits_file = self.declare_parameter('joint_limits_file', '', immutable).value
         publish_states = self.declare_parameter('publish_joint_states', True, immutable).value
+        self._publish_states = bool(publish_states)
         self.mapping = WorkbenchModel(self.config_file, self.urdf_file)
+        self._full_model = None
+        self._full_can_id_to_actuator: dict[int, str] = {}
+        self._full_neck_idx_to_actuator: dict[int, str] = {}
+        if self.full_config_file and Path(self.full_config_file).is_file():
+            try:
+                full_m = Model.load(self.full_config_file)
+                if not set(full_m.joint_names).issubset(self.mapping.joint_names):
+                    raw_full = yaml.safe_load(Path(self.full_config_file).read_text(encoding='utf-8')) or {}
+                    motors_cfg = (raw_full.get('motor_hardware') or {}).get('motors') or {}
+                    for act_name, spec in motors_cfg.items():
+                        if not isinstance(spec, dict) or act_name not in full_m.actuator_ids:
+                            continue
+                        nsid = spec.get('neck_servo_id')
+                        if nsid not in (None, ''):
+                            self._full_neck_idx_to_actuator[int(nsid) - 1] = act_name
+                        else:
+                            self._full_can_id_to_actuator[int(full_m.actuator_ids[act_name])] = act_name
+                    self._full_model = full_m
+            except Exception as exc:
+                self.get_logger().warning(f'加载完整模型配置用于子集全身状态失败: {exc}')
         self._urdf_limits = dict(self.mapping.limits)
         self.declare_parameter('joint_limits_json', '')
+        self.declare_parameter('return_mode_json', '')
+        self._persisted_limits = {}
+        self._runtime_limits_override = False
+        if self.joint_limits_file and not self.get_parameter('joint_limits_json').value:
+            try:
+                self._persisted_limits = load_persisted_joint_limits(
+                    self.joint_limits_file, self.model_name, self.mapping.joint_names)
+            except (BridgeError, OSError) as error:
+                self.get_logger().warning(f'忽略无效持久化关节限位 {self.joint_limits_file}: {error}')
         self._limits_confirmed = not bool(self.get_parameter('joint_limits_json').value)
         self._apply_joint_limits()
         self.add_on_set_parameters_callback(self._validate_joint_limits)
@@ -800,20 +116,52 @@ class WorkbenchControl(Node):
         self._stop_policy_id = 0
         self._feedback = None
         self._feedback_received = 0.
+        self._ext_joint_states = None
+        self._ext_joint_states_received = 0.
+        self._ext_motion = None
+        self._ext_motion_received = 0.
+        self._ext_neck = None
+        self._ext_neck_received = 0.
         self._pending_follow = None
         self._follow_targets = {}
+        self._follow_commanded = set()
         self._follow_stamp = 0
+        self._last_published_follow_ns = 0
+        self._return_hot_seq = 0
         self._last_trajectory_state = TrajectoryStateSnapshot()
         self._waits, self._runs, self._switching = [], [], set()
+        self._deferred = []
         self._stop_future = self._poll_future = self._params_future = None
-        self._mode, self._reason, self._reject = 'stopped', '等待新目标', ''
+        self._gravity_param_future = None
+        self._locked_joints_future = None
+        self._motor_session_id = 0
+        self._motor_state_stamp = None
+        self._motor_state_received = 0.0
+        self._policy_enabled_ids = set()
+        self._enable_hold = False
+        self._pending_enable_hold = False
+        self._policy_mode = 'default'
+        self._mode, self._reason, self._reject, self._clamp_notice = 'stopped', '等待新目标', '', ''
         self._gravity_enabled = self._effort_gain = None
+        self._joint_effort_gains = {}
+        self._locked_joints = []
+        self._return_mode = {
+            'enabled': False,
+            'max_error_deg': 5.0,
+            'max_return_torque_nm': 2.0,
+            'kd_scale': 0.3,
+            'locked_groups': [],
+            'standard_angles_rad': {},
+        }
+        self._return_mode_dirty = False
         self._active = []
         self._controllers_ready = False
         self._last_dynamic_check = 0.0
         self._last_status_json = None
         self._last_limit_errors = None
         self._last_dynamic_limits = None
+        self._last_configured_limits = None
+        self._pending_limit_publish = False
         self._last_publish_mono = 0.0
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._status_pub = self.create_publisher(String, '/control/status', latched)
@@ -826,12 +174,33 @@ class WorkbenchControl(Node):
         self._list = self.create_client(ListControllers, '/host_control/controller_manager/list_controllers')
         self._switch = self.create_client(SwitchController, '/host_control/controller_manager/switch_controller')
         self._params = self.create_client(GetParameters, '/host_control/gravity_controller/get_parameters')
+        self._set_gravity_params = self.create_client(
+            SetParametersAtomically, '/host_control/gravity_controller/set_parameters_atomically')
+        self._submit_policy = self.create_client(SubmitPolicy, '/motor/submit_policy')
         self._action = ActionClient(self, FollowJointTrajectory, ACTION)
         self._feedback_lock = threading.Lock()
         self._feedback_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(
             JointState, '/host_control/joint_states', self._on_feedback,
             qos_profile_sensor_data, callback_group=self._feedback_group)
+        if not self._publish_states:
+            # In simulation / workbench HIL, MuJoCo or Gazebo publishes full-body /joint_states.
+            self.create_subscription(
+                JointState, '/joint_states', self._on_external_joint_states,
+                qos_profile_sensor_data, callback_group=self._feedback_group)
+        if self._full_model is not None:
+            # Under real-hardware motor_ids subsets, decode online uncontrolled motors/neck from bus feedback.
+            if self._full_can_id_to_actuator:
+                self.create_subscription(
+                    MotorMotionStateArray, '/motor/motion', self._on_external_motion,
+                    qos_profile_sensor_data, callback_group=self._feedback_group)
+            if self._full_neck_idx_to_actuator:
+                self.create_subscription(
+                    NeckServoState, '/neck/state', self._on_external_neck,
+                    qos_profile_sensor_data, callback_group=self._feedback_group)
+        self.create_subscription(
+            MotorSystemState, '/motor/state', self._locked(self._on_motor_state),
+            qos_profile_sensor_data)
         for kind, topic, callback, qos in (
             (JointState, '/control/joint_target', self._on_joint_target, 1),
             (JointTrajectory, '/control/trajectory', self._on_joint_trajectory, 10),
@@ -842,16 +211,15 @@ class WorkbenchControl(Node):
         ):
             self.create_subscription(kind, topic, self._locked(callback), qos)
         self.create_timer(.05, self._locked(self._tick))
+        self.create_timer(.25, self._locked(self._poll_gravity_params))
         self.create_timer(1., self._locked(self._poll))
         self._publish_status()
 
     def _joint_limits(self, value):
-        limits = parse_joint_limits(value, self.model_name,
-            {name: bounds[:2] for name, bounds in self._urdf_limits.items()})
-        if any(limits[name] != self._urdf_limits[name][:2]
-               for name in self.mapping.dynamic_joint_names):
-            raise ValueError('耦合关节的动态限位由模型和姿态计算，不能覆盖为静态限位')
-        return limits
+        defaults = {name: bounds[:2] for name, bounds in self._urdf_limits.items()}
+        if not value and not getattr(self, '_runtime_limits_override', False) and getattr(self, '_persisted_limits', None):
+            defaults.update(self._persisted_limits)
+        return parse_joint_limits(value, self.model_name, defaults)
 
     def _sync_hardware_limits(self, limits):
         finite = {name: bounds for name, bounds in limits.items()
@@ -893,10 +261,37 @@ class WorkbenchControl(Node):
                     if parameter.name == 'joint_limits_json':
                         if len(parameters) != 1:
                             raise ValueError('关节限位需单独原子提交')
-                        if self._busy or self._runs or self._active:
-                            raise ValueError('请先停止控制器，再修改关节限位')
-                        self._sync_hardware_limits(self._joint_limits(parameter.value))
-            except ValueError as error:
+                        active_motion = [name for name in self._active if name != 'gravity_controller']
+                        if self._busy or self._runs or active_motion or self._return_mode.get('enabled'):
+                            raise ValueError('请先停止运动控制器，再修改关节限位（失能或纯重力补偿态可修改）')
+                        limits = self._joint_limits(parameter.value)
+                        self._sync_hardware_limits(limits)
+                        custom = {
+                            name: bounds for name, bounds in limits.items()
+                            if not _bounds_close(bounds, self._urdf_limits[name][:2])
+                        }
+                        if self.joint_limits_file:
+                            try:
+                                save_persisted_joint_limits(
+                                    self.joint_limits_file,
+                                    self.model_name,
+                                    custom,
+                                    active_joints=set(self.mapping.joint_names),
+                                )
+                            except OSError as error:
+                                raise ValueError(f'主机软限位持久化保存失败：{error}') from error
+                        self._runtime_limits_override = True
+                        self.mapping.limits = {
+                            name: (*bounds, *self._urdf_limits[name][2:])
+                            for name, bounds in limits.items()
+                        }
+                        self._pending_limit_publish = True
+                    elif parameter.name == 'return_mode_json':
+                        if len(parameters) != 1:
+                            raise ValueError('标准姿态回正参数需单独原子提交')
+                        self._return_mode = self._parse_return_mode(parameter.value)
+                        self._return_mode_dirty = True
+            except (ValueError, BridgeError) as error:
                 return SetParametersResult(successful=False, reason=str(error))
             return SetParametersResult(successful=True)
 
@@ -911,6 +306,87 @@ class WorkbenchControl(Node):
                 return callback(*args)
         return invoke
 
+    def _collect_external_full_positions(self, now_ns):
+        """Assemble fresh uncontrolled joint positions from HIL /joint_states or real-HW /motor/motion + /neck/state."""
+        ext_pos: dict[str, float] = {}
+        now_mono = time.monotonic()
+        max_age_s = FRESH_NS / 10**9
+        with self._feedback_lock:
+            ext_js, ext_js_rx = self._ext_joint_states, self._ext_joint_states_received
+            ext_mot, ext_mot_rx = self._ext_motion, self._ext_motion_received
+            ext_neck, ext_neck_rx = self._ext_neck, self._ext_neck_received
+
+        if ext_js is not None and now_mono - ext_js_rx <= max_age_s:
+            try:
+                fresh(stamp_ns(ext_js.header.stamp), now_ns)
+            except ValueError:
+                ext_js = None
+            if ext_js is not None and len(ext_js.name) == len(ext_js.position):
+                for name, p in zip(ext_js.name, ext_js.position):
+                    if math.isfinite(p):
+                        ext_pos[name] = float(p)
+
+        if self._full_model is not None:
+            act_axes: dict[str, Axis] = {}
+            if ext_mot is not None and now_mono - ext_mot_rx <= max_age_s:
+                try:
+                    fresh(stamp_ns(ext_mot.header.stamp), now_ns)
+                except ValueError:
+                    ext_mot = None
+                if ext_mot is not None:
+                    mot_transport_ns = max(
+                        0,
+                        now_ns - stamp_ns(ext_mot.header.stamp),
+                        int((now_mono - ext_mot_rx) * 1e9),
+                    )
+                    healthy_sources = (
+                        MotorMotionStateTarget.TARGET_SOURCE_NONE,
+                        MotorMotionStateTarget.TARGET_SOURCE_SNAPSHOT,
+                    )
+                    for st in ext_mot.states:
+                        act = self._full_can_id_to_actuator.get(int(st.motor_id))
+                        if act is None or not math.isfinite(st.position):
+                            continue
+                        if int(st.target_source) not in healthy_sources:
+                            continue
+                        age_ms = int(st.state_age_ms)
+                        if age_ms == 0xFFFFFFFF or mot_transport_ns + age_ms * 1_000_000 > FRESH_NS:
+                            continue
+                        act_axes[act] = Axis(float(st.position), float(st.velocity), float(st.effort))
+            if ext_neck is not None and now_mono - ext_neck_rx <= max_age_s:
+                try:
+                    fresh(stamp_ns(ext_neck.header.stamp), now_ns)
+                except ValueError:
+                    ext_neck = None
+                if ext_neck is not None:
+                    neck_transport_ns = max(
+                        0,
+                        now_ns - stamp_ns(ext_neck.header.stamp),
+                        int((now_mono - ext_neck_rx) * 1e9),
+                    )
+                    raw_per_rad = 4096.0 / (2.0 * math.pi)
+                    for idx, act in self._full_neck_idx_to_actuator.items():
+                        if 0 <= idx < 8 and ((int(ext_neck.position_valid_mask) >> idx) & 1):
+                            age_ms = int(ext_neck.position_age_ms[idx])
+                            if age_ms <= 300 and neck_transport_ns + age_ms * 1_000_000 <= FRESH_NS:
+                                pos_rad = (float(ext_neck.position_raw[idx]) - 2048.0) / raw_per_rad
+                                if math.isfinite(pos_rad):
+                                    act_axes[act] = Axis(pos_rad, 0.0, 0.0)
+            if act_axes:
+                complete_groups = [
+                    g for g in self._full_model.groups
+                    if all(a in act_axes for a in g.actuators)
+                ]
+                if complete_groups:
+                    full_input = {a: act_axes.get(a, Axis()) for a in self._full_model.actuator_ids}
+                    decoded = self._full_model.actuator_to_joint(full_input)
+                    for g in complete_groups:
+                        for jname in g.joints:
+                            ax = decoded.get(jname)
+                            if ax is not None and math.isfinite(ax.position):
+                                ext_pos.setdefault(jname, float(ax.position))
+        return ext_pos
+
     def _measured(self):
         if not self._limits_confirmed:
             raise ValueError('主机硬件限位更新未确认，请重新提交限位')
@@ -920,8 +396,9 @@ class WorkbenchControl(Node):
         if feedback is None or time.monotonic() - received > FRESH_NS / 10**9:
             raise ValueError('缺少新鲜关节反馈')
         now_ns = self.get_clock().now().nanoseconds
+        ext_positions = self._collect_external_full_positions(now_ns)
         try:
-            return self.mapping.feedback(feedback, now_ns)
+            return self.mapping.feedback(feedback, now_ns, external_positions=ext_positions)
         except ValueError as error:
             if str(error) == '输入或反馈时间戳无效、过期或来自未来':
                 fb_stamp = stamp_ns(feedback.header.stamp)
@@ -937,13 +414,60 @@ class WorkbenchControl(Node):
         if self._joint_pub:
             self._joint_pub.publish(message)
 
+    def _on_external_joint_states(self, message):
+        now = time.monotonic()
+        with self._feedback_lock:
+            self._ext_joint_states, self._ext_joint_states_received = message, now
+
+    def _on_external_motion(self, message):
+        now = time.monotonic()
+        with self._feedback_lock:
+            self._ext_motion, self._ext_motion_received = message, now
+
+    def _on_external_neck(self, message):
+        now = time.monotonic()
+        with self._feedback_lock:
+            self._ext_neck, self._ext_neck_received = message, now
+
+    def _on_motor_state(self, message):
+        had_enabled = bool(self._policy_enabled_ids)
+        seen_motor_state = self._motor_state_received > 0.0
+        configured_ids = set(self.mapping.ids.values())
+        enabled_ids = {
+            int(s.motor_id) for s in message.motors
+            if int(s.motor_id) in configured_ids
+            and s.policy_enabled and s.online and s.unified_fault_code == 0
+        }
+        self._motor_session_id = int(message.session_id)
+        self._motor_state_stamp = message.header.stamp
+        self._motor_state_received = time.monotonic()
+        self._policy_enabled_ids = enabled_ids
+        if not had_enabled and self._policy_enabled_ids:
+            self._reject = ''
+            if seen_motor_state:
+                self._pending_enable_hold = True
+        if had_enabled and not self._policy_enabled_ids:
+            self._pending_enable_hold = False
+            self._enable_hold = False
+            self._policy_mode = 'default'
+            self._clear_return_mode_state()
+            if self._gravity_enabled is True:
+                self._turn_off_gravity_param()
+            if self._mode in ('gravity', 'follow', 'trajectory', 'return') and not self._stopping:
+                self._stop('电机已失能', broadcast=False)
+            self._publish_status(only_if_changed=True)
+        else:
+            self._try_enter_idle_mode()
+
     def _on_client_count(self, message):
         self._connected_clients = max(0, message.data)
         if self._connected_clients == 0:
+            self._pending_enable_hold = False
             self._stop('客户端归零')
 
     def _reject_input(self, reason, state=None):
         self._reject = str(reason)
+        self._clamp_notice = ''
         self.get_logger().warning('控制输入被拒绝：' + self._reject)
         if state:
             state.active = state.completed = False
@@ -953,21 +477,44 @@ class WorkbenchControl(Node):
     def _state(self, trajectory_id, total_ms=0):
         return TrajectoryStateSnapshot(trajectory_id=trajectory_id, total_ms=total_ms)
 
-    def _clear_follow(self):
+    def _clear_follow(self, *, reset_guard=True):
         self._pending_follow = None
         self._follow_targets = {}
+        self._follow_commanded = set()
         self._follow_stamp = 0
+        if reset_guard:
+            self._last_published_follow_ns = 0
+            if getattr(self.mapping, 'follow_collision_guard', None) is not None:
+                self.mapping.follow_collision_guard.reset()
+        self._return_hot_seq += 1
+        self._enable_hold = False
 
-    def _build_follow(self, measured, now):
+    def _build_follow(self, measured, now, *, dry_run=False):
         if self._pending_follow is None:
             raise ValueError('连续目标已取消')
-        return self.mapping.joint_target(self._pending_follow, measured, now)
+        follow_active = (
+            self._mode in ('follow', 'return')
+            or 'follow_controller' in getattr(self, '_active', ())
+        )
+        return self.mapping.joint_target(
+            self._pending_follow, measured, now, commanded=self._follow_commanded,
+            reset_guard=not follow_active, dry_run=dry_run)
 
     def _publish_follow(self, output):
         if not self._follow_pub.get_subscription_count():
             raise ValueError('连续跟随控制器订阅不可达')
-        output.header.stamp = self.get_clock().now().to_msg()
+        pub_now_ns = self.get_clock().now().nanoseconds
+        cert_ns = stamp_ns(output.header.stamp)
+        if cert_ns <= 0:
+            raise ValueError('连续跟随目标缺少认证时间戳')
+        if pub_now_ns < cert_ns - 50_000_000 or pub_now_ns - cert_ns > FRESH_NS:
+            raise ValueError('连续跟随认证已超出有效时间窗，已拒绝发布')
+        if cert_ns <= self._last_published_follow_ns:
+            raise ValueError('连续跟随认证时间戳未严格递增，已拒绝发布')
+        # Preserve output.header.stamp bound to this message's own certification timestamp cert_ns
+        # (never borrow a shared field or re-stamp forward to pub_now_ns).
         self._follow_pub.publish(output)
+        self._last_published_follow_ns = cert_ns
         self._pending_follow = None
 
     def _on_joint_target(self, message):
@@ -978,20 +525,38 @@ class WorkbenchControl(Node):
             stamp = stamp_ns(message.header.stamp)
             if stamp < self._input_floor_ns or stamp <= self._follow_stamp:
                 raise ValueError('连续目标早于停止或已接收目标')
-            output = self.mapping.joint_target(message, self._measured(),
-                self.get_clock().now().nanoseconds, self._follow_targets)
+            next_commanded = self._follow_commanded | set(message.name)
+            direct_publish = (self._mode == 'follow' and not self._busy)
+            follow_active = (
+                self._mode in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            output = self.mapping.joint_target(
+                message, self._measured(),
+                self.get_clock().now().nanoseconds,
+                self._follow_targets, commanded=next_commanded,
+                reset_guard=not follow_active, dry_run=not direct_publish)
         except ValueError as error:
             self._reject_input(error)
             return
         self._pending_follow = output
         self._follow_targets = {name: Axis(value) for name, value in zip(output.name, output.position)}
+        self._follow_commanded = next_commanded
         self._follow_stamp = stamp
+        self._clamp_notice = getattr(self.mapping, 'last_clamp_notice', '')
+        if self._clamp_notice:
+            self.get_logger().info(f'关节目标已钳位: {self._clamp_notice}')
+        self._enable_hold = False
+        self._pending_enable_hold = False
         if self._busy:
             return  # The in-flight switch will publish only this latest admitted target.
+        if self._mode == 'return':
+            self._clear_return_mode_state()
         if self._mode == 'follow':
             try:
                 self._publish_follow(output)
                 self._reject = ''
+                self._publish_status(only_if_changed=True)
             except ValueError as error:
                 self._fail(str(error))
         elif not self._submit('follow', self._build_follow):
@@ -999,7 +564,10 @@ class WorkbenchControl(Node):
 
     def _on_joint_trajectory(self, message):
         if not message.joint_names and not message.points:
-            self._cancel()
+            if message.header.frame_id == RELEASE_HOLD_FRAME_ID:
+                self._release_hold('已释放保持')
+            else:
+                self._cancel()
             return
         identity = message.header.frame_id
         raw_linear = False
@@ -1025,13 +593,52 @@ class WorkbenchControl(Node):
         received_at_ns = self.get_clock().now().nanoseconds
         in_stamp = stamp_ns(message.header.stamp)
         cached = None
+        cached_notice = ''
+        commanded_names = set(message.joint_names)
+        uncommanded_names = ()
 
-        def build(measured, _now):
-            nonlocal cached
+        def build(measured, _now, *, dry_run=False):
+            nonlocal cached, cached_notice, uncommanded_names
             if cached is not None:
-                output, first_point_values, first_dt_s = cached
-                self.mapping._interval(measured, first_point_values, first_dt_s, linear=False)
-                return output
+                output, first_point_values, first_point_accel, first_dt_s, cached_full_pose = cached
+                cache_ok = set(measured) == set(self.mapping.joint_names)
+                if cache_ok:
+                    for name in self.mapping.joint_names:
+                        pos = measured[name].position
+                        lo_j, hi_j = self.mapping.limits[name][:2]
+                        if not math.isfinite(pos) or pos < lo_j - HOLD_COMPLIANCE_RAD or pos > hi_j + HOLD_COMPLIANCE_RAD:
+                            cache_ok = False
+                            break
+                if cache_ok:
+                    for name in uncommanded_names:
+                        if abs(measured[name].position - first_point_values[name].position) > HOLD_COMPLIANCE_RAD:
+                            cache_ok = False
+                            break
+                if cache_ok and self.mapping.collision_pusher is not None:
+                    # If any uncontrolled active-pair joint changed during controller switching,
+                    # invalidate cache so joint_trajectory() re-verifies ALL segments against live posture.
+                    controlled_set = set(self.mapping.joint_names)
+                    cur_full = self.mapping._last_measured_full
+                    for name in self.mapping.collision_pusher.active_pair_joints:
+                        if name in controlled_set:
+                            continue
+                        prev_v = cached_full_pose.get(name)
+                        cur_v = cur_full.get(name)
+                        if prev_v is None and cur_v is None:
+                            continue
+                        if (
+                            prev_v is None or cur_v is None
+                            or not math.isfinite(prev_v) or not math.isfinite(cur_v)
+                            or abs(cur_v - prev_v) > 1e-6
+                        ):
+                            cache_ok = False
+                            break
+                if cache_ok:
+                    self.mapping._interval(
+                        measured, first_point_values, first_dt_s, linear=False,
+                        commanded=commanded_names, after_accel=first_point_accel)
+                    self.mapping.last_clamp_notice = cached_notice
+                    return output
             try:
                 output = self.mapping.joint_trajectory(message, measured, received_at_ns)
             except ValueError as error:
@@ -1040,25 +647,38 @@ class WorkbenchControl(Node):
                         f'trajectory input 时间戳拒绝: stamp={in_stamp} now={received_at_ns} '
                         f'diff_ms={(received_at_ns - in_stamp) / 1e6:+.1f}')
                 raise
-            if (set(message.joint_names) == set(self.mapping.joint_names)
-                    and output.points
+            cached_notice = getattr(self.mapping, 'last_clamp_notice', '')
+            if (output.points
                     and stamp_ns(output.points[0].time_from_start) > 0):
                 pt0 = output.points[0]
                 first_point_values = {
                     name: Axis(pt0.positions[i], pt0.velocities[i] if pt0.velocities else 0.)
                     for i, name in enumerate(output.joint_names)
                 }
+                first_point_accel = (
+                    {name: float(pt0.accelerations[i]) for i, name in enumerate(output.joint_names)}
+                    if pt0.accelerations else None
+                )
                 first_dt_s = stamp_ns(pt0.time_from_start) / 10**9
-                cached = (output, first_point_values, first_dt_s)
+                uncommanded_names = tuple(
+                    name for name in self.mapping.joint_names if name not in commanded_names)
+                cached_full_pose = dict(self.mapping._last_measured_full)
+                cached = (output, first_point_values, first_point_accel, first_dt_s, cached_full_pose)
             return output
 
+        self._pending_enable_hold = False
         self._submit('trajectory', build, state, raw_linear=raw_linear)
 
     def _submit(self, mode, build, state=None, *, raw_linear=False):
         try:
             if self._connected_clients == 0 or self._stopping or self._busy:
                 raise ValueError('客户端归零或控制切换尚未完成')
-            result = build(self._measured(), self.get_clock().now().nanoseconds)
+            result = build(self._measured(), self.get_clock().now().nanoseconds, dry_run=True)
+            notice = getattr(self.mapping, 'last_clamp_notice', '')
+            if notice or mode != 'follow':
+                self._clamp_notice = notice
+            if self._clamp_notice:
+                self.get_logger().info(f'控制输入已钳位: {self._clamp_notice}')
             if state:
                 state.total_ms = stamp_ns(result.points[-1].time_from_start) // 10**6
             if not self._list.service_is_ready() or not self._switch.service_is_ready():
@@ -1073,7 +693,10 @@ class WorkbenchControl(Node):
             self._stop(str(error), str(error))
             return False
         if mode != 'follow':
-            self._clear_follow()
+            # Keep FollowCollisionGuard in-flight profile when switching follow <-> return (follow_controller stays active).
+            self._clear_follow(reset_guard=(mode != 'return'))
+        if mode != 'return':
+            self._clear_return_mode_state()
         self._epoch += 1
         epoch = self._epoch
         self._busy, self._mode, self._reason, self._reject = True, 'switching', '校验并切换控制器', ''
@@ -1091,7 +714,8 @@ class WorkbenchControl(Node):
         controllers = {c.name: c for c in response.controller}
         if not set(self.motion_names).issubset(controllers):
             raise ValueError('controller manager 缺少配置的运动控制器')
-        desired = (['follow_controller', 'gravity_controller'] if mode == 'follow'
+        desired = (['gravity_controller'] if mode == 'gravity'
+                   else ['follow_controller', 'gravity_controller'] if mode in ('follow', 'return')
                    else ['trajectory_controller', 'gravity_controller'])
         for name in desired:
             c = controllers[name]
@@ -1107,42 +731,58 @@ class WorkbenchControl(Node):
 
     def _prepare(self, response, mode, build, run, epoch):
         controllers, desired = self._controllers(response, mode)
-        build(self._measured(), self.get_clock().now().nanoseconds)
+        self._active = [name for name in self.motion_names if controllers[name].state == 'active']
+        build(self._measured(), self.get_clock().now().nanoseconds, dry_run=True)
         activate = [n for n in desired if controllers[n].state != 'active']
         deactivate = [n for n in self.motion_names if n not in desired and controllers[n].state == 'active']
         def confirm(_=None):
             self._watch(self._list.call_async(ListControllers.Request()), epoch, '确认控制器状态',
                 lambda result: self._execute(result, mode, build, run, epoch))
-        if not activate and not deactivate:
-            confirm()
-            return
-        request = SwitchController.Request(activate_controllers=activate, deactivate_controllers=deactivate,
-            strictness=SwitchController.Request.STRICT, timeout=Duration(sec=1))
-        future = self._switch.call_async(request)
-        self._switching.add(future)
-        def switched(result):
-            self._switching.discard(future)
-            if not result.ok:
-                raise ValueError('STRICT 控制器切换失败')
-            confirm()
-        def late(_):
-            self._switching.discard(future)
-            self._request_stop()
-        def failed(reason):
-            if future.done():
+        def proceed():
+            if not activate and not deactivate:
+                confirm()
+                return
+            request = SwitchController.Request(activate_controllers=activate, deactivate_controllers=deactivate,
+                strictness=SwitchController.Request.STRICT, timeout=Duration(sec=1))
+            future = self._switch.call_async(request)
+            self._switching.add(future)
+            def switched(result):
                 self._switching.discard(future)
-            self._fail(reason)
-        self._watch(future, epoch, '切换控制器', switched, late=late, on_error=failed)
+                if not result.ok:
+                    raise ValueError('STRICT 控制器切换失败')
+                if 'follow_controller' in activate or 'follow_controller' in deactivate:
+                    self._last_published_follow_ns = 0
+                    if getattr(self.mapping, 'follow_collision_guard', None) is not None:
+                        self.mapping.follow_collision_guard.reset()
+                confirm()
+            def late(_):
+                self._switching.discard(future)
+                self._request_stop()
+            def failed(reason):
+                if future.done():
+                    self._switching.discard(future)
+                self._fail(reason)
+            self._watch(future, epoch, '切换控制器', switched, late=late, on_error=failed)
+        self._switch_policy_gains('return' if mode == 'return' else 'default',
+                                  epoch, proceed, force=(mode == 'return'))
 
     def _execute(self, response, mode, build, run, epoch):
         controllers, desired = self._controllers(response, mode)
         self._active = [name for name in self.motion_names if controllers[name].state == 'active']
         if set(self._active) != set(desired):
             raise ValueError('实际 active 控制器不符合互斥控制模式')
-        output = build(self._measured(), self.get_clock().now().nanoseconds)
-        if mode == 'follow':
+        output = build(self._measured(), self.get_clock().now().nanoseconds, dry_run=False)
+        notice = getattr(self.mapping, 'last_clamp_notice', '')
+        if notice or mode != 'follow':
+            self._clamp_notice = notice
+        if mode in ('follow', 'return'):
             self._publish_follow(output)
-            self._busy, self._mode, self._reason = False, mode, '连续目标跟随中'
+            self._busy, self._mode = False, mode
+            self._reason = ('标准姿态回正中' if mode == 'return'
+                            else '整机使能位置保持中' if self._enable_hold else '连续目标跟随中')
+            if mode == 'follow' and self._enable_hold and self._can_enter_gravity():
+                self._enter_gravity('零重力模式')
+                return
         else:
             if not self._action.server_is_ready():
                 raise ValueError('JTC action 服务不可达')
@@ -1199,6 +839,125 @@ class WorkbenchControl(Node):
                   f'JTC 中止/失败 {result.result.error_code}: {result.result.error_string}')
         self._finish(run, success and not canceled, reason, failed=not success and not canceled)
 
+    def _enter_gravity(self, reason='零重力模式'):
+        if self._stopping or self._connected_clients == 0:
+            return
+        if not self._list.service_is_ready() or not self._switch.service_is_ready():
+            return
+        self._pending_enable_hold = False
+        self._clear_follow()
+        self._clear_return_mode_state()
+        self._epoch += 1
+        epoch = self._epoch
+        self._busy, self._mode, self._reason, self._reject = True, 'switching', '切换至零重力模式', ''
+        self._publish_status()
+        def execute(result):
+            controllers, _ = self._controllers(result, 'gravity')
+            self._active = [name for name in self.motion_names if controllers[name].state == 'active']
+            if set(self._active) != {'gravity_controller'}:
+                raise ValueError('实际 active 控制器不符合零重力模式')
+            self._busy, self._mode, self._reason = False, 'gravity', reason
+            self._publish_status()
+        def confirm(_=None):
+            self._watch(self._list.call_async(ListControllers.Request()), epoch, '确认零重力控制器状态', execute)
+        def prepare(response):
+            controllers, desired = self._controllers(response, 'gravity')
+            from_hold = any(controllers[n].state == 'active'
+                            for n in ('follow_controller', 'trajectory_controller'))
+            activate = [n for n in desired if controllers[n].state != 'active']
+            deactivate = [n for n in self.motion_names if n not in desired and controllers[n].state == 'active']
+            def switch_controllers():
+                if not activate and not deactivate:
+                    if from_hold:
+                        self._switch_policy_gains('gravity', epoch, confirm)
+                    else:
+                        confirm()
+                    return
+                request = SwitchController.Request(
+                    activate_controllers=activate, deactivate_controllers=deactivate,
+                    strictness=SwitchController.Request.STRICT, timeout=Duration(sec=1))
+                future = self._switch.call_async(request)
+                self._switching.add(future)
+                def switched(result):
+                    self._switching.discard(future)
+                    if not result.ok:
+                        raise ValueError('STRICT 控制器切换失败')
+                    if from_hold:
+                        self._switch_policy_gains('gravity', epoch, confirm)
+                    else:
+                        confirm()
+                def late(_):
+                    self._switching.discard(future)
+                    self._request_stop()
+                def failed(err):
+                    if future.done():
+                        self._switching.discard(future)
+                    self._fail(err)
+                self._watch(future, epoch, '切换零重力控制器', switched, late=late, on_error=failed)
+            def abort_idle(err):
+                self.get_logger().warning(f'进入零重力失败（保持电机使能）: {err}')
+                self._busy, self._mode, self._reason, self._reject = False, 'stopped', '等待新目标', str(err)
+                self._publish_status()
+            if from_hold:
+                switch_controllers()
+            else:
+                self._switch_policy_gains('gravity', epoch, switch_controllers, on_error=abort_idle)
+        def ready():
+            self._watch(self._list.call_async(ListControllers.Request()), epoch, '查询控制器', prepare)
+        self._cancel_handles(epoch, ready)
+
+    def _release_hold(self, reason='已释放保持'):
+        if self._stopping:
+            return
+        self._pending_enable_hold = False
+        self._clear_return_mode_state()
+        if self._mode == 'stopped' and not self._busy:
+            if self._can_enter_gravity():
+                self._enter_gravity('零重力模式')
+            return
+        if self._mode == 'gravity' and self._gravity_enabled is True and not self._busy:
+            return
+        self._clear_follow()
+        if self._gravity_enabled is True and self._can_enter_gravity(ignore_mode=True):
+            self._enter_gravity(reason if '零重力' in reason else '零重力模式')
+            return
+        if not self._list.service_is_ready() or not self._switch.service_is_ready():
+            self._stop(reason, broadcast=False)
+            return
+        self._epoch += 1
+        epoch = self._epoch
+        self._busy, self._mode, self._reason, self._reject, self._clamp_notice = True, 'switching', reason, '', ''
+        self._publish_status()
+        def finish_idle():
+            self._busy, self._mode, self._reason = False, 'stopped', reason
+            self._publish_status()
+        def confirmed(response):
+            self._active = [c.name for c in response.controller
+                            if c.name in self.motion_names and c.state == 'active']
+            if self._active:
+                raise ValueError('释放保持后仍有 active 控制器')
+            self._switch_policy_gains('default', epoch, finish_idle)
+        def ready():
+            request = SwitchController.Request(
+                deactivate_controllers=self.motion_names,
+                strictness=SwitchController.Request.BEST_EFFORT, timeout=Duration(sec=1))
+            future = self._switch.call_async(request)
+            self._switching.add(future)
+            def switched(result):
+                self._switching.discard(future)
+                if not result.ok:
+                    raise ValueError('停用运动控制器失败')
+                self._watch(self._list.call_async(ListControllers.Request()), epoch, '确认释放保持', confirmed)
+            def late(_):
+                self._switching.discard(future)
+                self._request_stop()
+            def failed(err):
+                if future.done():
+                    self._switching.discard(future)
+                self._fail(err)
+            self._watch(future, epoch, '释放保持', switched, late=late, on_error=failed)
+        self._cancel_handles(epoch, ready)
+
     def _finish(self, run, success, reason, failed=False):
         run.state.active, run.state.completed = False, success
         if success:
@@ -1210,6 +969,10 @@ class WorkbenchControl(Node):
             self._busy, self._reason = False, reason
             if failed:
                 self._stop(reason, reason)
+            elif success:
+                self._publish_status()
+                if self._gravity_enabled:
+                    self._release_hold('动作完成，已切回零重力')
             else:
                 self._publish_status()
         if self._stopping:
@@ -1258,11 +1021,10 @@ class WorkbenchControl(Node):
             self._cancel_one(run, epoch, canceled)
 
     def _cancel(self):
-        if self._mode == 'follow':
-            self._stop('取消连续目标')
+        if self._stopping or not self._runs:
             return
-        if self._busy or self._stopping:
-            self._stop('切换期间取消轨迹')
+        if self._busy:
+            self._stop('切换期间取消轨迹', broadcast=False)
             return
         self._epoch += 1
         self._busy = True
@@ -1277,8 +1039,65 @@ class WorkbenchControl(Node):
             return
         self._stop('显式停止', broadcast=False)
 
+    def _apply_return_mode(self):
+        rm = dict(self._return_mode)
+        if not rm.get('enabled'):
+            self._set_gravity_locked_joints([])
+            if self._mode == 'return':
+                self._release_hold('已退出标准姿态回正')
+            return
+        locked_groups = rm.get('locked_groups') or []
+        locked_joints = [
+            j for g in locked_groups for j in self.mapping.group_by_name[g].joints
+        ]
+        angles = dict(rm.get('standard_angles_rad') or {})
+        def build_return_target(measured, now_ns, *, dry_run=False):
+            msg = JointState(name=list(angles), position=list(angles.values()))
+            msg.header.stamp = self.get_clock().now().to_msg()
+            follow_active = (
+                self._mode in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            return self.mapping.joint_target(
+                msg, measured, now_ns,
+                reset_guard=not follow_active, dry_run=dry_run)
+        if self._mode == 'return' and not self._busy and not self._stopping:
+            try:
+                build_return_target(self._measured(), self.get_clock().now().nanoseconds, dry_run=True)
+            except ValueError as error:
+                self._reject_input(error)
+                return
+            self._set_gravity_locked_joints(locked_joints)
+            epoch = self._epoch
+            self._return_hot_seq += 1
+            hot_seq = self._return_hot_seq
+            def finish_hot():
+                if hot_seq != self._return_hot_seq or epoch != self._epoch or self._mode != 'return':
+                    return
+                try:
+                    output = build_return_target(
+                        self._measured(), self.get_clock().now().nanoseconds, dry_run=False)
+                    self._clamp_notice = getattr(self.mapping, 'last_clamp_notice', '')
+                    self._publish_follow(output)
+                    self._reject = ''
+                    self._reason = '标准姿态回正中'
+                    self._publish_status()
+                except ValueError as error:
+                    self._fail(str(error))
+            self._switch_policy_gains('return', epoch, finish_hot, on_error=self._fail, force=True)
+            return
+        self._set_gravity_locked_joints(locked_joints)
+        self._submit('return', build_return_target)
+
     def _stop(self, reason, reject='', *, broadcast=True):
+        self.get_logger().warning(f'停止控制: reason={reason} reject={reject} broadcast={broadcast}')
+        self._pending_enable_hold = False
         self._clear_follow()
+        self._clear_return_mode_state()
+        if self._policy_mode != 'default':
+            self._policy_mode = 'unknown' if self._policy_enabled_ids else 'default'
+        if self._gravity_enabled is True:
+            self._turn_off_gravity_param()
         self._input_floor_ns = self.get_clock().now().nanoseconds + 50_000_000
         if not self._stopping:
             self._stop_deadline = time.monotonic() + RPC_TIMEOUT
@@ -1289,7 +1108,7 @@ class WorkbenchControl(Node):
             self._stop_pub.publish(Empty())
         self._stop_policy_id = self._epoch % 0xFFFFFFFF or 1
         self._busy = self._stopping = True
-        self._mode, self._reason, self._reject = 'stopping', reason, reject
+        self._mode, self._reason, self._reject, self._clamp_notice = 'stopping', reason, reject, ''
         for run in list(self._runs):
             if run.handle:
                 self._cancel_one(run, self._epoch)
@@ -1382,7 +1201,7 @@ class WorkbenchControl(Node):
         stamp = stamp_ns(message.header.stamp)
         reason = next((status.message for status in message.status
                        if status.level == DiagnosticStatus.ERROR and status.message), '')
-        if self._mode != 'follow' and self._pending_follow is None:
+        if self._mode not in ('follow', 'return') and self._pending_follow is None:
             return
         if self._stopping or not reason:
             return
@@ -1393,8 +1212,21 @@ class WorkbenchControl(Node):
 
     def _tick(self):
         now = time.monotonic()
+        connected = getattr(self, '_connected_clients', 0)
+        if (connected and connected > 0
+                and callable(getattr(self, 'count_publishers', None))
+                and self.count_publishers('/client_count') == 0):
+            self._connected_clients = 0
+            self._pending_enable_hold = False
+            self._stop('仲裁节点离线')
         if self._stopping and self._runs and now >= self._stop_deadline and self._mode != 'error':
             self._stop_error('停止超时：旧 JTC goal 受理或取消终态未确认')
+        ready_deferred = [item for item in getattr(self, '_deferred', ()) if now >= item[0]]
+        if ready_deferred:
+            self._deferred = [item for item in self._deferred if now < item[0]]
+            for _, epoch, callback in ready_deferred:
+                if epoch == self._epoch and not self._stopping:
+                    callback()
         for record in list(self._waits):
             if now >= record[1] and record in self._waits:
                 self._waits.remove(record)
@@ -1405,9 +1237,56 @@ class WorkbenchControl(Node):
                         record[5](reason)
                     else:
                         self._stop(reason, reason)
+        if getattr(self, '_pending_limit_publish', False):
+            self._pending_limit_publish = False
+            self._publish_status(only_if_changed=True)
         if self.mapping.dynamic_joint_names and now - self._last_dynamic_check >= DYNAMIC_STATUS_PERIOD:
             self._last_dynamic_check = now
             self._publish_status(only_if_changed=True)
+        if getattr(self, '_return_mode_dirty', False):
+            self._return_mode_dirty = False
+            self._apply_return_mode()
+
+    def _poll_gravity_params(self):
+        if self._params.service_is_ready() and (self._params_future is None or self._params_future.done()):
+            joint_names = list(self.mapping.joint_names)
+            param_names = ['enabled', 'effort_gain', 'locked_joints'] + [
+                f'joint_effort_gains.{j}' for j in joint_names
+            ]
+            self._params_future = self._params.call_async(GetParameters.Request(names=param_names))
+            def parameters(response):
+                prev_gravity = self._gravity_enabled
+                self._gravity_enabled = self._effort_gain = None
+                if len(response.values) >= 2:
+                    enabled, gain = response.values[0], response.values[1]
+                    if enabled.type == ParameterType.PARAMETER_BOOL:
+                        self._gravity_enabled = enabled.bool_value
+                    if gain.type == ParameterType.PARAMETER_DOUBLE and math.isfinite(gain.double_value):
+                        self._effort_gain = gain.double_value
+                if len(response.values) == 3 + len(joint_names):
+                    locked_val = response.values[2]
+                    if locked_val.type == ParameterType.PARAMETER_STRING_ARRAY:
+                        self._locked_joints = list(locked_val.string_array_value)
+                    overrides = {}
+                    for idx, jname in enumerate(joint_names):
+                        val = response.values[3 + idx]
+                        if (val.type == ParameterType.PARAMETER_DOUBLE
+                                and math.isfinite(val.double_value) and val.double_value >= 0.0):
+                            overrides[jname] = val.double_value
+                    self._joint_effort_gains = overrides
+                if prev_gravity is not True and self._gravity_enabled is True:
+                    self._reject = ''
+                self._publish_status(only_if_changed=True)
+                if not self._busy and not self._stopping:
+                    if self._mode in ('gravity', 'return') and self._gravity_enabled is False:
+                        self._clear_return_mode_state()
+                        self._release_hold('已关闭重力补偿')
+                    else:
+                        self._try_enter_idle_mode()
+            self._watch(self._params_future, None, '读取重力配置', parameters,
+                        on_error=lambda _: self._unknown_parameters())
+        elif not self._params.service_is_ready():
+            self._unknown_parameters()
 
     def _poll(self):
         epoch = self._epoch
@@ -1419,41 +1298,47 @@ class WorkbenchControl(Node):
                 self._controllers_ready = set(self.motion_names).issubset(configured)
                 self._active = [c.name for c in response.controller
                                 if c.name in self.motion_names and c.state == 'active']
-                if self._mode in ('follow', 'trajectory') and set(self._active) != {
-                        self._mode + '_controller', 'gravity_controller'}:
-                    reason = ('连续跟随' if self._mode == 'follow' else '轨迹') + '控制器意外停止，请检查反馈或控制器日志'
+                if self._mode in ('follow', 'trajectory', 'return'):
+                    expected_ctrl = 'follow_controller' if self._mode in ('follow', 'return') else 'trajectory_controller'
+                    if set(self._active) != {expected_ctrl, 'gravity_controller'}:
+                        reason = ('标准姿态回正' if self._mode == 'return'
+                                  else '连续跟随' if self._mode == 'follow' else '轨迹') + '控制器意外停止，请检查反馈或控制器日志'
+                        self._stop(reason, reason)
+                        return
+                if self._mode == 'gravity' and set(self._active) != {'gravity_controller'}:
+                    reason = '零重力控制器意外停止，请检查反馈或控制器日志'
                     self._stop(reason, reason)
                     return
                 if not self._active:
                     self._mode = 'stopped'
                     self._clear_follow()
+                elif set(self._active) == {'gravity_controller'}:
+                    self._mode = 'gravity'
+                    self._clear_follow()
                 elif set(self._active) == {'follow_controller', 'gravity_controller'}:
-                    self._mode = 'follow'
+                    if self._mode == 'return' and self._return_mode.get('enabled'):
+                        self._mode = 'return'
+                    else:
+                        self._mode = 'follow'
                 elif set(self._active) == {'trajectory_controller', 'gravity_controller'}:
                     self._mode = 'trajectory'
                 else:
                     raise ValueError('检测到非互斥的 active 控制器集合')
                 self._publish_status(only_if_changed=True)
+                if not self._busy and not self._stopping:
+                    if self._mode in ('gravity', 'return') and self._gravity_enabled is False:
+                        self._clear_return_mode_state()
+                        self._release_hold('已关闭重力补偿')
+                    else:
+                        self._try_enter_idle_mode()
             self._watch(self._poll_future, epoch, '读取控制器状态', observed)
-        if self._params.service_is_ready() and (self._params_future is None or self._params_future.done()):
-            self._params_future = self._params.call_async(GetParameters.Request(names=['enabled', 'effort_gain']))
-            def parameters(response):
-                self._gravity_enabled = self._effort_gain = None
-                if len(response.values) == 2:
-                    enabled, gain = response.values
-                    if enabled.type == ParameterType.PARAMETER_BOOL:
-                        self._gravity_enabled = enabled.bool_value
-                    if gain.type == ParameterType.PARAMETER_DOUBLE and math.isfinite(gain.double_value):
-                        self._effort_gain = gain.double_value
-                self._publish_status(only_if_changed=True)
-            self._watch(self._params_future, None, '读取重力配置', parameters,
-                        on_error=lambda _: self._unknown_parameters())
-        elif not self._params.service_is_ready():
-            self._unknown_parameters()
+        self._poll_gravity_params()
         self._publish_status()
 
     def _unknown_parameters(self):
         self._gravity_enabled = self._effort_gain = None
+        self._joint_effort_gains = {}
+        self._locked_joints = []
 
     def _receipt(self, state):
         self._last_trajectory_state = TrajectoryStateSnapshot(
@@ -1468,6 +1353,8 @@ class WorkbenchControl(Node):
         """Return True if any coupled dynamic joint bound shifted beyond deadband."""
         if self._last_dynamic_limits is None:
             return True
+        if set(limits) != set(self._last_dynamic_limits):
+            return True
         for name in self.mapping.dynamic_joint_names:
             prev = self._last_dynamic_limits.get(name)
             curr = limits.get(name)
@@ -1481,6 +1368,8 @@ class WorkbenchControl(Node):
         return False
 
     def _publish_status(self, *, only_if_changed=False):
+        if getattr(self, '_limits_confirmed', False) and hasattr(self, 'get_parameter'):
+            self._apply_joint_limits()
         feedback_error = ''
         try:
             measured = self._measured()
@@ -1492,7 +1381,7 @@ class WorkbenchControl(Node):
         limit_errors = {}
         positions = {name: axis.position for name, axis in
                      (self._follow_targets or measured).items()} if feedback_fresh else {}
-        for group, (joints, _, _, _) in self.mapping.workspace.groups.items():
+        for group, (joints, _, _, _) in self.mapping.active_workspace_groups().items():
             try:
                 if not feedback_fresh:
                     raise ValueError(feedback_error)
@@ -1502,10 +1391,25 @@ class WorkbenchControl(Node):
                 limits.update(dict.fromkeys(joints, (math.nan, math.nan)))
                 limit_errors.update(dict.fromkeys(joints, str(error)))
         traj = self._last_trajectory_state
+        rm = getattr(self, '_return_mode', None)
+        return_summary = ({
+            'enabled': bool(rm.get('enabled', False)),
+            'max_error_deg': rm.get('max_error_deg', 5.0),
+            'max_return_torque_nm': rm.get('max_return_torque_nm', 2.0),
+            'kd_scale': rm.get('kd_scale', 0.0),
+            'locked_groups': list(rm.get('locked_groups', ())),
+        } if isinstance(rm, dict) else None)
         status = dict(model=self.model_name, joint_names=self.mapping.joint_names,
             mode=self._mode, reason=self._reason, reject=self._reject,
+            clamp_notice=getattr(self, '_clamp_notice', ''),
             output_topic='/motor/command', trajectory_output_topic=ACTION,
             gravity_enabled=self._gravity_enabled, effort_gain=self._effort_gain,
+            joint_effort_gains=dict(getattr(self, '_joint_effort_gains', {})),
+            locked_joints=list(getattr(self, '_locked_joints', ())),
+            return_mode=return_summary,
+            gravity_model_error=getattr(self.mapping, 'gravity_model_error', ''),
+            gravity_eligible_joints=list(getattr(self.mapping, 'gravity_eligible_joints', self.mapping.joint_names)),
+            gravity_skipped_joints=list(getattr(self.mapping, 'gravity_skipped_joints', ())),
             active_controllers=self._active, feedback_fresh=feedback_fresh,
             controllers_ready=self._controllers_ready,
             joint_trajectory_ids=True,
@@ -1522,15 +1426,32 @@ class WorkbenchControl(Node):
                          if self._stop_policy_id else ''))
         status_json = json.dumps(status, ensure_ascii=False)
         dynamic_limits = {name: limits[name] for name in self.mapping.dynamic_joint_names}
+        configured_limits = {
+            name: {
+                'lower': float(bounds[0]) if math.isfinite(bounds[0]) else None,
+                'upper': float(bounds[1]) if math.isfinite(bounds[1]) else None,
+            }
+            for name, bounds in self.mapping.limits.items()
+        }
+        urdf_limits = getattr(self, '_urdf_limits', None)
+        custom_limit_names = (
+            sorted(
+                name for name, bounds in self.mapping.limits.items()
+                if name in urdf_limits and not _bounds_close(bounds[:2], urdf_limits[name][:2])
+            )
+            if urdf_limits else []
+        )
         now_mono = time.monotonic()
         if (only_if_changed and status_json == self._last_status_json
                 and limit_errors == self._last_limit_errors
+                and configured_limits == getattr(self, '_last_configured_limits', None)
                 and not self._dynamic_limits_changed(dynamic_limits)
                 and now_mono - self._last_publish_mono < 1.0):
             return
         self._last_status_json = status_json
         self._last_limit_errors = dict(limit_errors)
         self._last_dynamic_limits = dynamic_limits
+        self._last_configured_limits = configured_limits
         self._last_publish_mono = now_mono
         self._status_pub.publish(String(data=status_json))
         self._transmission_pub.publish(String(data=build_transmission_status(
@@ -1550,7 +1471,11 @@ class WorkbenchControl(Node):
                                   for name in group.actuators],
                    } for group in self.mapping.model.groups],
                    'policy_defaults': self.mapping.policy_defaults,
+                   'disabled_groups': self.mapping.disabled_groups,
+                   'disabled_motor_ids': self.mapping.disabled_motor_ids,
                    'dynamic_joint_names': self.mapping.dynamic_joint_names,
+                   'configured_joint_limits': configured_limits,
+                   'custom_joint_limit_names': custom_limit_names,
                    'joint_limit_error': '；'.join(dict.fromkeys(limit_errors.values())),
                    'joint_limit_errors': limit_errors,
                    'joint_velocity_limits': {name: bounds[2] for name, bounds in self.mapping.limits.items()},
@@ -1564,7 +1489,7 @@ def main(args=None):
     executor = None
     try:
         node = WorkbenchControl()
-        executor = MultiThreadedExecutor(num_threads=2)
+        executor = SingleThreadedExecutor()
         executor.add_node(node)
         executor.spin()
     except KeyboardInterrupt:

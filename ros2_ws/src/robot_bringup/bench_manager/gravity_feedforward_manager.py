@@ -7,7 +7,11 @@ from pathlib import Path
 import re
 import time
 
+from motor_hardware_interface.helpers import (
+    analyze_gravity_subset, disabled_gravity_joints, gravity_excluded_joints,
+)
 from robot_transmission import Model
+import yaml
 
 CONTROL_STATUS_TIMEOUT_S = 2.5
 PARAMETER_TIMEOUT_S = 3.0
@@ -16,8 +20,8 @@ _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 
 def _gain(value):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not 0.0 <= value <= 1.0 or not math.isfinite(value)):
-        raise ValueError('effort_gain must be a finite number in 0..1')
+            or not 0.0 <= value <= 2.0 or not math.isfinite(value)):
+        raise ValueError('effort_gain must be a finite number in 0..2')
     return float(value)
 
 
@@ -87,7 +91,8 @@ class GravityFeedforwardManager:
         self.tick()
         fresh = self._fresh()
         control = self._control
-        running = bool(fresh and control['gravity_enabled'] and control['mode'] in ('trajectory', 'follow'))
+        running = bool(fresh and control['gravity_enabled']
+                       and control['mode'] in ('trajectory', 'follow', 'gravity', 'return'))
         return {
             'state': 'running' if running else 'stopped',
             'config': ({'model': control['model'], 'effort_gain': control['effort_gain']}
@@ -115,8 +120,48 @@ class GravityFeedforwardManager:
         if not self._models_root:
             raise ValueError('model transmission directory is unavailable')
         transmission = Model.load(str(self._models_root / model / 'config' / 'motor_driver.yaml'))
-        if set(transmission.joint_names) != set(control['joint_names']):
+        allowed_joints = set(transmission.joint_names)
+        hil_aux_joints = set()
+        for candidate_name in ('motor_driver.hil.yaml', 'motor_driver.simulation.yaml'):
+            hil_driver = self._models_root / model / 'config' / candidate_name
+            if hil_driver.is_file():
+                hil_doc = yaml.safe_load(hil_driver.read_text(encoding='utf-8')) or {}
+                for motor in (hil_doc.get('motor_hardware') or {}).get('motors', {}).values():
+                    joint = motor.get('joint')
+                    if isinstance(joint, str) and joint:
+                        hil_aux_joints.add(joint)
+                hil_aux_joints -= allowed_joints
+                break
+        controlled = set(control['joint_names'])
+        if not controlled or not controlled <= (allowed_joints | hil_aux_joints):
             raise ValueError('/control/status joint_names do not match the transmission model')
+        complete_group_joints = set()
+        split_groups = []
+        for group in transmission.groups:
+            group_joints = set(group.joints)
+            if group_joints <= controlled:
+                complete_group_joints |= group_joints
+            elif group_joints & controlled:
+                split_groups.append(group.name)
+        if not complete_group_joints:
+            if split_groups:
+                raise ValueError(f'/control/status joint_names split transmission group {split_groups[0]}')
+            raise ValueError('/control/status joint_names do not match the transmission model')
+        urdf_path = self._models_root / model / 'urdf' / f'{model}.urdf'
+        if controlled != allowed_joints and urdf_path.is_file():
+            driver_path = str(self._models_root / model / 'config' / 'motor_driver.yaml')
+            ignored = list(dict.fromkeys(
+                [j for j in control['joint_names'] if j not in allowed_joints]
+                + gravity_excluded_joints(driver_path)
+            ))
+            assumed_zero = disabled_gravity_joints(driver_path)
+            analysis = analyze_gravity_subset(
+                str(urdf_path), control['joint_names'],
+                ignored_joints=ignored, assumed_zero_joints=assumed_zero)
+            if analysis['error']:
+                raise ValueError(str(analysis['error']))
+            if not (set(analysis['eligible_joints']) & complete_group_joints):
+                raise ValueError('局部重力补偿缺少完整传动组的有效关节')
         spec = request.get('joint_map', '')
         if spec != '':
             ids = transmission.actuator_ids
@@ -134,8 +179,7 @@ class GravityFeedforwardManager:
 
     def set_gain(self, value):
         gain = _gain(value)
-        if self.status()['state'] != 'running':
-            raise RuntimeError('gravity controller is not running')
+        self._require_control()
         return self._write('gain', {'effort_gain': gain})
 
     def _write(self, action, values):

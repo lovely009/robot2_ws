@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <functional>
 #include <vector>
@@ -23,7 +24,13 @@ private:
   std::vector<PositionProfile> profiles_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> positions_, velocities_;
   std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> measured_;
-  realtime_tools::RealtimeBuffer<sensor_msgs::msg::JointState::SharedPtr> target_;
+  struct TargetSample {
+    static constexpr std::size_t kMaxJoints = 64;
+    int64_t stamp_ns{0};
+    std::size_t count{0};
+    std::array<double, kMaxJoints> position{};
+  };
+  realtime_tools::RealtimeBuffer<TargetSample> target_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr subscription_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;

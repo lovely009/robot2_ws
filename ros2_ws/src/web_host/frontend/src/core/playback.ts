@@ -1,50 +1,23 @@
-// MotorTrajectory 动作文件经低频客户端转换成 JTC action，不再上传 MCU。
-import { store, MODEL, JOINT_OF_MOTOR, markDirty, DIRTY, beginTrajectory } from './store';
-import { LIFECYCLE, TRAJ_MAX_PLAN_POINTS, TRAJ_MAX_MOTORS, TRAJ_STATE_TIMEOUT_PAD_MS } from './format';
-import { pub, publishTrajectory, isConnected, getConnectionGeneration } from './ros';
-import { controlGroups, controlSessionError, rawCouplingError } from './joint_control';
-import { controlTargetsError, describeMotorState, stopPolicyIntents } from './motor_state';
-import { isUnprotected } from './control_policy';
-import { buildBvhPlan, loadBvhMotion } from './bvh_playback';
+// 纯意图下发 + 后端 telemetry:playback 状态消费（不再在浏览器内做轨迹规划与轮询）。
+import { MODEL, markDirty, DIRTY, store } from './store';
+import { pub, isConnected } from './ros';
+import { stopPolicyIntents } from './motor_state';
+import { type BodyRegion } from './live_robot_follow';
+import { BffHttpError, bffClient } from '../api/bff_client';
 
-function playbackReadinessError(ids: number[]): string {
-  const blocked: string[] = [];
-  for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
-    const row = store.motors.get(id);
-    if (!row) {
-      blocked.push(`m${id}(未发现)`);
-      continue;
-    }
-    if (store.controlStates?.seen) {
-      const view = describeMotorState(store, id);
-      const control = store.controlStates.byId.get(id);
-      if (!view.online || view.connection !== '在线' || view.fault
-          || ![2, 3].includes(control?.control_lifecycle)) blocked.push(`m${id}(${view.connection} · ${view.lifecycle} · ${view.health})`);
-      continue;
-    }
-    const st = row.status || {}, topo = row.topo || {};
-    const online = st.online !== undefined ? st.online : topo.online;
-    const lc = st.lifecycle !== undefined ? st.lifecycle : topo.lifecycle;
-    const fault = Number(st.unified_fault_code || 0);
-    if (online !== true) blocked.push(`m${id}(离线)`);
-    else if (fault) blocked.push(`m${id}(故障${fault})`);
-    else if (lc !== 3 && lc !== 4) {
-      const name = LIFECYCLE[lc] !== undefined ? LIFECYCLE[lc] : '未就绪';
-      blocked.push(`m${id}(${name})`);
-    }
-  }
-  return blocked.length
-    ? `电机未就绪：${blocked.join('、')}；请先连接/启动仿真，等目标电机到 `
-      + `READY_DISABLED（或 ACTIVE）后重试`
-    : '';
-}
-
-const ALIGN_MS = 2500;
-const CANCEL_SETTLE_MS = 800;
 const RETURN_ZERO_SPEED_RAD_S = 0.4;
 const RETURN_ZERO_MIN_MS = 2000;
 const RETURN_ZERO_MAX_MS = 10000;
 const ZERO_EPS_RAD = 0.005;
+
+const ACTIVE_BACKEND_PHASES = new Set([
+  'preflight',
+  'converting',
+  'aligning',
+  'playing',
+  'returning',
+  'canceling',
+]);
 
 export function computeReturnZeroDurationMs(positions: number[]): number {
   let maxAbs = 0;
@@ -55,70 +28,10 @@ export function computeReturnZeroDurationMs(positions: number[]): number {
   return Math.min(RETURN_ZERO_MAX_MS, Math.max(RETURN_ZERO_MIN_MS, Math.ceil((maxAbs / RETURN_ZERO_SPEED_RAD_S) * 1000)));
 }
 
-function buildReturnZeroPlan(names: string[], ids: number[], fromPositions: number[]) {
-  const durationMs = computeReturnZeroDurationMs(fromPositions);
-  return {
-    ids,
-    names,
-    points: [{
-      positions: names.map(() => 0),
-      velocities: names.map(() => 0),
-      time_from_start: { sec: Math.floor(durationMs / 1000), nanosec: (durationMs % 1000) * 1e6 },
-    }],
-    durationMs,
-  };
-}
-
-const player = {
-  phase: 'idle',
-  detail: '',
-  error: '',
-  name: '',
-  ids: [] as number[],
-  model: '',
-  modelMetadata: null as any,
-  points: [] as any[],
-  raw: false,
-  round: 0,
-  loop: false,
-  durationMs: 0,
-  sessionId: Date.now(),
-  tidSeq: Math.floor(Math.random() * 0xfffffffe) + 1,
-  cancelRequested: false,
-  planStarted: false,
-  connectionGeneration: 0,
-  jointPlan: null as any,
-  loading: null as AbortController | null,
-};
-
-function assertPlaybackSession() {
-  if (player.cancelRequested) throw new Error('已停止');
-  if (!isConnected() || player.connectionGeneration !== getConnectionGeneration()) {
-    throw new Error('连接已更换或中断，请重新确认后播放');
-  }
-  if (MODEL !== player.model || store.modelTransmissions !== player.modelMetadata) {
-    throw new Error('播放期间模型或传动配置已更换，请重新确认');
-  }
-  if (player.jointPlan && (store.commandStatus.data?.joint_trajectory_ids === false
-      || !store.transmissionStatus.data?.joint_names?.length
-      || player.jointPlan.names.some((name: string) => !store.transmissionStatus.data.joint_names.includes(name)))) {
-    throw new Error('播放期间主机控制关节已更换，请重新确认');
-  }
-  const error = controlSessionError(store, player.model)
-    || (!player.jointPlan && rawCouplingError(store, player.model, player.ids));
-  if (error) throw new Error(error);
-}
-
-function sleep(ms: number) { return new Promise<void>((resolve) => setTimeout(resolve, ms)); }
-
-function announce() { markDirty(DIRTY.TRAJ); }
-
-function cancelTrajectory(): boolean {
-  return pub('trajectory', {
-    header: {},
-    joint_names: [],
-    points: [],
-  });
+export function trajectoryWindowResult(state: any, tid: number, durationMs: number): 'waiting' | 'done' | 'canceled' {
+  if (!state || state.trajectory_id !== tid) return 'waiting';
+  if (!state.active && state.completed && state.elapsed_ms >= durationMs) return 'done';
+  return state.active ? 'waiting' : 'canceled';
 }
 
 export function loadSeries(document_: any) {
@@ -151,328 +64,280 @@ export function loadSeries(document_: any) {
   return { ids, steps, interpolation: (document_.interpolation ?? 'monotone') as string };
 }
 
-function makePlan(steps: { t: number; vals: Record<number, [number, number, number]> }[], ids: number[]) {
-  if (!Number.isInteger(ids.length) || ids.length < 1 || ids.length > TRAJ_MAX_MOTORS) {
-    throw new Error(`动作电机数量须在 1～${TRAJ_MAX_MOTORS}`);
+const player = {
+  runId: '',
+  phase: 'idle' as 'idle' | 'running' | 'done' | 'error',
+  rawPhase: 'idle',
+  detail: '',
+  error: '',
+  name: '',
+  source: '',
+  ownerId: '',
+  loop: false,
+  speed: 1,
+  round: 0,
+  progress: 0,
+};
+
+function announce() { markDirty(DIRTY.TRAJ); }
+
+function applyBackendStatus(data: Record<string, any> | null | undefined): void {
+  if (!data || typeof data !== 'object') return;
+  const rawPhase = String(data.phase || 'idle');
+  player.runId = String(data.run_id || '');
+  player.rawPhase = rawPhase;
+  player.name = String(
+    data.action_name
+      || (data.kind === 'return_to_standard'
+        ? '标准姿态'
+        : data.kind === 'return_to_zero'
+          ? '标定零位'
+          : ''),
+  );
+  player.source = String(data.source || '');
+  player.ownerId = String(data.owner_id || '');
+  player.loop = Boolean(data.loop);
+  player.speed = Number(data.speed || 1) || 1;
+  player.round = Number(data.round || 0) || 0;
+  player.progress = Number(data.progress || 0) || 0;
+  player.detail = String(data.detail || '');
+  if (ACTIVE_BACKEND_PHASES.has(rawPhase)) {
+    player.phase = 'running';
+    player.error = '';
+  } else if (rawPhase === 'done') {
+    player.phase = 'done';
+    player.error = '';
+  } else if (rawPhase === 'canceled') {
+    player.phase = 'idle';
+    player.error = '';
+    if (!player.detail) player.detail = '已取消播放并保持当前位置';
+  } else if (rawPhase === 'error') {
+    player.phase = 'error';
+    player.error = String(data.error_message || data.detail || '播放失败');
+  } else {
+    player.phase = 'idle';
+    player.error = '';
   }
-  if (steps.length * ids.length > TRAJ_MAX_PLAN_POINTS) {
-    throw new Error(`动作最多 ${TRAJ_MAX_PLAN_POINTS} 个电机路点，请缩减采样后重试`);
-  }
-  const points = steps.flatMap((step, index) => ids.map(id => {
-    const [position, velocity, effort] = step.vals[id]!;
-    return {
-      time_from_start_ms: ALIGN_MS + step.t - steps[0]!.t, motor_id: id,
-      position, velocity: index === 0 ? 0 : velocity, effort: index === 0 ? 0 : effort,
-    };
-  }));
-  if (!points.length || points.some(point =>
-      !Number.isInteger(point.time_from_start_ms) || point.time_from_start_ms <= 0
-      || point.time_from_start_ms > 0xFFFFFFFF
-      || ![point.position, point.velocity, point.effort].every(Number.isFinite))) {
-    throw new Error('轨迹路点须为有限值，时间须为正毫秒且不超过 uint32');
-  }
-  return points;
+  announce();
 }
 
-function motorJointMap(state: any): Map<number, string> {
-  const map = new Map<number, string>();
-  for (const group of controlGroups(state) || []) {
-    if (group?.motors?.length === 1 && group?.joints?.length === 1) {
-      map.set(Number(group.motors[0].id), group.joints[0]);
-    }
+export function ingestPlaybackStatus(data: unknown): void {
+  if (data && typeof data === 'object') {
+    applyBackendStatus(data as Record<string, any>);
   }
-  const direct = state.modelTransmissions?.direct_mapping;
-  if (direct && typeof direct === 'object') {
-    for (const [id, name] of Object.entries(direct)) {
-      if (!map.has(Number(id))) map.set(Number(id), String(name));
-    }
-  }
-  for (const [id, name] of Object.entries(JOINT_OF_MOTOR)) {
-    if (!map.has(Number(id))) map.set(Number(id), name);
-  }
-  return map;
 }
 
-function buildJsonJointPlan(series: ReturnType<typeof loadSeries>, state: any) {
-  const planPoints = makePlan(series.steps, series.ids);
-  const jointMap = motorJointMap(state);
-  const names = series.ids.map(id => jointMap.get(id));
-  if (names.some(name => !name)) throw new Error('缺少电机到关节的映射');
-  const t0 = series.steps[0]!.t;
-  const points = series.steps.map((step, index) => {
-    const ms = ALIGN_MS + step.t - t0;
-    return {
-      positions: series.ids.map(id => step.vals[id]![0]),
-      velocities: series.interpolation === 'linear'
-        ? []
-        : series.ids.map(id => (index === 0 ? 0 : step.vals[id]![1])),
-      time_from_start: { sec: Math.floor(ms / 1000), nanosec: (ms % 1000) * 1e6 },
-    };
-  });
-  return {
-    ids: series.ids,
-    names: names as string[],
-    points,
-    durationMs: planPoints[planPoints.length - 1]!.time_from_start_ms,
-  };
-}
-
-async function sendPlan(): Promise<number> {
-  assertPlaybackSession();
-  const authority = controlTargetsError(store, player.ids);
-  if (authority) throw new Error(authority);
-  player.tidSeq = player.tidSeq % 0xffffffff + 1;
-  const tid = player.tidSeq;
-  const syncTime = store.controlStates.sourceTimeNs;
-  if (!syncTime) throw new Error('尚未收到 MCU 同步源时间，拒绝发送动作');
-  if (player.jointPlan) {
-    player.planStarted = true;
-    beginTrajectory(store.traj.activeTrajectoryId, true);
-    if (!await publishTrajectory({
-      header: {
-        stamp: { sec: Math.floor(syncTime / 1e9), nanosec: Math.round(syncTime % 1e9) },
-        frame_id: `${player.raw ? 'workbench-trajectory-linear' : 'workbench-trajectory'}/${tid}`,
-      },
-      joint_names: player.jointPlan.names, points: player.jointPlan.points,
-    })) throw new Error('关节轨迹发送失败，请检查连接与控制模式');
-    beginTrajectory(tid);
-    return tid;
+function extractErrorDetail(err: unknown): { code: string; message: string; unprotectedIds: number[] } {
+  if (err instanceof BffHttpError) {
+    const detail = err.payload?.detail && typeof err.payload.detail === 'object'
+      ? err.payload.detail
+      : (err.payload || {});
+    const code = String(detail.code || '');
+    const message = String(detail.error || detail.message || err.message || '播放请求失败');
+    const unprotectedIds = Array.isArray(detail.unprotected_motor_ids)
+      ? detail.unprotected_motor_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : [];
+    return { code, message, unprotectedIds };
   }
-  throw new Error('缺少关节轨迹数据，请通过关节规划路径发送');
+  return { code: '', message: err instanceof Error ? err.message : String(err), unprotectedIds: [] };
 }
 
-export function trajectoryWindowResult(state: any, tid: number, durationMs: number): 'waiting' | 'done' | 'canceled' {
-  if (!state || state.trajectory_id !== tid) return 'waiting';
-  if (!state.active && state.completed && state.elapsed_ms >= durationMs) return 'done';
-  return state.active ? 'waiting' : 'canceled';
-}
-
-async function waitPlan(tid: number) {
-  const deadline = Date.now() + player.durationMs + TRAJ_STATE_TIMEOUT_PAD_MS;
-  while (Date.now() < deadline) {
-    if (player.cancelRequested) return 'stopped';
-    assertPlaybackSession();
-    const state = store.traj.state;
-    const result = trajectoryWindowResult(state, tid, player.durationMs);
-    if (result !== 'waiting') return result;
-    await sleep(50);
-  }
-  return 'timeout';
+function confirmUnprotectedMotors(ids: number[], actionLabel: string): boolean {
+  const promptText = `m${ids.join('、m')} 的设备侧限位保护当前是关闭的：\n\n`
+    + `这些关节没有任何限位在执行（含看门狗自锁）。确认继续${actionLabel}吗？`;
+  return Boolean(globalThis.window?.confirm?.(promptText));
 }
 
 export async function playAction(
   name: string,
-  options: { loop: boolean; returnToZero?: boolean } = { loop: false },
+  options: {
+    loop: boolean;
+    returnToZero?: boolean;
+    speed?: number;
+    regions?: ReadonlySet<BodyRegion>;
+    preempt?: boolean;
+    confirmUnprotected?: boolean;
+  } = { loop: false },
 ): Promise<void> {
-  if (player.phase === 'running') return;
   if (!isConnected()) {
     player.phase = 'error';
-    player.error = '未连接 rosbridge';
+    player.error = '未连接 BFF 网关';
     announce();
     return;
   }
-  player.phase = 'running';
-  player.error = '';
-  player.cancelRequested = false;
-  player.connectionGeneration = getConnectionGeneration();
-  player.model = MODEL;
-  player.modelMetadata = store.modelTransmissions;
-  player.ids = [];
-  player.name = name;
-  player.loop = options.loop;
-  player.planStarted = false;
-  player.jointPlan = null;
-  player.loading = new AbortController();
-  try {
-    player.detail = `读取 ${name}…`;
-    announce();
-    let ids: number[];
-    if (/\.bvh$/i.test(name)) {
-      assertPlaybackSession();
-      const motion = await loadBvhMotion(name, player.model, {
-        signal: player.loading.signal, check: assertPlaybackSession,
-        progress: detail => { player.detail = detail; announce(); },
-      });
-      player.jointPlan = buildBvhPlan(motion, store, player.model, ALIGN_MS);
-      ids = player.jointPlan.ids;
-      player.raw = false;
-      player.durationMs = player.jointPlan.durationMs;
-    } else {
-      const response = await fetch(
-        `/api/actions/${encodeURIComponent(name)}`, { cache: 'no-store', signal: player.loading.signal });
-      assertPlaybackSession();
-      if (!response.ok) throw new Error(`读取动作失败：HTTP ${response.status}`);
-      const document_ = await response.json();
-      assertPlaybackSession();
-      const series = loadSeries(document_);
-      ids = series.ids;
-      player.raw = series.interpolation === 'linear';
-      const coupled = rawCouplingError(store, player.model, ids);
-      if (coupled) throw new Error(coupled);
-      player.jointPlan = buildJsonJointPlan(series, store);
-      player.durationMs = player.jointPlan.durationMs;
-    }
-    const blocked = playbackReadinessError(ids);
-    if (blocked) throw new Error(blocked);
-    const authority = controlTargetsError(store, ids);
-    if (authority) throw new Error(`${authority}；请先在「关节」栏使能电机`);
-    const unprotected = ids.filter(isUnprotected);
-    if (unprotected.length && !window.confirm(
-        `m${unprotected.join('、m')} 的设备侧限位保护当前是关闭的：\n\n` +
-        '这些关节没有任何限位在执行（含看门狗自锁）。确认继续播放吗？')) {
-      throw new Error('已取消（限位保护未确认）');
-    }
-    player.ids = ids;
-
-    player.detail = '取消旧轨迹…';
-    announce();
-    await publishTrajectory({ header: {}, joint_names: [], points: [] });
-    await sleep(CANCEL_SETTLE_MS);
-    assertPlaybackSession();
-    if (player.cancelRequested) throw new Error('已停止');
-
-    for (player.round = 0; ; player.round++) {
-      const tid = await sendPlan();
-      player.detail = `${player.loop ? `第${player.round + 1}轮 · ` : ''}`
-        + `JTC ${player.raw ? '原始线性' : '单调插值'}播放（含起点引导）· ${player.durationMs}ms`
-        + (player.jointPlan?.timeScale > 1
-          ? ` · 按速度限位降至 ${(100 / player.jointPlan.timeScale).toFixed(1)}%` : '');
-      announce();
-      const verdict = await waitPlan(tid);
-      if (verdict === 'stopped') throw new Error('已停止');
-      if (verdict === 'canceled') throw new Error(`JTC 未成功（取消/拒绝/执行失败）：${store.commandStatus.data?.reject || store.commandStatus.data?.reason || '请核对控制状态'}`);
-      if (verdict !== 'done') throw new Error(`无 JTC 结果回执：${store.commandStatus.data?.reject || '请核对控制客户端状态'}`);
-      if (!player.loop) break;
-    }
-    if (options.returnToZero && player.jointPlan && !player.cancelRequested) {
-      const lastPos: number[] = player.jointPlan.points.at(-1)?.positions || [];
-      if (lastPos.some((v) => Number.isFinite(v) && Math.abs(v) > 1e-4)) {
-        const zeroPlan = buildReturnZeroPlan(player.jointPlan.names, player.jointPlan.ids, lastPos);
-        player.raw = false;
-        player.jointPlan = zeroPlan;
-        player.durationMs = zeroPlan.durationMs;
-        const ztid = await sendPlan();
-        player.detail = `平滑回初始位并保持 · ${zeroPlan.durationMs}ms`;
-        announce();
-        const zverdict = await waitPlan(ztid);
-        if (zverdict === 'stopped') throw new Error('已停止');
-        if (zverdict === 'canceled') throw new Error(`回初始位未成功（取消/拒绝/执行失败）：${store.commandStatus.data?.reject || store.commandStatus.data?.reason || '请核对控制状态'}`);
-        if (zverdict !== 'done') throw new Error(`回初始位无 JTC 结果回执：${store.commandStatus.data?.reject || '请核对控制客户端状态'}`);
-      }
-      player.phase = 'done';
-      player.detail = '播放完成（已回初始位并保持）';
-    } else {
-      player.phase = 'done';
-      player.detail = '播放完成（JTC 成功）';
-    }
-    announce();
-  } catch (error: any) {
+  const speed = options.speed ?? 1;
+  if (!Number.isFinite(speed) || speed <= 0) {
     player.phase = 'error';
-    player.error = player.cancelRequested ? '已停止' : error.message;
-    if (player.planStarted && !player.cancelRequested && isConnected()
-        && player.connectionGeneration === getConnectionGeneration()) {
-      let sent = false;
-      try { sent = await publishTrajectory({ header: {}, joint_names: [], points: [] }); } catch { /* ignore */ }
-      if (!sent) player.error += '；取消未发送，运动停止未确认，请使用全部软停';
-    }
+    player.error = '播放速度必须为正数';
     announce();
-  } finally {
-    player.loading = null;
+    return;
+  }
+  const regions = options.regions ? [...options.regions] : [];
+  const baseBody = {
+    action_name: name,
+    model: MODEL,
+    speed,
+    loop: Boolean(options.loop),
+    return_to_zero: options.returnToZero ?? true,
+    regions,
+    preempt: Boolean(options.preempt),
+    confirm_unprotected: Boolean(options.confirmUnprotected),
+  };
+
+  player.phase = 'running';
+  player.rawPhase = 'preflight';
+  player.name = name;
+  player.loop = baseBody.loop;
+  player.speed = speed;
+  player.error = '';
+  player.detail = `请求播放 ${name}…`;
+  announce();
+
+  try {
+    let res = await bffClient.startPlayback(baseBody);
+    applyBackendStatus(res.status);
+  } catch (err) {
+    const info = extractErrorDetail(err);
+    if (info.code === 'unprotected_motors' && info.unprotectedIds.length && !baseBody.confirm_unprotected) {
+      if (confirmUnprotectedMotors(info.unprotectedIds, '播放')) {
+        try {
+          const retry = await bffClient.startPlayback({ ...baseBody, confirm_unprotected: true });
+          applyBackendStatus(retry.status);
+          return;
+        } catch (retryErr) {
+          const rinfo = extractErrorDetail(retryErr);
+          player.phase = 'error';
+          player.error = rinfo.message;
+          announce();
+          return;
+        }
+      }
+      player.phase = 'error';
+      player.error = '已取消（限位保护未确认）';
+      announce();
+      return;
+    }
+    player.phase = 'error';
+    player.error = info.message;
+    announce();
   }
 }
 
-export async function returnToZero(): Promise<void> {
-  if (player.phase === 'running') return;
+interface ReturnPoseOptions {
+  regions?: ReadonlySet<BodyRegion>;
+  jointNames?: readonly string[];
+  label?: string;
+  preempt?: boolean;
+  confirmUnprotected?: boolean;
+}
+
+async function dispatchReturnPose(
+  kind: 'zero' | 'standard',
+  options?: ReturnPoseOptions,
+): Promise<void> {
+  const defaultLabel = kind === 'standard' ? '标准姿态' : '标定零位';
+  const actionLabel = options?.label?.trim() || defaultLabel;
   if (!isConnected()) {
     player.phase = 'error';
-    player.error = '未连接 rosbridge';
+    player.error = '未连接 BFF 网关';
     announce();
     return;
   }
-  player.phase = 'running';
-  player.error = '';
-  player.cancelRequested = false;
-  player.connectionGeneration = getConnectionGeneration();
-  player.model = MODEL;
-  player.modelMetadata = store.modelTransmissions;
-  player.ids = [];
-  player.name = '回初始位';
-  player.loop = false;
-  player.planStarted = false;
-  player.jointPlan = null;
-  player.loading = new AbortController();
-  try {
-    const sessionErr = controlSessionError(store, player.model);
-    if (sessionErr) throw new Error(sessionErr);
-    const controlledNames: string[] = Array.isArray(store.transmissionStatus.data?.joint_names)
-      ? [...store.transmissionStatus.data.joint_names]
-      : [];
-    if (!controlledNames.length) throw new Error('尚未收到主机控制关节列表，无法回初始位');
-    const nameSet = new Set(controlledNames);
-    const ids = [...new Set<number>(
-      (controlGroups(store) || [])
-        .filter((group: any) => (group?.joints || []).some((n: string) => nameSet.has(n)))
-        .flatMap((group: any) => (group?.motors || []).map((m: any) => Number(m.id)))
-        .filter((id: number) => Number.isInteger(id) && id > 0),
-    )];
-    if (!ids.length) throw new Error('缺少可控关节到电机的映射');
-    const blocked = playbackReadinessError(ids);
-    if (blocked) throw new Error(blocked);
-    const authority = controlTargetsError(store, ids);
-    if (authority) throw new Error(`${authority}；请先在「关节」栏使能电机`);
-    const unprotected = ids.filter(isUnprotected);
-    if (unprotected.length && !window.confirm(
-        `m${unprotected.join('、m')} 的设备侧限位保护当前是关闭的：\n\n` +
-        '这些关节没有任何限位在执行（含看门狗自锁）。确认继续回初始位吗？')) {
-      throw new Error('已取消（限位保护未确认）');
+  let regions: string[] = [];
+  let joint_names: string[] = [];
+  if (options?.jointNames) {
+    joint_names = [...new Set(options.jointNames.map((n) => String(n).trim()).filter(Boolean))];
+    if (!joint_names.length) {
+      player.phase = 'error';
+      player.error = `未指定有效关节，无法回到${actionLabel}`;
+      announce();
+      return;
     }
-    const currentPositions = controlledNames.map((n) => Number(store.jointStates?.byName?.[n]?.position ?? 0));
-    const zeroPlan = buildReturnZeroPlan(controlledNames, ids, currentPositions);
-    player.ids = ids;
-    player.jointPlan = zeroPlan;
-    player.durationMs = zeroPlan.durationMs;
-
-    player.detail = '取消旧轨迹…';
-    announce();
-    await publishTrajectory({ header: {}, joint_names: [], points: [] });
-    await sleep(CANCEL_SETTLE_MS);
-    assertPlaybackSession();
-    if (player.cancelRequested) throw new Error('已停止');
-
-    const tid = await sendPlan();
-    player.detail = `平滑回初始位并保持 · ${zeroPlan.durationMs}ms`;
-    announce();
-    const verdict = await waitPlan(tid);
-    if (verdict === 'stopped') throw new Error('已停止');
-    if (verdict === 'canceled') throw new Error(`回初始位未成功（取消/拒绝/执行失败）：${store.commandStatus.data?.reject || store.commandStatus.data?.reason || '请核对控制状态'}`);
-    if (verdict !== 'done') throw new Error(`回初始位无 JTC 结果回执：${store.commandStatus.data?.reject || '请核对控制客户端状态'}`);
-    player.phase = 'done';
-    player.detail = '已回初始位并保持';
-    announce();
-  } catch (error: any) {
-    player.phase = 'error';
-    player.error = player.cancelRequested ? '已停止' : error.message;
-    if (player.planStarted && !player.cancelRequested && isConnected()
-        && player.connectionGeneration === getConnectionGeneration()) {
-      let sent = false;
-      try { sent = await publishTrajectory({ header: {}, joint_names: [], points: [] }); } catch { /* ignore */ }
-      if (!sent) player.error += '；取消未发送，运动停止未确认，请使用全部软停';
+  } else if (options?.regions) {
+    regions = [...options.regions];
+    if (!regions.length) {
+      player.phase = 'error';
+      player.error = '请至少选择一个播放部位';
+      announce();
+      return;
     }
-    announce();
-  } finally {
-    player.loading = null;
   }
+  const baseBody = {
+    model: MODEL,
+    regions,
+    joint_names,
+    preempt: Boolean(options?.preempt),
+    confirm_unprotected: Boolean(options?.confirmUnprotected),
+  };
+  const send = kind === 'standard'
+    ? (body: typeof baseBody) => bffClient.returnToStandardPlayback(body)
+    : (body: typeof baseBody) => bffClient.returnToZeroPlayback(body);
+
+  player.phase = 'running';
+  player.rawPhase = 'preflight';
+  player.name = actionLabel;
+  player.loop = false;
+  player.speed = 1;
+  player.error = '';
+  player.detail = `请求回到${actionLabel}…`;
+  announce();
+
+  try {
+    const res = await send(baseBody);
+    applyBackendStatus(res.status);
+  } catch (err) {
+    const info = extractErrorDetail(err);
+    if (info.code === 'unprotected_motors' && info.unprotectedIds.length && !baseBody.confirm_unprotected) {
+      if (confirmUnprotectedMotors(info.unprotectedIds, actionLabel)) {
+        try {
+          const retry = await send({ ...baseBody, confirm_unprotected: true });
+          applyBackendStatus(retry.status);
+          return;
+        } catch (retryErr) {
+          const rinfo = extractErrorDetail(retryErr);
+          player.phase = 'error';
+          player.error = rinfo.message;
+          announce();
+          return;
+        }
+      }
+      player.phase = 'error';
+      player.error = '已取消（限位保护未确认）';
+      announce();
+      return;
+    }
+    player.phase = 'error';
+    player.error = info.message;
+    announce();
+  }
+}
+
+export async function returnToZero(options?: ReturnPoseOptions): Promise<void> {
+  return dispatchReturnPose('zero', options);
+}
+
+export async function returnToStandard(options?: ReturnPoseOptions): Promise<void> {
+  return dispatchReturnPose('standard', options);
 }
 
 export function stopPlayback(): void {
-  const wasRunning = player.phase === 'running';
-  player.cancelRequested = true;
-  player.loading?.abort();
   stopPolicyIntents(store);
-  cancelTrajectory();
-  if (!wasRunning) {
+  void bffClient
+    .cancelPlayback({ run_id: '', reason: 'operator_cancel' })
+    .then((res) => {
+      if (!res?.accepted) {
+        player.phase = 'error';
+        player.error = res?.error_message || '取消播放请求未被受理';
+        announce();
+      }
+    })
+    .catch(() => {
+      // Fallback to raw empty trajectory only when action_player is unreachable
+      pub('trajectory', { header: {}, joint_names: [], points: [] });
+    });
+  if (player.phase !== 'running') {
     player.phase = 'idle';
-    player.detail = '已请求 JTC 取消并保持位置；全部软停请使用停止控件';
+    player.detail = '已请求平滑取消并保持位置；全部软停请使用停止控件';
     announce();
   }
 }
@@ -483,6 +348,6 @@ export function stopAll(): boolean {
 }
 
 export function playbackSnapshot() {
-  const { phase, detail, error, name, loop } = player;
-  return { phase, detail, error, name, loop };
+  const { runId, phase, rawPhase, detail, error, name, source, ownerId, loop, speed, round, progress } = player;
+  return { runId, phase, rawPhase, detail, error, name, source, ownerId, loop, speed, round, progress };
 }

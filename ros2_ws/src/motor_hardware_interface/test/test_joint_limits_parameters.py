@@ -9,7 +9,7 @@ import time
 
 import rclpy
 import pytest
-from can_bridge_msgs.msg import MotorSystemState, MotorMotionStateTarget, MotorMotionStateArray
+from firmware_msgs.msg import MotorSystemState, MotorMotionStateTarget, MotorMotionStateArray
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor

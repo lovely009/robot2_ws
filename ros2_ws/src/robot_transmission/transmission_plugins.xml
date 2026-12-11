@@ -9,4 +9,9 @@
          base_class_type="transmission_interface::TransmissionLoader">
     <description>Two-axis spatial ball-joint linkage on the calibrated zero assembly branch.</description>
   </class>
+  <class name="robot_transmission/NeckRbfTransmission"
+         type="robot_transmission::NeckRbfTransmissionLoader"
+         base_class_type="transmission_interface::TransmissionLoader">
+    <description>8-servo to 3-DOF neck RBF transmission with analytic Jacobian and LM inverse.</description>
+  </class>
 </library>

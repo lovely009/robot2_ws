@@ -37,6 +37,56 @@ class _CadJoints:
         return self.data.qpos[self.model.jnt_qposadr]
 
 
+def _compute_mirror_map(model, joint_names):
+    """Map each control joint to its sagittal-plane mirror partner and sign."""
+    data = model.createData()
+    pin.computeJointJacobians(model, data, pin.neutral(model))
+    sagittal = np.diag([1.0, -1.0, 1.0])
+    known = set(joint_names)
+    mirror_map = {}
+    for name in joint_names:
+        if name.startswith('left_'):
+            candidate = f'right_{name[5:]}'
+        elif name.startswith('right_'):
+            candidate = f'left_{name[6:]}'
+        else:
+            candidate = name
+        partner = candidate if candidate in known else name
+        jid = model.getJointId(name)
+        pjid = model.getJointId(partner)
+        sign = None
+        if 0 < jid < model.njoints and 0 < pjid < model.njoints:
+            j_dst = model.joints[jid]
+            j_src = model.joints[pjid]
+            if j_dst.nv == 1 and j_src.nv == 1:
+                a_src = pin.getJointJacobian(
+                    model, data, pjid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+                )[3:6, j_src.idx_v]
+                a_dst = pin.getJointJacobian(
+                    model, data, jid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+                )[3:6, j_dst.idx_v]
+                if np.linalg.norm(a_src) > 1e-6 and np.linalg.norm(a_dst) > 1e-6:
+                    sign = 1 if float(np.dot(-sagittal @ a_src, a_dst)) >= 0.0 else -1
+        if sign is None:
+            sign = 1 if 'pitch' in name.lower() else -1
+        mirror_map[name] = [partner, sign]
+    return mirror_map
+
+
+def _control_velocity_limits(model, joint_names):
+    """Return positive finite per-joint velocity limits (rad/s) matching joint_names."""
+    limits = []
+    for name in joint_names:
+        jid = model.getJointId(name)
+        val = 2.0
+        if 0 < jid < model.njoints and model.joints[jid].nv == 1:
+            raw = float(model.velocityLimit[model.joints[jid].idx_v])
+            if np.isfinite(raw) and raw > 0.0:
+                val = round(raw, 6)
+        limits.append(val)
+    return limits
+
+
 class LivePose:
     def __init__(self, model, models_root, profiles_dir, names, rest):
         from .models import _models_root, enumerate_arm_models
@@ -58,8 +108,14 @@ class LivePose:
             job = checker.jobs[status['id']]
             path = job['directory'] / 'robot.urdf'
             simulation = job['simulation']
-            solver = GenericRetargeter(path, status['mapping'], job['clip'], up_axis=job['up_axis'],
-                                       match_directions=bool(simulation))
+            solver = GenericRetargeter(
+                path,
+                status['mapping'],
+                job['clip'],
+                up_axis=job['up_axis'],
+                match_directions=bool(simulation),
+                reference_pose=(simulation or {}).get('reference_pose'),
+            )
         finally:
             checker.close()
 
@@ -85,6 +141,9 @@ class LivePose:
                       'robot': {'names': links, 'parents': [links.index(parents[n]) if n in parents else -1 for n in links],
                                 'urdf': self.cad.urdf if self.cad else urdf,
                                 'joint_names': self.cad.names if self.cad else solver.names,
+                                'control_joint_names': list(solver.names),
+                                'control_velocity_limits': _control_velocity_limits(solver.model, solver.names),
+                                'mirror_map': _compute_mirror_map(solver.model, solver.names),
                                 'root_rotation_source': source_names[self.root],
                                 'ignore_limits': not simulation and not solver.mechanical_limits_enforced}}
         self.q = solver.reference.copy()
@@ -165,9 +224,12 @@ class LivePose:
         display = self.cad.positions(full) if self.cad else full
         if not np.isfinite(display).all():
             raise ValueError('实时解算产生了无效关节位置')
+        was_started = self.previous_index is not None
         self.q, self.previous_index, self.previous_rate = q, index, rate
         root_rotation = s.basis @ rotations[self.root] @ s.basis.T
         return {'index': index, 'frequency': rate, 'source': points.round(6).tolist(),
                 'robot': np.round([s.data.oMf[f].translation for f in self.links], 6).tolist(),
                 'root_quaternion': Rotation.from_matrix(root_rotation).as_quat().tolist(),
-                'joint_positions': display.round(8).tolist()}
+                'joint_positions': display.round(8).tolist(),
+                'control_joint_positions': full.round(8).tolist(),
+                'restart': bool(was_started and reset)}

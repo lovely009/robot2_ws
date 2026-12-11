@@ -1,0 +1,174 @@
+{
+  "source_cad": {
+    "waist_roll_stl": "models/全身带头2/meshes/waist_roll.STL",
+    "waist_roll_sha256": "80f84e40fadcb365f01393eecd76a947a2d331e47e6a569f834b5a3a0ac40081",
+    "head_stl": "models/全身带头2/meshes/Empty_Link.STL",
+    "head_sha256": "5a0119c3b62ff10e022e3689989106f35cd10a70c22f228e592c92ac253d12e1"
+  },
+  "pivots_in_waist_roll_m": {
+    "neck_base": [
+      0.0,
+      0.320779,
+      -0.0635
+    ],
+    "neck_yaw": [
+      0.0,
+      0.320779,
+      -0.0635
+    ],
+    "neck_pitch": [
+      0.0,
+      0.336529,
+      -0.0635
+    ],
+    "neck_roll": [
+      0.0,
+      0.352279,
+      -0.0635
+    ]
+  },
+  "head_inertial_in_neck_head_link": {
+    "mass": 0.903942,
+    "com": [
+      0.040949,
+      -3.2e-05,
+      0.113748
+    ],
+    "inertia": {
+      "ixx": 0.000901571146,
+      "ixy": -3.4532446e-07,
+      "ixz": 8.07240105e-05,
+      "iyy": 0.000624301323,
+      "iyz": 1.49929657e-07,
+      "izz": 0.000755605991
+    }
+  },
+  "meshes": {
+    "neck_base.STL": {
+      "source_faces": 174992,
+      "output_faces": 20000,
+      "size_kb": 976.6,
+      "bounds_mm": [
+        [
+          -30.49,
+          -58.82,
+          -163.77
+        ],
+        [
+          65.7,
+          58.71,
+          2.72
+        ]
+      ],
+      "error": {
+        "src_to_dst_med_mm": 0.3923,
+        "src_to_dst_p95_mm": 1.4639,
+        "dst_to_src_med_mm": 0.1712,
+        "dst_to_src_p95_mm": 0.6842
+      }
+    },
+    "neck_yaw_link.STL": {
+      "source_faces": 4454,
+      "output_faces": 4454,
+      "size_kb": 217.6,
+      "bounds_mm": [
+        [
+          -14.95,
+          -14.99,
+          -3.28
+        ],
+        [
+          15.0,
+          14.99,
+          18.47
+        ]
+      ],
+      "error": {
+        "exact": 0.0
+      }
+    },
+    "neck_pitch_link.STL": {
+      "source_faces": 4454,
+      "output_faces": 4454,
+      "size_kb": 217.6,
+      "bounds_mm": [
+        [
+          -14.95,
+          -14.99,
+          -3.28
+        ],
+        [
+          15.0,
+          14.99,
+          18.47
+        ]
+      ],
+      "error": {
+        "exact": 0.0
+      }
+    },
+    "neck_upper.STL": {
+      "source_faces": 4274,
+      "output_faces": 4274,
+      "size_kb": 208.8,
+      "bounds_mm": [
+        [
+          -23.92,
+          -24.0,
+          -3.28
+        ],
+        [
+          29.0,
+          24.0,
+          20.22
+        ]
+      ],
+      "error": {
+        "exact": 0.0
+      }
+    },
+    "head.STL": {
+      "source_faces": 2301013,
+      "shell_source_faces": 43246,
+      "shell_output_faces": 30000,
+      "struct_source_faces": 898700,
+      "struct_output_faces": 25000,
+      "output_faces": 55000,
+      "size_kb": 2685.6,
+      "bounds_mm": [
+        [
+          -65.51,
+          -70.87,
+          17.91
+        ],
+        [
+          114.93,
+          70.83,
+          228.52
+        ]
+      ],
+      "shell_error": {
+        "src_to_dst_med_mm": 0.0,
+        "src_to_dst_p95_mm": 0.2952,
+        "dst_to_src_med_mm": 0.0,
+        "dst_to_src_p95_mm": 0.1094
+      }
+    },
+    "head_collision.STL": {
+      "output_faces": 5938,
+      "size_kb": 290.0,
+      "bounds_mm": [
+        [
+          -65.51,
+          -70.87,
+          17.91
+        ],
+        [
+          114.93,
+          70.83,
+          228.52
+        ]
+      ]
+    }
+  }
+}

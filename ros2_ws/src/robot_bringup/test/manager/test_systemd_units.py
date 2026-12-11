@@ -12,6 +12,8 @@ from bench_manager.systemd_units import (
     AUTO_STARTED_ENV,
     SLICE,
     UNIT_AGENT,
+    UNIT_MOTOR_BACKEND,
+    UNIT_SIMULATION,
     SystemdUnits,
     UnitState,
     ros_environment,
@@ -139,16 +141,16 @@ def test_stop_slice_clears_failed_units_too() -> None:
     """失败退出的 unit 不是「活跃」的，`stop` 停不掉它——必须另外清。
 
     留着的话，下一次 `on_activate` 会把它认领成「上一轮的会话」，页面顶一条早就过期
-    的失败（实测踩到：Ctrl-C 之后 bench-agent.service 仍是 loaded/failed）。
+    的失败（实测踩到：Ctrl-C 之后 bench-simulation.service 仍是 loaded/failed）。
     """
-    systemd = FakeSystemd({UNIT_AGENT: {
+    systemd = FakeSystemd({UNIT_SIMULATION: {
         'LoadState': 'loaded', 'ActiveState': 'failed', 'SubState': 'failed',
         'ExecMainStatus': '1'}})
 
     SystemdUnits(runner=systemd).stop_slice()
 
-    assert systemd.properties[UNIT_AGENT]['LoadState'] == 'not-found'
-    for unit in (UNIT_AGENT,):
+    assert systemd.properties[UNIT_SIMULATION]['LoadState'] == 'not-found'
+    for unit in (UNIT_SIMULATION, UNIT_MOTOR_BACKEND, UNIT_AGENT):
         assert ['systemctl', '--user', 'reset-failed', unit] in systemd.commands()
 
 
@@ -166,9 +168,10 @@ def test_ros_environment_keeps_only_whitelisted_entries() -> None:
     只能靠白名单显式带进去，否则 unit 里的 `ros2 launch` 找不到包。
     """
     kept = ros_environment({
-        'AMENT_PREFIX_PATH': '/opt/ros/humble:/ws/install/robot_description',
+        'AMENT_PREFIX_PATH': '/opt/ros/humble:/ws/install/robot_sim',
         'ROS_DOMAIN_ID': '0',
         'RMW_IMPLEMENTATION': 'rmw_fastrtps_cpp',
+        'FASTRTPS_DEFAULT_PROFILES_FILE': '/etc/fastdds_udp_localhost.xml',
         'LD_LIBRARY_PATH': '/opt/ros/humble/lib',
         'PATH': '/usr/bin',
         'PYTHONPATH': '/opt/ros/humble/lib/python3.10/site-packages',
@@ -176,9 +179,10 @@ def test_ros_environment_keeps_only_whitelisted_entries() -> None:
         'SSH_AUTH_SOCK': '/tmp/agent',
     })
 
-    assert kept['AMENT_PREFIX_PATH'].endswith('install/robot_description')
+    assert kept['AMENT_PREFIX_PATH'].endswith('install/robot_sim')
     assert kept['ROS_DOMAIN_ID'] == '0'
     assert kept['RMW_IMPLEMENTATION'] == 'rmw_fastrtps_cpp'
+    assert kept['FASTRTPS_DEFAULT_PROFILES_FILE'] == '/etc/fastdds_udp_localhost.xml'
     assert kept['LD_LIBRARY_PATH'] == '/opt/ros/humble/lib'
     assert kept['PATH'] == '/usr/bin'
     assert 'EDITOR' not in kept
@@ -198,11 +202,11 @@ def test_start_passes_the_ros_environment_into_the_unit() -> None:
 
 def test_start_passes_custom_usbcanfd_sdk_path_into_the_unit() -> None:
     sdk_path = '/opt/创芯 SDK/libcontrolcanfd.so'
-    systemd = FakeSystemd({UNIT_AGENT: {'LoadState': 'not-found'}})
+    systemd = FakeSystemd({UNIT_MOTOR_BACKEND: {'LoadState': 'not-found'}})
     SystemdUnits(runner=systemd, environ={
         'ROBOT2_CONTROLCANFD_LIB': sdk_path,
         'ROBOT2_UNRELATED_SECRET': 'private',
-    }).start(UNIT_AGENT, ['true'], auto=False)
+    }).start(UNIT_MOTOR_BACKEND, ['true'], auto=False)
 
     create = next(c for c in systemd.commands() if c[0] == 'systemd-run')
     assert f'--setenv=ROBOT2_CONTROLCANFD_LIB={sdk_path}' in create
@@ -210,8 +214,8 @@ def test_start_passes_custom_usbcanfd_sdk_path_into_the_unit() -> None:
 
 
 def test_auto_ownership_is_persisted_into_the_unit() -> None:
-    """auto 归属要落进 unit 的环境，否则 bench_manager 一重启就把「自动起的」
-    误判成「手动起的」。
+    """auto 归属要落进 unit 的环境，否则 bench_manager 一重启就把「随仿真起的」
+    误判成「手动起的」，停仿真时不敢停它。
     """
     systemd = FakeSystemd({UNIT_AGENT: {'LoadState': 'not-found'}})
     SystemdUnits(runner=systemd).start(UNIT_AGENT, ['true'], auto=True)
@@ -236,13 +240,13 @@ def test_session_description_is_persisted_into_the_unit() -> None:
 
 
 def test_unit_environment_is_readable_for_ownership_checks() -> None:
-    systemd = FakeSystemd({UNIT_AGENT: {
+    systemd = FakeSystemd({UNIT_MOTOR_BACKEND: {
         'LoadState': 'loaded', 'ActiveState': 'active',
         'Environment': f'{AUTO_STARTED_ENV}=1 BENCH_CONFIG=abc123'}})
     unit = SystemdUnits(runner=systemd)
 
-    assert unit.environment(UNIT_AGENT)[AUTO_STARTED_ENV] == '1'
-    assert unit.environment(UNIT_AGENT)['BENCH_CONFIG'] == 'abc123'
+    assert unit.environment(UNIT_MOTOR_BACKEND)[AUTO_STARTED_ENV] == '1'
+    assert unit.environment(UNIT_MOTOR_BACKEND)['BENCH_CONFIG'] == 'abc123'
 
 
 # --- 可用性探测 -------------------------------------------------------------
@@ -261,5 +265,23 @@ def test_availability_is_true_with_a_user_manager() -> None:
 
 
 def test_unit_names_are_the_contract() -> None:
-    assert UNIT_AGENT == 'bench-agent.service'
+    assert (UNIT_SIMULATION, UNIT_MOTOR_BACKEND, UNIT_AGENT) == (
+        'bench-simulation.service', 'bench-motor-backend.service',
+        'bench-agent.service')
     assert SLICE == 'bench.slice'
+
+
+def test_log_scopes_to_current_boot_and_active_invocation() -> None:
+    absent = FakeSystemd({UNIT_MOTOR_BACKEND: {'LoadState': 'not-found'}})
+    SystemdUnits(runner=absent).log(UNIT_MOTOR_BACKEND, 40)
+    assert ['journalctl', '--user', '-b', '-u', UNIT_MOTOR_BACKEND, '-n', '40',
+            '--output=cat', '--no-pager'] in absent.commands()
+
+    running = FakeSystemd({UNIT_MOTOR_BACKEND: {
+        'LoadState': 'loaded', 'ActiveState': 'active',
+        'InvocationID': 'abc123def456',
+    }})
+    SystemdUnits(runner=running).log(UNIT_MOTOR_BACKEND, 40)
+    assert ['journalctl', '--user', '-b', '-u', UNIT_MOTOR_BACKEND,
+            '_SYSTEMD_INVOCATION_ID=abc123def456', '-n', '40',
+            '--output=cat', '--no-pager'] in running.commands()

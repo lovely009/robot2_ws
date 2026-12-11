@@ -61,8 +61,8 @@ ParallelLinkageTransmission::ParallelLinkageTransmission(const hardware_interfac
     origins_[i]=vec(prefix+"_origin");axes_[i]=vec(prefix+"_axis");
     require(std::abs(dot(axes_[i],axes_[i])-1)<1e-8,"output axis must be unit length");
     auto &r=rods_[i];const auto motor="motor"+std::to_string(i+1);
-    const auto bounds=read(motor+"_bounds",2);r.lower=bounds[0];r.upper=bounds[1];
-    require(r.lower<0&&r.upper>0,"input bounds must contain zero");
+    const auto bounds=read(motor+"_bounds",2);
+    require(bounds[0]<0&&bounds[1]>0,"input bounds must contain zero");
     if(i==0&&direct_first_) continue;
     r.origin=vec(motor+"_origin");r.axis=vec(motor+"_axis");r.ball=vec(motor+"_ball");r.platform=vec(motor+"_platform");
     r.length=read(motor+"_length",1)[0];require(r.length>1e-6&&std::abs(dot(r.axis,r.axis)-1)<1e-8,"invalid rod/axis");
@@ -97,7 +97,11 @@ ParallelLinkageTransmission::Pair ParallelLinkageTransmission::inverse(Pair q) c
   Pair t{};
   for(std::size_t i=0;i<2;++i) {
     const auto &r=rods_[i];
-    if(i==0&&direct_first_) {t[i]=q[0];require(t[i]>=r.lower-1e-9&&t[i]<=r.upper+1e-9,"direct axis outside input range");continue;}
+    if(i==0&&direct_first_) {
+      t[i]=q[0];
+      require(std::isfinite(t[i]),"nonfinite direct axis");
+      continue;
+    }
     const auto radius=sub(r.ball,r.origin),parallel=mul(r.axis,dot(r.axis,radius)),radial=sub(radius,parallel);
     const auto centre=sub(sub(platform(i,q),r.origin),parallel);
     const double cosine=dot(centre,radial),sine=dot(centre,cross(r.axis,radial));
@@ -108,10 +112,10 @@ ParallelLinkageTransmission::Pair ParallelLinkageTransmission::inverse(Pair q) c
     require(std::isfinite(ratio)&&std::abs(ratio)<=1+64*std::numeric_limits<double>::epsilon(),"unreachable output pose");
     require((1-ratio*ratio)*eps>64*std::numeric_limits<double>::epsilon(),"numerically unresolved tangent branch");
     const double delta=std::acos(std::clamp(ratio,-1.,1.)),phase=std::atan2(sine,cosine);
+    // Select the unique zero-assembly branch; soft/mechanical limits are enforced at control/hardware layers.
     std::size_t count=0;
     for(double angle:{phase+delta,phase-delta}) {
       angle=std::remainder(angle,2*std::acos(-1.));
-      if(angle<r.lower-1e-9||angle>r.upper+1e-9) continue;
       const auto d=constraint(i,q,angle);
       if(d[3]*r.sign>eps) {t[i]=angle;++count;}
     }
@@ -130,7 +134,6 @@ ParallelLinkageTransmission::Matrix ParallelLinkageTransmission::jacobian(Pair q
   return a;
 }
 ParallelLinkageTransmission::Pair ParallelLinkageTransmission::forward(Pair target) const {
-  for(std::size_t i=0;i<2;++i) require(target[i]>=rods_[i].lower-1e-9&&target[i]<=rods_[i].upper+1e-9,"input outside assembly range");
   // Deterministic continuation from the calibrated zero assembly. No retained
   // pose can select a different branch after a stop/restart or failed request.
   const int steps=std::max(1,static_cast<int>(std::ceil(std::max(std::abs(target[0]),std::abs(target[1]))/.1)));

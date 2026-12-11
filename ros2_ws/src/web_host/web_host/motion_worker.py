@@ -12,7 +12,6 @@ def run_job(directory: Path) -> None:
     from scipy.spatial.transform import Rotation
     from bvh_broadcaster.bvh import BvhClip
     from bvh_broadcaster.retarget import ArmRetargeter, digest, load_motion
-    from .shoulder_retarget import ShoulderRetargeter
 
     params = json.loads((directory / 'worker_input.json').read_text(encoding='utf-8'))
     generic = bool(params.get('generic'))
@@ -36,6 +35,7 @@ def run_job(directory: Path) -> None:
             up_axis=up_axis,
             scale=scale,
             match_directions=bool(simulation),
+            reference_pose=(simulation or {}).get('reference_pose'),
         )
         if simulation:
             from .motion_simulation import position_filter
@@ -47,8 +47,7 @@ def run_job(directory: Path) -> None:
                 velocity_limit_rad_s=simulation['velocity_limit_rad_s'],
             )
     else:
-        retargeter = ShoulderRetargeter if mapping.get('mode') == 'shoulders12' else ArmRetargeter
-        solver = retargeter(directory / 'robot.urdf', mapping, clip, up_axis=up_axis)
+        solver = ArmRetargeter(directory / 'robot.urdf', mapping, clip, up_axis=up_axis)
 
     last_pct = -1
 

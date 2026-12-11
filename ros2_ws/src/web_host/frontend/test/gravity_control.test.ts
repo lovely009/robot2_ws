@@ -1,8 +1,8 @@
 import {afterEach, beforeEach, expect, it, vi} from 'vitest';
 
-const mocks = vi.hoisted(() => ({start:vi.fn(), stop:vi.fn(), generation:vi.fn()}));
-vi.mock('../src/core/agent.ts', () => ({startGravityFeedforward:mocks.start, stopGravityFeedforward:mocks.stop}));
-vi.mock('../src/core/ros.ts', () => ({getConnectionGeneration:mocks.generation}));
+const mocks = vi.hoisted(() => ({start:vi.fn(), stop:vi.fn(), setGain:vi.fn(), generation:vi.fn(), pub:vi.fn(), callService:vi.fn()}));
+vi.mock('../src/core/agent.ts', () => ({startGravityFeedforward:mocks.start, stopGravityFeedforward:mocks.stop, setGravityFeedforwardGain:mocks.setGain}));
+vi.mock('../src/core/ros.ts', () => ({getConnectionGeneration:mocks.generation, pub:mocks.pub, callService:mocks.callService}));
 
 beforeEach(() => {
   vi.resetModules(); vi.useFakeTimers(); vi.setSystemTime(10000); vi.clearAllMocks();
@@ -35,26 +35,42 @@ async function fixture() {
   return {data,s,model,api,confirm};
 }
 
-it('distinguishes configured, active, unknown and incomplete model feedback', async () => {
+it('distinguishes configured, active, zero_gravity, unknown and incomplete model feedback', async () => {
   const {s,model,api} = await fixture();
-  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:false,active:false,blocked:''});
+  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:false,active:false,mode:'off',blocked:'',canReleaseHold:false});
   s.commandStatus.data.gravity_enabled=true;
-  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:true,active:false});
+  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:true,active:false,mode:'waiting',canReleaseHold:false});
+  s.commandStatus.data.mode='gravity';
+  s.commandStatus.data.active_controllers=['gravity_controller'];
+  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:true,active:true,mode:'zero_gravity',canReleaseHold:false});
   for (const mode of ['follow','trajectory']) {
     s.commandStatus.data.mode=mode;
     s.commandStatus.data.active_controllers=[mode+'_controller','gravity_controller'];
-    expect(api.describeGravityControl(s,model).active).toBe(true);
+    expect(api.describeGravityControl(s,model)).toMatchObject({active:true,mode:'feedforward',canReleaseHold:true});
     s.commandStatus.data.active_controllers=[mode+'_controller'];
-    expect(api.describeGravityControl(s,model).active).toBe(false);
+    expect(api.describeGravityControl(s,model)).toMatchObject({active:false,mode:'waiting',canReleaseHold:true});
   }
+  s.controlStates.seen = true;
+  s.controlStates.valid = true;
+  s.controlStates.at = 10000;
+  expect(api.describeGravityControl(s,model).blocked).toContain('整机使能');
+  s.controlStates.seen = false;
   expect(api.describeGravityControl(s,model,12501).enabled).toBeNull();
   s.bench.gravity_feedforward.pending='start';
   expect(api.describeGravityControl(s,model,12501).pending).toBe(false);
   expect(api.describeGravityControl(s,'other').enabled).toBeNull();
   s.modelTransmissions.groups.push({name:'missing',joints:['missing'],motors:[{id:2}]});
-  expect(api.describeGravityControl(s,model).blocked).toContain('全部关节反馈');
+  expect(api.describeGravityControl(s,model).blocked).toContain('全部关节');
   s.conn.connected=false;
   expect(api.describeGravityControl(s,model).enabled).toBeNull();
+
+  mocks.pub.mockReturnValue(true);
+  expect(api.releaseHold()).toBe(true);
+  expect(mocks.pub).toHaveBeenCalledWith('trajectory', {
+    header: { frame_id: api.RELEASE_HOLD_FRAME_ID },
+    joint_names: [],
+    points: [],
+  });
 });
 it('topology-only mappings cannot start gravity compensation', async () => {
   const {s,model,api} = await fixture();
@@ -107,4 +123,59 @@ it.each(['rejection','timeout','disconnect','model','identity'])('never retries 
     : kind==='timeout' ? '超时' : '控制会话已更换');
   confirm(true);await vi.advanceTimersByTimeAsync(100);
   expect(mocks.start).toHaveBeenCalledTimes(1);
+});
+
+it('allows valid partial gravity compensation when host confirms gravity_model_error is empty', async () => {
+  const {s,model,api,confirm} = await fixture();
+  s.modelTransmissions.groups.push({name:'other_limb',joints:['other_joint'],motors:[{id:2}]});
+  s.commandStatus.data.gravity_model_error = '';
+  s.controlStates.seen = true;
+  s.controlStates.valid = true;
+  s.controlStates.at = 10000;
+  s.controlStates.byId.set(1, {
+    motor_id: 1, online: true, policy_enabled: true, motion_enabled: true,
+    control_lifecycle: 3, execution_state: 1, unified_fault_code: 0, vendor_fault_code: 0,
+    policy_generation: 1, last_failure_reason: 0, device_protect_known: false,
+    device_protect_enabled: false, device_direction_known: false, device_direction: 0,
+  });
+
+  const view = api.describeGravityControl(s, model);
+  expect(view).toMatchObject({blocked: '', partial: true, controlledCount: 1, totalCount: 2});
+
+  const pending = api.setGravityEnabled(true);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({model, joint_map: '', effort_gain: 1});
+  confirm(true);
+  await vi.advanceTimersByTimeAsync(50);
+  await pending;
+});
+
+it('blocks partial gravity compensation with host gravity_model_error when subtree is incomplete', async () => {
+  const {s,model,api} = await fixture();
+  s.modelTransmissions.groups.push({name:'other_limb',joints:['other_joint'],motors:[{id:2}]});
+  s.commandStatus.data.gravity_model_error = '局部重力补偿缺少下游关节：left_wrist_pitch';
+
+  const view = api.describeGravityControl(s, model);
+  expect(view.blocked).toBe('局部重力补偿缺少下游关节：left_wrist_pitch');
+  await expect(api.setGravityEnabled(true)).rejects.toThrow('left_wrist_pitch');
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it('surfaces eligible count and skippedJoints when some controlled joints are skipped', async () => {
+  const {s, model, api} = await fixture();
+  s.modelTransmissions.groups.push({name:'other_limb',joints:['skipped_joint'],motors:[{id:2}]});
+  s.transmissionStatus.data.joint_names = ['joint', 'skipped_joint'];
+  s.commandStatus.data.joint_names = ['joint', 'skipped_joint'];
+  s.commandStatus.data.gravity_model_error = '';
+  s.commandStatus.data.gravity_eligible_joints = ['joint'];
+  s.commandStatus.data.gravity_skipped_joints = ['skipped_joint'];
+
+  const view = api.describeGravityControl(s, model);
+  expect(view).toMatchObject({
+    blocked: '',
+    partial: true,
+    controlledCount: 1,
+    totalCount: 2,
+    skippedJoints: ['skipped_joint'],
+  });
 });

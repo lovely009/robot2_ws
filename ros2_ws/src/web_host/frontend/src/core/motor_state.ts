@@ -25,16 +25,16 @@ export function createControlStateCache(): ControlStateCache {
 export function applyControlState(cache: ControlStateCache, message: any, now = Date.now()): boolean {
   cache.seen = true;
   const invalid = () => { cache.valid = false; return false; };
-  if (!message || message.schema_version !== 6 || !uint(message.session_id, Number.MAX_SAFE_INTEGER)
-      || !message.session_id || !uint(message.sequence) || !Array.isArray(message.control_states)
-      || message.control_states.length > 37 || !Number.isFinite(now)) return invalid();
+  if (!message || message.schema_version !== 8 || !uint(message.session_id, Number.MAX_SAFE_INTEGER)
+      || !message.session_id || !uint(message.sequence) || !Array.isArray(message.motors)
+      || message.motors.length > 37 || !Number.isFinite(now)) return invalid();
   if (cache.session && message.session_id < cache.session) return false;
   if (cache.session === message.session_id) {
     const advance = (message.sequence - cache.sequence) >>> 0;
     if (!advance || advance >= 0x80000000) return false;
   }
   const byId = new Map<number, any>();
-  for (const s of message.control_states) {
+  for (const s of message.motors) {
     if (!s || !uint(s.motor_id, 65535) || byId.has(s.motor_id)
         || !Number.isInteger(s.control_lifecycle) || !(s.control_lifecycle in CONTROL_LIFECYCLE)
         || !uint(s.execution_state, 7) || typeof s.online !== 'boolean'
@@ -58,6 +58,7 @@ export interface MotorStateView {
   online: boolean;
   active: boolean;
   fault: number;
+  vendorFaultCode: number;
   connection: string;
   lifecycle: string;
   execution: string;
@@ -67,6 +68,16 @@ export interface MotorStateView {
   generation: number | null;
 }
 
+function formatVendorFaultCode(code: number): string {
+  return `0x${code.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+function formatFaultHealth(fault: number, vendorFaultCode: number): string {
+  if (!fault && !vendorFaultCode) return '正常';
+  const label = fault ? (FAULT_NAMES[fault] || String(fault)) : (FAULT_NAMES[2] || '厂家');
+  return vendorFaultCode > 0 ? `故障：${label} (${formatVendorFaultCode(vendorFaultCode)})` : `故障：${label}`;
+}
+
 export function describeMotorState(state: any, id: number, now = Date.now()): MotorStateView {
   const cache = state.controlStates, row = state.motors.get(id) || {}, st = row.status || {}, topo = row.topo || {};
   if (cache?.seen) {
@@ -74,14 +85,16 @@ export function describeMotorState(state: any, id: number, now = Date.now()): Mo
     const fresh = Boolean(state.conn.connected && cache.valid && s && age >= 0 && age <= 2500);
     const feedbackFresh = fresh && s.state_age_ms + age <= 1500;
     const online = fresh && s.online;
-    const fault = s?.unified_fault_code || 0;
-    const active = Boolean(state.conn.connected && online && s.control_lifecycle === 3 && s.policy_enabled && !fault);
+    const fault = Number(s?.unified_fault_code || 0);
+    const vendorFaultCode = Number(s?.vendor_fault_code || 0);
+    const hasFault = Boolean(fault || vendorFaultCode);
+    const active = Boolean(state.conn.connected && online && s.control_lifecycle === 3 && s.policy_enabled && !hasFault);
     return {
-      protocol: 'MCU 状态', online: Boolean(online), active, fault,
-      connection: !state.conn.connected ? '未连接' : !fresh ? '状态超时' : !s.online ? '离线' : !feedbackFresh ? '反馈超时' : '在线',
-      lifecycle: fresh ? CONTROL_LIFECYCLE[s.control_lifecycle] : '状态待更新',
+      protocol: 'MCU 状态', online: Boolean(online), active, fault, vendorFaultCode,
+      connection: !state.conn.connected ? '未连接' : !fresh ? '状态超时' : !s.online ? '离线' : (!feedbackFresh && !hasFault) ? '反馈超时' : '在线',
+      lifecycle: !fresh ? '状态待更新' : hasFault ? '故障' : CONTROL_LIFECYCLE[s.control_lifecycle],
       execution: fresh ? EXECUTION[s.execution_state] : '未知',
-      health: fault ? `故障：${FAULT_NAMES[fault] || fault}` : '正常',
+      health: formatFaultHealth(fault, vendorFaultCode),
       canCommand: active && s.state_age_ms + age <= 500,
       policyEnabled: fresh ? s.policy_enabled : null,
       generation: fresh ? s.policy_generation : null,
@@ -89,15 +102,18 @@ export function describeMotorState(state: any, id: number, now = Date.now()): Mo
   }
   const age = now - (row.statusAt ?? now), fresh = age >= 0 && age <= 2500;
   const online = Boolean(state.conn.connected && fresh && (st.online ?? topo.online));
-  const raw = st.lifecycle ?? topo.lifecycle, fault = st.unified_fault_code || 0;
+  const raw = st.lifecycle ?? topo.lifecycle;
+  const fault = Number(st.unified_fault_code || 0);
+  const vendorFaultCode = Number(st.vendor_fault_code || 0);
+  const hasFault = Boolean(fault || vendorFaultCode);
   const names = ['未发现', '未配置', '配置中', '就绪 · 使能待确认', '活动（旧版）', '软停', '故障', '配置冲突', '离线'];
   const motion = row.motion || {};
   return {
-    protocol: '旧版状态', online, active: online && raw === 4 && !fault, fault,
+    protocol: '旧版状态', online, active: online && raw === 4 && !hasFault, fault, vendorFaultCode,
     connection: !state.conn.connected ? '未连接' : !fresh ? '状态超时' : online ? '在线' : '离线',
-    lifecycle: fresh ? (names[raw] || '未知') : '状态待更新',
+    lifecycle: !fresh ? '状态待更新' : hasFault ? '故障' : (names[raw] || '未知'),
     execution: raw === 5 ? '软停' : raw === 4 ? (motion.target_source === 2 ? '轨迹归属（旧版）' : '控制中（旧版）') : '未知',
-    health: fault ? `故障：${FAULT_NAMES[fault] || fault}` : '正常', canCommand: null, policyEnabled: null, generation: null,
+    health: formatFaultHealth(fault, vendorFaultCode), canCommand: null, policyEnabled: null, generation: null,
   };
 }
 
@@ -127,6 +143,14 @@ export function policyRequestState(state: any, ticket: any, ids: number[], enabl
         + `失败 ${receipt.failed_targets} 项 / 完成 ${receipt.completed_targets} 项`,
     };
   }
+  const rejected = ids
+    .map(id => ({ id: Number(id), policy: state.policy?.get(Number(id)) }))
+    .filter(({ policy }) => policy && policy.requestId === ticket.request_id
+      && policy.receipt != null && Number(policy.receipt) !== 0);
+  if (rejected.length) {
+    const detail = rejected.map(({ id, policy }) => `m${id}(reason=${policy.receipt})`).join('、');
+    return { confirmed: false, error: `使能被设备拒绝：${detail}` };
+  }
   return { confirmed: views.every(view => view.canCommand && view.generation === ticket.policy_generation), error: '' };
 }
 
@@ -136,7 +160,7 @@ export function beginPolicyIntent(state: any, targets: any[]) {
     ids: targets.map(target => target.motor_id), enabled: targets.some(target => target.enabled),
     ticket: null as any, error: '', confirmed: false,
   };
-  for (const id of intent.ids) state.policy.set(id, { ...state.policy.get(id), intent });
+  for (const id of intent.ids) state.policy.set(id, { ...state.policy.get(id), intent, confirmed: false });
   return intent;
 }
 
@@ -167,8 +191,12 @@ export function applyPolicySubmission(state: any, targets: any[], ticket: any) {
 
 export function confirmPolicyIntent(state: any, ids: number[], ticket: any) {
   for (const id of ids) {
-    const intent = state.policy.get(id)?.intent;
-    if (intent?.ticket === ticket && !intent.error) intent.confirmed = true;
+    const policy = state.policy.get(id);
+    const intent = policy?.intent;
+    if (intent?.ticket === ticket && !intent.error) {
+      policy.confirmed = true;
+      intent.confirmed = true;
+    }
   }
 }
 
@@ -186,14 +214,22 @@ export function applyPolicyReceipt(state: any, message: any): boolean {
 }
 
 export function policyControlError(state: any, ids: number[], now = Date.now()): string {
-  for (const id of ids) {
-    const intent = state.policy?.get(Number(id))?.intent;
-    if (!intent || intent.confirmed) continue;
+  for (const rawId of ids) {
+    const id = Number(rawId);
+    const policy = state.policy?.get(id);
+    const intent = policy?.intent;
+    if (!intent || intent.confirmed || policy?.confirmed) continue;
     if (intent.error) return intent.error;
     if (intent.ticket) {
-      const outcome = policyRequestState(state, intent.ticket, intent.ids, intent.enabled, now);
-      if (outcome.error) { intent.error = outcome.error; return outcome.error; }
-      if (outcome.confirmed) { intent.confirmed = true; continue; }
+      const outcome = policyRequestState(state, intent.ticket, [id], intent.enabled, now);
+      if (outcome.error) return outcome.error;
+      if (outcome.confirmed) {
+        if (policy) policy.confirmed = true;
+        if (intent.ids.every((memberId: number) => state.policy?.get(Number(memberId))?.confirmed)) {
+          intent.confirmed = true;
+        }
+        continue;
+      }
     }
     return '本次使能/失能尚未确认，请等待对应 MCU 回执';
   }

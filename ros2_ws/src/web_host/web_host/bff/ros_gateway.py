@@ -13,10 +13,36 @@ from typing import Any, Callable, Protocol
 from .schemas import TopicHealth
 
 
+_MAX_DURATION_SEC = 2_147_483_647
+
+
 def _finite_float(value: Any) -> float | None:
     """Convert numeric value to finite float, mapping NaN/Inf to None for valid JSON."""
     f = float(value)
     return f if math.isfinite(f) else None
+
+
+def _require_finite_floats(values: list[float], label: str) -> list[float]:
+    """Validate and coerce a sequence of floats, rejecting NaN/Inf."""
+    result: list[float] = []
+    for idx, val in enumerate(values):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f'{label}[{idx}] must be finite')
+        result.append(f)
+    return result
+
+
+def _require_duration_ns(pt: dict[str, Any]) -> int:
+    """Extract non-negative Duration nanoseconds, rejecting int32 sec overflow."""
+    raw_ns = pt.get('time_from_start_ns')
+    if raw_ns is not None:
+        ns = max(0, int(raw_ns))
+    else:
+        ns = max(0, int(pt.get('time_from_start_ms', 0))) * 1_000_000
+    if ns // 1_000_000_000 > _MAX_DURATION_SEC:
+        raise ValueError('time_from_start exceeds Duration.sec int32 limit')
+    return ns
 
 
 def _to_plain(value: Any) -> Any:
@@ -107,7 +133,6 @@ def _motor_motion_to_dict(msg: Any) -> dict[str, Any]:
 
 def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
     diag = msg.diagnostics
-    sys_st = msg.system_status
     return {
         'header': _header_to_dict(msg.header),
         'schema_version': int(msg.schema_version),
@@ -127,42 +152,33 @@ def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
         'clock_sync_age_ms': int(msg.clock_sync_age_ms),
         'clock_sync_failures': int(msg.clock_sync_failures),
         'clock_offset_ns': int(msg.clock_offset_ns),
-        'control_states': [
+        'motors': [
             {
-                'motor_id': int(c.motor_id),
-                'online': bool(c.online),
-                'control_lifecycle': int(c.control_lifecycle),
-                'execution_state': int(c.execution_state),
-                'policy_enabled': bool(c.policy_enabled),
-                'motion_enabled': bool(c.motion_enabled),
-                'state_age_ms': int(c.state_age_ms),
-                'unified_fault_code': int(c.unified_fault_code),
-                'vendor_fault_code': int(c.vendor_fault_code),
-                'last_failure_reason': int(c.last_failure_reason),
-                'policy_generation': int(c.policy_generation),
+                'motor_id': int(m.motor_id),
+                'bus_index': int(m.bus_index),
+                'online': bool(m.online),
+                'control_lifecycle': int(m.control_lifecycle),
+                'lifecycle': int(m.lifecycle),
+                'execution_state': int(m.execution_state),
+                'policy_enabled': bool(m.policy_enabled),
+                'motion_enabled': bool(m.motion_enabled),
+                'state_age_ms': int(m.state_age_ms),
+                'unified_fault_code': int(m.unified_fault_code),
+                'vendor_fault_code': int(m.vendor_fault_code),
+                'last_failure_reason': int(m.last_failure_reason),
+                'policy_generation': int(m.policy_generation),
+                'temperature': _finite_float(m.temperature),
+                'current': _finite_float(m.current),
+                'voltage': _finite_float(m.voltage),
+                'drive_mode': int(m.drive_mode),
+                'protection_flags': int(m.protection_flags),
+                'limit_flags': int(m.limit_flags),
+                'device_protect_known': bool(m.device_protect_known),
+                'device_protect_enabled': bool(m.device_protect_enabled),
+                'device_direction_known': bool(m.device_direction_known),
+                'device_direction': int(m.device_direction),
             }
-            for c in msg.control_states
-        ],
-        'statuses': [
-            {
-                'motor_id': int(s.motor_id),
-                'temperature': _finite_float(s.temperature),
-                'current': _finite_float(s.current),
-                'voltage': _finite_float(s.voltage),
-                'drive_mode': int(s.drive_mode),
-                'unified_fault_code': int(s.unified_fault_code),
-                'vendor_fault_code': int(s.vendor_fault_code),
-                'protection_flags': int(s.protection_flags),
-                'limit_flags': int(s.limit_flags),
-                'device_protect_known': bool(s.device_protect_known),
-                'device_protect_enabled': bool(s.device_protect_enabled),
-                'device_direction_known': bool(s.device_direction_known),
-                'device_direction': int(s.device_direction),
-                'online': bool(s.online),
-                'lifecycle': int(s.lifecycle),
-                'bus_index': int(s.bus_index),
-            }
-            for s in msg.statuses
+            for m in msg.motors
         ],
         'diagnostics': {
             'rx_frame_count': int(diag.rx_frame_count),
@@ -174,32 +190,70 @@ def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
             'event_dropped': int(diag.event_dropped),
             'tx_dropped': int(diag.tx_dropped),
             'p0_retry': int(diag.p0_retry),
-            'trajectory_accepted': int(diag.trajectory_accepted),
-            'trajectory_rejected': int(diag.trajectory_rejected),
             'policy_accepted': int(diag.policy_accepted),
             'policy_rejected': int(diag.policy_rejected),
             'ring_drop': [int(v) for v in diag.ring_drop],
             'heap_free': int(diag.heap_free),
             'mailbox_rejected_command': int(diag.mailbox_rejected_command),
-            'mailbox_rejected_trajectory': int(diag.mailbox_rejected_trajectory),
             'mailbox_rejected_policy': int(diag.mailbox_rejected_policy),
             'publish_fail': int(diag.publish_fail),
+            'imu_publish_fail': int(diag.imu_publish_fail),
+            'motor_rt_overrun_count': int(diag.motor_rt_overrun_count),
             'rx_hw_lost': [int(v) for v in diag.rx_hw_lost],
             'tx_frame_count': [int(v) for v in diag.tx_frame_count],
+            'bus_off_count': [int(v) for v in diag.bus_off_count],
+            'p0_rearm': int(diag.p0_rearm),
+            'can4': {
+                k: int(getattr(diag, f'can4_{k}'))
+                for k in (
+                    'stage', 'trec', 'spi_errors', 'crc_errors',
+                    'reinit_attempts', 'power_cycles', 'tx_stalls', 'tx_flushes',
+                )
+            },
         },
-        'system_status': {
-            'sync_time_ns': int(sys_st.sync_time_ns),
-            'last_error': int(sys_st.last_error),
-            'last_error_motor': int(sys_st.last_error_motor),
-            'refresh_seq': int(sys_st.refresh_seq),
-            'set_zero_seq': int(sys_st.set_zero_seq),
-            'clear_fault_seq': int(sys_st.clear_fault_seq),
-            'save_seq': int(sys_st.save_seq),
-            'save_in_progress': bool(sys_st.save_in_progress),
-            'firmware_values_valid': bool(sys_st.firmware_values_valid),
-            'firmware_values': [int(v) for v in sys_st.firmware_values],
-            'firmware_unsaved': bool(sys_st.firmware_unsaved),
-        },
+        'last_error': int(msg.last_error),
+        'last_error_motor': int(msg.last_error_motor),
+        'firmware_values_valid': bool(msg.firmware_values_valid),
+        'firmware_values': [int(v) for v in msg.firmware_values],
+        'firmware_unsaved': bool(msg.firmware_unsaved),
+        'imu_ready': bool(msg.imu_ready),
+        'imu_gyro_calibrated': bool(msg.imu_gyro_calibrated),
+        'imu_gyro_bias': [_finite_float(v) for v in msg.imu_gyro_bias],
+    }
+
+
+def _neck_state_to_dict(msg: Any) -> dict[str, Any]:
+    return {
+        'header': _header_to_dict(msg.header),
+        'session_id': int(msg.session_id),
+        'tick_ms': int(msg.tick_ms),
+        'sequence': int(msg.sequence),
+        'startup_state': int(msg.startup_state),
+        'startup_epoch': int(msg.startup_epoch),
+        'fault_axis': int(msg.fault_axis),
+        'fault_code': int(msg.fault_code),
+        'fault_latched': bool(msg.fault_latched),
+        'service_busy': bool(msg.service_busy),
+        'detected_mask': int(msg.detected_mask),
+        'online_mask': int(msg.online_mask),
+        'checked_mask': int(msg.checked_mask),
+        'enabled_mask': int(msg.enabled_mask),
+        'position_valid_mask': int(msg.position_valid_mask),
+        'current_valid_mask': int(msg.current_valid_mask),
+        'moving_mask': int(msg.moving_mask),
+        'torque_unknown_mask': int(msg.torque_unknown_mask),
+        'released_mask': int(msg.released_mask),
+        'clear_no_ack_mask': int(msg.clear_no_ack_mask),
+        'position_raw': [int(v) for v in msg.position_raw],
+        'target_raw': [int(v) for v in msg.target_raw],
+        'current_raw': [int(v) for v in msg.current_raw],
+        'position_age_ms': [int(v) for v in msg.position_age_ms],
+        'servo_error': [int(v) for v in msg.servo_error],
+        'bus_tx_errors': int(msg.bus_tx_errors),
+        'bus_timeouts': int(msg.bus_timeouts),
+        'bus_bad_replies': int(msg.bus_bad_replies),
+        'uart_rx_overflows': int(msg.uart_rx_overflows),
+        'uart_errors': int(msg.uart_errors),
     }
 
 
@@ -217,12 +271,14 @@ CHANNEL_TOPICS: dict[str, tuple[str, str]] = {
     'telemetry:transmission': ('/robot_transmission/status', 'std_msgs/msg/String'),
     'telemetry:bench': ('/bench/status', 'std_msgs/msg/String'),
     'telemetry:sim_position': ('/robot_sim/position_status', 'std_msgs/msg/String'),
+    'telemetry:playback': ('/playback/status', 'bench_msgs/msg/PlaybackStatus'),
     'telemetry:joints': ('/joint_states', 'sensor_msgs/msg/JointState'),
     'telemetry:imu': ('/imu/data', 'sensor_msgs/msg/Imu'),
     'telemetry:imu_temp': ('/imu/temp_raw', 'sensor_msgs/msg/Temperature'),
-    'telemetry:motor_motion': ('/motor/motion', 'can_bridge_msgs/msg/MotorMotionStateArray'),
-    'telemetry:motor_state': ('/motor/state', 'can_bridge_msgs/msg/MotorSystemState'),
-    'telemetry:events': ('/motor/events', 'can_bridge_msgs/msg/MotorEvent'),
+    'telemetry:motor_motion': ('/motor/motion', 'firmware_msgs/msg/MotorMotionStateArray'),
+    'telemetry:motor_state': ('/motor/state', 'firmware_msgs/msg/MotorSystemState'),
+    'telemetry:neck_state': ('/neck/state', 'firmware_msgs/msg/NeckServoState'),
+    'telemetry:events': ('/motor/events', 'firmware_msgs/msg/MotorEvent'),
 }
 
 
@@ -241,7 +297,7 @@ class RosGatewayProtocol(Protocol):
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def is_ready(self) -> bool: ...
-    def publish_client_count(self, count: int) -> bool: ...
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None: ...
     def publish_stop(self) -> bool: ...
     def publish_joint_target(
         self,
@@ -267,10 +323,16 @@ class RosGatewayProtocol(Protocol):
         request_dict: dict[str, Any],
         timeout_s: float = 8.0,
     ) -> dict[str, Any]: ...
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]: ...
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]: ...
+    def is_playback_publisher_alive(self) -> bool: ...
     def events_since(self, last_seq: int) -> list[EventItem]: ...
     def topic_health(self) -> dict[str, TopicHealth]: ...
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None: ...
 
 
 class _ChannelStore:
@@ -439,11 +501,87 @@ class MockRosGateway:
         self.stop_count = 0
         self.publishes: list[RecordedPublish] = []
         self.service_calls: list[RecordedServiceCall] = []
+        self.action_calls: list[dict[str, Any]] = []
         self.events_log: list[str] = []
         self._store = _ChannelStore(enable_sim=enable_sim)
         self._service_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-        self._sink_lock = threading.Lock()
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
+        self._play_action_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self._lease_state_cb: Callable[[dict[str, Any]], None] | None = None
+        self._mock_arbiter = None
+        self.playback_publisher_alive = True
+
+    def configure_mock_arbiter(self, *, ttl_s: float = 10.0, pin: str | None = None) -> None:
+        """Attach an in-memory mock control_arbiter for unit tests without ROS 2."""
+        from .lease import ControlLeaseManager, LeaseAuthError, LeaseConflictError
+
+        def _state_dict(st) -> dict[str, Any]:
+            return {
+                'owner_id': st.owner_id or '',
+                'owner_label': st.owner_label or '',
+                'owner_source': st.owner_source or '',
+                'acquired_at_ms': st.acquired_at_ms or 0,
+                'expires_at_ms': st.expires_at_ms or 0,
+                'active_controllers': st.active_controllers,
+                'pin_required': st.pin_required,
+                'epoch': st.epoch,
+            }
+
+        def _on_state(st) -> None:
+            if self._lease_state_cb is not None:
+                self._lease_state_cb(_state_dict(st))
+
+        mgr = ControlLeaseManager(
+            ttl_s=ttl_s,
+            pin=pin,
+            on_active_count_changed=lambda c: self.publish_client_count(c),
+            on_stop_requested=lambda _r: self.publish_stop(),
+            on_state_changed=_on_state,
+        )
+        self._mock_arbiter = mgr
+
+        def _acquire(req: dict[str, Any]) -> dict[str, Any]:
+            try:
+                st, tok, preempted = mgr.acquire(
+                    str(req.get('client_id') or ''),
+                    str(req.get('label') or ''),
+                    force=bool(req.get('force', False)),
+                    pin=str(req.get('pin') or '') or None,
+                )
+                d = _state_dict(st)
+                d['owner_source'] = str(req.get('source') or '')
+                return {'ok': True, 'error_code': '', 'error_message': '', 'lease': d, 'token': tok, 'preempted_previous': preempted}
+            except LeaseAuthError as exc:
+                return {'ok': False, 'error_code': 'invalid_pin', 'error_message': str(exc), 'lease': _state_dict(mgr.snapshot()), 'token': '', 'preempted_previous': False}
+            except LeaseConflictError as exc:
+                return {'ok': False, 'error_code': 'conflict', 'error_message': str(exc), 'lease': _state_dict(exc.current), 'token': '', 'preempted_previous': False}
+
+        def _heartbeat(req: dict[str, Any]) -> dict[str, Any]:
+            ok = mgr.heartbeat(str(req.get('client_id') or ''), str(req.get('token') or ''))
+            return {
+                'ok': ok,
+                'error_code': '' if ok else 'lease_required',
+                'error_message': '' if ok else '未持有控制权或租约已过期',
+                'lease': _state_dict(mgr.snapshot()),
+            }
+
+        def _release(req: dict[str, Any]) -> dict[str, Any]:
+            try:
+                st = mgr.release(str(req.get('client_id') or ''), str(req.get('token') or ''))
+                return {'ok': True, 'error_code': '', 'error_message': '', 'lease': _state_dict(st)}
+            except LeaseAuthError as exc:
+                return {'ok': False, 'error_code': 'lease_required', 'error_message': str(exc), 'lease': _state_dict(mgr.snapshot())}
+
+        self._service_handlers.setdefault('/control/lease/acquire', _acquire)
+        self._service_handlers.setdefault('/control/lease/heartbeat', _heartbeat)
+        self._service_handlers.setdefault('/control/lease/release', _release)
+
+    def tick_mock_arbiter(self) -> bool:
+        if self._mock_arbiter is not None:
+            return bool(self._mock_arbiter.expire_if_needed())
+        return False
+
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._lease_state_cb = callback
 
     def start(self) -> None:
         self.started = True
@@ -477,13 +615,16 @@ class MockRosGateway:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_positions = _require_finite_floats(positions, 'positions')
+        clean_velocities = _require_finite_floats(velocities, 'velocities')
+        clean_efforts = _require_finite_floats(efforts, 'efforts')
         self.publishes.append(RecordedPublish(
             topic=topic,
             payload={
                 'names': list(names),
-                'positions': list(positions),
-                'velocities': list(velocities),
-                'efforts': list(efforts),
+                'positions': clean_positions,
+                'velocities': clean_velocities,
+                'efforts': clean_efforts,
                 'stamp_ns': stamp_ns,
                 'frame_id': str(frame_id or ''),
             },
@@ -497,11 +638,21 @@ class MockRosGateway:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_points: list[dict[str, Any]] = []
+        for pt in points:
+            _require_duration_ns(pt)
+            clean_points.append({
+                **pt,
+                'positions': _require_finite_floats(pt.get('positions', []), 'positions'),
+                'velocities': _require_finite_floats(pt.get('velocities', []), 'velocities'),
+                'accelerations': _require_finite_floats(pt.get('accelerations', []), 'accelerations'),
+                'effort': _require_finite_floats(pt.get('effort', []), 'effort'),
+            })
         self.publishes.append(RecordedPublish(
             topic='/control/trajectory',
             payload={
                 'joint_names': list(joint_names),
-                'points': list(points),
+                'points': clean_points,
                 'stamp_ns': stamp_ns,
                 'frame_id': str(frame_id or ''),
             },
@@ -532,6 +683,50 @@ class MockRosGateway:
             return handler(request_dict)
         return {'ok': True}
 
+    def register_play_action_handler(
+        self,
+        handler: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        self._play_action_handler = handler
+
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]:
+        del initial_wait_s
+        self.action_calls.append(dict(goal_dict))
+        if self._play_action_handler is not None:
+            return self._play_action_handler(goal_dict)
+        return {
+            'kind': 'feedback',
+            'status': {
+                'run_id': 'mock-run-1',
+                'phase': 'playing',
+                'kind': str(goal_dict.get('kind') or 'action'),
+                'action_name': str(goal_dict.get('action_name') or ''),
+                'source': str(goal_dict.get('source') or ''),
+                'owner_id': str(goal_dict.get('client_id') or ''),
+                'model': str(goal_dict.get('model') or ''),
+                'speed': float(goal_dict.get('speed') or 1.0),
+                'loop': bool(goal_dict.get('loop', False)),
+                'return_to_zero': bool(goal_dict.get('return_to_zero', False)),
+                'regions': list(goal_dict.get('regions') or []),
+                'round': 1,
+                'segment_index': 1,
+                'trajectory_id': 1,
+                'duration_ms': 1000,
+                'elapsed_ms': 0,
+                'progress': 0.0,
+                'detail': 'mock playing',
+                'error_code': '',
+                'error_message': '',
+                'unprotected_motor_ids': [],
+                'updated_at_ms': int(time.time() * 1000),
+            },
+        }
+
     def inject_channel(
         self,
         channel: str,
@@ -540,14 +735,8 @@ class MockRosGateway:
         ros_stamp_ns: int | None = None,
         raw_bytes: bytes | None = None,
     ) -> TopicSnapshot:
-        snap = self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
-        if raw_bytes is not None and channel in CHANNEL_TOPICS:
-            topic, msg_type = CHANNEL_TOPICS[channel]
-            with self._sink_lock:
-                sink = self._raw_sink
-            if sink is not None:
-                sink(topic, msg_type, raw_bytes, snap.ros_stamp_ns)
-        return snap
+        del raw_bytes
+        return self._store.record_snapshot(channel, payload, ros_stamp_ns=ros_stamp_ns)
 
     def inject_event(self, payload: dict[str, Any]) -> EventItem:
         return self._store.record_event(payload)
@@ -555,19 +744,18 @@ class MockRosGateway:
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
 
+    def is_playback_publisher_alive(self) -> bool:
+        return bool(self.playback_publisher_alive)
+
     def events_since(self, last_seq: int) -> list[EventItem]:
         return self._store.events_since(last_seq)
 
     def topic_health(self) -> dict[str, TopicHealth]:
         return self._store.topic_health()
 
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
-
 
 class RosGatewayThread:
-    """Runs an isolated rclpy Context + MultiThreadedExecutor on a daemon thread."""
+    """Runs an isolated rclpy Context + SingleThreadedExecutor on a daemon thread."""
 
     def __init__(self, node_name: str = 'web_host_bff', *, enable_sim: bool | None = None) -> None:
         self._node_name = node_name
@@ -579,7 +767,6 @@ class RosGatewayThread:
 
         self._pub_lock = threading.Lock()
         self._client_lock = threading.Lock()
-        self._sink_lock = threading.Lock()
         self._closed = False
 
         self._ctx = None
@@ -587,7 +774,8 @@ class RosGatewayThread:
         self._executor = None
         self._cb_group = None
         self._clients: dict[tuple[str, str], Any] = {}
-        self._raw_sink: Callable[[str, str, bytes, int], None] | None = None
+        self._play_action_client: Any = None
+        self._lease_state_cb: Callable[[dict[str, Any]], None] | None = None
 
         self._client_count_pub = None
         self._stop_pub = None
@@ -599,7 +787,6 @@ class RosGatewayThread:
         self._JointState = None
         self._JointTrajectory = None
         self._JointTrajectoryPoint = None
-        self._serialize_message = None
 
         self._store = _ChannelStore(enable_sim=self._enable_sim)
         self._last_control_stamp_ns: int = 0
@@ -621,27 +808,21 @@ class RosGatewayThread:
             raise RuntimeError('rclpy gateway thread startup timed out')
         if self._start_error is not None:
             raise RuntimeError('rclpy gateway thread failed to start') from self._start_error
-        self.publish_client_count(0)
 
     def stop(self) -> None:
-        if self._thread is None:
+        thread = self._thread
+        if thread is None:
             return
-        self.publish_client_count(0)
         self._stop_event.set()
         with self._pub_lock:
+            self._closed = True
             executor = self._executor
-            ctx = self._ctx
         if executor is not None:
             try:
                 executor.wake()
             except Exception:
                 pass
-        if ctx is not None:
-            try:
-                ctx.try_shutdown()
-            except Exception:
-                pass
-        self._thread.join(timeout=2.5)
+        thread.join(timeout=5.0)
         self._thread = None
 
     def is_ready(self) -> bool:
@@ -652,12 +833,18 @@ class RosGatewayThread:
             and self._thread.is_alive()
         )
 
-    def set_raw_sink(self, sink: Callable[[str, str, bytes, int], None] | None) -> None:
-        with self._sink_lock:
-            self._raw_sink = sink
-
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
+
+    def is_playback_publisher_alive(self) -> bool:
+        with self._pub_lock:
+            node = self._node
+            if self._closed or node is None:
+                return False
+        try:
+            return int(node.count_publishers('/playback/status')) > 0
+        except Exception:
+            return False
 
     def events_since(self, last_seq: int) -> list[EventItem]:
         return self._store.events_since(last_seq)
@@ -665,14 +852,8 @@ class RosGatewayThread:
     def topic_health(self) -> dict[str, TopicHealth]:
         return self._store.topic_health()
 
-    def publish_client_count(self, count: int) -> bool:
-        with self._pub_lock:
-            if self._closed or self._client_count_pub is None or self._Int32 is None:
-                return False
-            msg = self._Int32()
-            msg.data = int(count)
-            self._client_count_pub.publish(msg)
-            return True
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._lease_state_cb = callback
 
     def publish_stop(self) -> bool:
         with self._pub_lock:
@@ -718,6 +899,9 @@ class RosGatewayThread:
         stamp_ns: int | None = None,
         frame_id: str = '',
     ) -> bool:
+        clean_positions = _require_finite_floats(positions, 'positions')
+        clean_velocities = _require_finite_floats(velocities, 'velocities')
+        clean_efforts = _require_finite_floats(efforts, 'efforts')
         with self._pub_lock:
             pub = self._joint_target_pubs.get(topic)
             if self._closed or pub is None or self._JointState is None:
@@ -728,9 +912,9 @@ class RosGatewayThread:
             self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')
             msg.name = list(names)
-            msg.position = [float(v) for v in positions]
-            msg.velocity = [float(v) for v in velocities]
-            msg.effort = [float(v) for v in efforts]
+            msg.position = clean_positions
+            msg.velocity = clean_velocities
+            msg.effort = clean_efforts
             pub.publish(msg)
             return True
 
@@ -755,13 +939,13 @@ class RosGatewayThread:
             built = []
             for pt in points:
                 p = self._JointTrajectoryPoint()
-                p.positions = [float(v) for v in pt.get('positions', [])]
-                p.velocities = [float(v) for v in pt.get('velocities', [])]
-                p.accelerations = [float(v) for v in pt.get('accelerations', [])]
-                p.effort = [float(v) for v in pt.get('effort', [])]
-                ms = max(0, int(pt.get('time_from_start_ms', 0)))
-                p.time_from_start.sec = ms // 1000
-                p.time_from_start.nanosec = (ms % 1000) * 1_000_000
+                p.positions = _require_finite_floats(pt.get('positions', []), 'positions')
+                p.velocities = _require_finite_floats(pt.get('velocities', []), 'velocities')
+                p.accelerations = _require_finite_floats(pt.get('accelerations', []), 'accelerations')
+                p.effort = _require_finite_floats(pt.get('effort', []), 'effort')
+                ns = _require_duration_ns(pt)
+                p.time_from_start.sec = ns // 1_000_000_000
+                p.time_from_start.nanosec = ns % 1_000_000_000
                 built.append(p)
             msg.points = built
             if built:
@@ -783,11 +967,11 @@ class RosGatewayThread:
         from rosidl_runtime_py.set_message import set_message_fields
         from rosidl_runtime_py.utilities import get_service
 
-        if self._closed or self._node is None:
-            raise RuntimeError('ROS 网关尚未就绪')
         srv_cls = get_service(service_type)
         key = (service_name, service_type)
         with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关尚未就绪')
             client = self._clients.get(key)
             if client is None:
                 client = self._node.create_client(
@@ -802,27 +986,36 @@ class RosGatewayThread:
         if request_dict:
             set_message_fields(req, request_dict)
         done = threading.Event()
-        future = client.call_async(req)
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关正在关闭')
+            future = client.call_async(req)
         future.add_done_callback(lambda _f: done.set())
-        if not done.wait(timeout=max(0.2, float(timeout_s))):
-            raise TimeoutError(f'服务无响应: {service_name}')
-        exc = future.exception()
-        if exc is not None:
-            raise RuntimeError(f'服务调用失败: {exc}') from exc
-        return _to_plain(message_to_ordereddict(future.result()))
-
-    def _emit_raw(self, topic: str, msg_type: str, msg: Any) -> None:
-        with self._sink_lock:
-            sink = self._raw_sink
-        if sink is None or self._serialize_message is None:
-            return
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
         try:
-            raw = self._serialize_message(msg)
-            sink(topic, msg_type, raw, time.time_ns())
-        except Exception:
-            pass
+            while not done.is_set():
+                if self._stop_event.is_set():
+                    raise RuntimeError('ROS 网关正在关闭')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'服务无响应: {service_name}')
+                done.wait(timeout=min(0.1, remaining))
+            exc = future.exception()
+            if exc is not None:
+                raise RuntimeError(f'服务调用失败: {exc}') from exc
+            return _to_plain(message_to_ordereddict(future.result()))
+        finally:
+            if not future.done():
+                with self._client_lock:
+                    if not self._closed:
+                        try:
+                            client.remove_pending_request(future)
+                        except Exception:
+                            pass
 
     def _make_json_cb(self, channel: str, topic: str, msg_type: str):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             try:
                 parsed = json.loads(str(msg.data))
@@ -830,25 +1023,141 @@ class RosGatewayThread:
             except Exception:
                 payload = {'raw': str(getattr(msg, 'data', ''))}
             self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
+
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]:
+        """Send /playback/play_action goal and wait briefly for first active feedback or early result."""
+        from bench_msgs.action import PlayAction
+        from rclpy.action import ActionClient
+        from rosidl_runtime_py.convert import message_to_ordereddict
+        from rosidl_runtime_py.set_message import set_message_fields
+
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关尚未就绪')
+            if self._play_action_client is None:
+                self._play_action_client = ActionClient(
+                    self._node,
+                    PlayAction,
+                    '/playback/play_action',
+                    callback_group=self._cb_group,
+                )
+            client = self._play_action_client
+
+        if not client.wait_for_server(timeout_sec=min(1.5, max(0.2, float(initial_wait_s)))):
+            raise TimeoutError('动作播放服务 /playback/play_action 不可达')
+
+        goal = PlayAction.Goal()
+        set_message_fields(goal, goal_dict)
+
+        ready_ev = threading.Event()
+        outcome: dict[str, Any] = {}
+        goal_run_id = ['']
+        lock = threading.Lock()
+
+        def _on_feedback(fb_msg: Any) -> None:
+            st = _to_plain(message_to_ordereddict(fb_msg.feedback.status))
+            phase = str(st.get('phase') or '')
+            if phase in ('converting', 'aligning', 'playing', 'returning'):
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'feedback'
+                        outcome['status'] = st
+                        ready_ev.set()
+
+        def _on_result(res_fut: Any) -> None:
+            try:
+                wrapped = res_fut.result()
+                res_dict = _to_plain(message_to_ordereddict(wrapped.result))
+            except Exception as exc:
+                res_dict = {'ok': False, 'error_code': 'failed', 'error_message': str(exc)}
+            with lock:
+                if not outcome:
+                    outcome['kind'] = 'result'
+                    outcome['result'] = res_dict
+                    ready_ev.set()
+
+        def _on_goal_response(goal_fut: Any) -> None:
+            try:
+                gh = goal_fut.result()
+            except Exception as exc:
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'result'
+                        outcome['result'] = {'ok': False, 'error_code': 'failed', 'error_message': str(exc)}
+                        ready_ev.set()
+                return
+            try:
+                goal_run_id[0] = bytes(gh.goal_id.uuid).hex()[:16]
+            except Exception:
+                pass
+            if not gh.accepted:
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'result'
+                        outcome['result'] = {'ok': False, 'error_code': 'busy', 'error_message': '播放请求被拒绝（并发过载）'}
+                        ready_ev.set()
+                return
+            res_fut = gh.get_result_async()
+            res_fut.add_done_callback(_on_result)
+
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关正在关闭')
+            send_fut = client.send_goal_async(goal, feedback_callback=_on_feedback)
+        send_fut.add_done_callback(_on_goal_response)
+
+        ready_ev.wait(timeout=max(0.2, float(initial_wait_s)))
+        with lock:
+            if outcome:
+                return dict(outcome)
+            rid = goal_run_id[0]
+        return {
+            'kind': 'preflight',
+            'status': {
+                'run_id': rid,
+                'phase': 'preflight',
+                'kind': str(goal_dict.get('kind') or 'action'),
+                'action_name': str(goal_dict.get('action_name') or ''),
+                'source': str(goal_dict.get('source') or ''),
+                'owner_id': str(goal_dict.get('client_id') or ''),
+                'model': str(goal_dict.get('model') or ''),
+                'speed': float(goal_dict.get('speed') or 1.0),
+                'loop': bool(goal_dict.get('loop', False)),
+                'return_to_zero': bool(goal_dict.get('return_to_zero', False)),
+                'regions': list(goal_dict.get('regions') or []),
+                'round': 0,
+                'segment_index': 0,
+                'trajectory_id': 0,
+                'duration_ms': 0,
+                'elapsed_ms': 0,
+                'progress': 0.0,
+                'detail': '正在预检并启动播放',
+                'error_code': '',
+                'error_message': '',
+                'unprotected_motor_ids': [],
+                'updated_at_ms': int(time.time() * 1000),
+            },
+        }
 
     def _on_joint_states(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:joints', msg, _joint_states_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/joint_states', 'sensor_msgs/msg/JointState', msg)
 
     def _on_imu(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:imu', msg, _imu_to_dict, ros_stamp_ns=_stamp_ns(msg),
         )
-        self._emit_raw('/imu/data', 'sensor_msgs/msg/Imu', msg)
 
     def _on_imu_temp(self, msg: Any) -> None:
         payload = {'temperature': float(msg.temperature)}
         self._store.record_snapshot('telemetry:imu_temp', payload)
-        self._emit_raw('/imu/temp_raw', 'sensor_msgs/msg/Temperature', msg)
 
     def _make_lazy_cb(
         self,
@@ -857,12 +1166,14 @@ class RosGatewayThread:
         msg_type: str,
         converter: Callable[[Any], dict[str, Any]],
     ):
+        del topic, msg_type
+
         def _cb(msg: Any) -> None:
             self._store.record_lazy_snapshot(channel, msg, converter)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _make_rosidl_cb(self, channel: str, topic: str, msg_type: str, *, is_event: bool = False):
+        del topic, msg_type
         from rosidl_runtime_py.convert import message_to_ordereddict
 
         def _cb(msg: Any) -> None:
@@ -871,7 +1182,6 @@ class RosGatewayThread:
                 self._store.record_event(payload)
             else:
                 self._store.record_snapshot(channel, payload)
-            self._emit_raw(topic, msg_type, msg)
         return _cb
 
     def _run(self) -> None:
@@ -880,13 +1190,13 @@ class RosGatewayThread:
             from rclpy.callback_groups import ReentrantCallbackGroup
             from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            from rclpy.serialization import serialize_message
+            from rclpy.signals import SignalHandlerOptions
             from sensor_msgs.msg import Imu, JointState, Temperature
             from std_msgs.msg import Empty, Int32, String
             from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
             ctx = rclpy.Context()
-            rclpy.init(context=ctx)
+            rclpy.init(context=ctx, signal_handler_options=SignalHandlerOptions.NO)
             node = rclpy.create_node(self._node_name, context=ctx)
             executor = SingleThreadedExecutor(context=ctx)
             executor.add_node(node)
@@ -908,9 +1218,9 @@ class RosGatewayThread:
                 self._JointState = JointState
                 self._JointTrajectory = JointTrajectory
                 self._JointTrajectoryPoint = JointTrajectoryPoint
-                self._serialize_message = serialize_message
 
-                self._client_count_pub = node.create_publisher(Int32, '/client_count', latched)
+                # /client_count is owned exclusively by control_arbiter (never published by BFF).
+                self._client_count_pub = None
                 self._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
                 self._joint_target_pubs = {
                     '/control/joint_target': node.create_publisher(JointState, '/control/joint_target', 1),
@@ -957,13 +1267,13 @@ class RosGatewayThread:
             )
 
             try:
-                from can_bridge_msgs.msg import MotorEvent, MotorMotionStateArray, MotorSystemState
+                from firmware_msgs.msg import MotorEvent, MotorMotionStateArray, MotorSystemState
                 node.create_subscription(
                     MotorMotionStateArray, '/motor/motion',
                     self._make_lazy_cb(
                         'telemetry:motor_motion',
                         '/motor/motion',
-                        'can_bridge_msgs/msg/MotorMotionStateArray',
+                        'firmware_msgs/msg/MotorMotionStateArray',
                         _motor_motion_to_dict,
                     ),
                     sensor_qos, callback_group=cb_group,
@@ -973,17 +1283,17 @@ class RosGatewayThread:
                     self._make_lazy_cb(
                         'telemetry:motor_state',
                         '/motor/state',
-                        'can_bridge_msgs/msg/MotorSystemState',
+                        'firmware_msgs/msg/MotorSystemState',
                         _motor_state_to_dict,
                     ),
-                    10, callback_group=cb_group,
+                    sensor_qos, callback_group=cb_group,
                 )
                 node.create_subscription(
                     MotorEvent, '/motor/events',
                     self._make_rosidl_cb(
                         'telemetry:events',
                         '/motor/events',
-                        'can_bridge_msgs/msg/MotorEvent',
+                        'firmware_msgs/msg/MotorEvent',
                         is_event=True,
                     ),
                     64, callback_group=cb_group,
@@ -991,30 +1301,75 @@ class RosGatewayThread:
             except ImportError:
                 pass
 
+            try:
+                from firmware_msgs.msg import NeckServoState
+                node.create_subscription(
+                    NeckServoState, '/neck/state',
+                    self._make_lazy_cb(
+                        'telemetry:neck_state',
+                        '/neck/state',
+                        'firmware_msgs/msg/NeckServoState',
+                        _neck_state_to_dict,
+                    ),
+                    sensor_qos, callback_group=cb_group,
+                )
+            except ImportError:
+                pass
+
+            try:
+                from bench_msgs.msg import LeaseState as RosLeaseState, PlaybackStatus as RosPlaybackStatus
+                from rosidl_runtime_py.convert import message_to_ordereddict
+
+                def _on_lease_state(msg: Any) -> None:
+                    payload = _to_plain(message_to_ordereddict(msg))
+                    cb = self._lease_state_cb
+                    if cb is not None:
+                        try:
+                            cb(payload)
+                        except Exception:
+                            pass
+
+                node.create_subscription(
+                    RosLeaseState, '/control/lease/state',
+                    _on_lease_state, latched, callback_group=cb_group,
+                )
+                node.create_subscription(
+                    RosPlaybackStatus, '/playback/status',
+                    self._make_rosidl_cb(
+                        'telemetry:playback',
+                        '/playback/status',
+                        'bench_msgs/msg/PlaybackStatus',
+                    ),
+                    latched, callback_group=cb_group,
+                )
+            except ImportError:
+                pass
+
             self._ready_event.set()
             try:
-                if not self._stop_event.is_set() and ctx.ok():
-                    executor.spin()
+                while not self._stop_event.is_set() and ctx.ok():
+                    executor.spin_once(timeout_sec=0.1)
             except ExternalShutdownException:
                 pass
         except BaseException as exc:
             self._start_error = exc
             self._ready_event.set()
         finally:
-            with self._pub_lock:
-                self._closed = True
-                executor = self._executor
-                node = self._node
-                ctx = self._ctx
-                self._client_count_pub = None
-                self._stop_pub = None
-                self._joint_target_pubs = {}
-                self._trajectory_pub = None
-                self._executor = None
-                self._node = None
-                self._ctx = None
             with self._client_lock:
+                with self._pub_lock:
+                    self._closed = True
+                    executor = self._executor
+                    node = self._node
+                    ctx = self._ctx
+                    self._client_count_pub = None
+                    self._stop_pub = None
+                    self._joint_target_pubs = {}
+                    self._trajectory_pub = None
+                    self._executor = None
+                    self._node = None
+                    self._ctx = None
                 self._clients.clear()
+                self._play_action_client = None
             if executor is not None:
                 try:
                     executor.shutdown()

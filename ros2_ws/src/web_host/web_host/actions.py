@@ -18,6 +18,7 @@ from pathlib import Path
 # 文件名白名单：仅允许单层、非隐藏的 JSON 文件名。
 _NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}\.json$")
 _MAX_TEXT_BYTES = 8 * 1024 * 1024
+_MAX_BVH_BYTES = 20 * 1024 * 1024
 
 
 def actions_directory(web_root: str) -> Path:
@@ -44,6 +45,22 @@ def _checked_path(directory: Path, name) -> Path:
     # 不 resolve：symlink-install 的内置动作允许指向源码目录。
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise ValueError("非法动作文件名（单层、字母数字._-、以 .json 结尾）")
+    return directory / name
+
+
+def _checked_bvh_path(directory: Path, name) -> Path:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name != Path(name).name
+        or name.startswith(".")
+        or "\\" in name
+        or "\0" in name
+        or not name.isprintable()
+        or len(name.encode("utf-8")) > 255
+        or Path(name).suffix.lower() not in (".bvh", ".bhv")
+    ):
+        raise ValueError("非法 BVH 文件名（须为单层、可显示的 .bvh/.bhv 文件名）")
     return directory / name
 
 
@@ -109,6 +126,59 @@ def save_action(web_root: str, name, text, overwrite: bool = False) -> dict:
     path = _checked_path(actions_directory(web_root), name)
     write_action_text(path, text, overwrite=overwrite)
     return {"name": name, **summary}
+
+
+def _validate_bvh_text(text: str) -> dict:
+    """基础校验 BVH 文本结构；若 bvh_broadcaster 可用则做完整解析校验。"""
+    if "HIERARCHY" not in text or "MOTION" not in text:
+        raise ValueError("不是有效的 BVH 文件（缺少 HIERARCHY 或 MOTION 段）")
+    try:
+        from bvh_broadcaster.bvh import BvhClip
+    except ImportError:
+        return {}
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".bvh", encoding="utf-8", delete=True) as tmp:
+        tmp.write(text)
+        tmp.flush()
+        clip = BvhClip.load(Path(tmp.name), preserve_names=True)
+    return {
+        "frames": len(clip.frames),
+        "frame_time": float(clip.frame_time),
+        "joint_count": sum(1 for j in clip.joints if not j.is_end),
+    }
+
+
+def save_bvh_action(web_root: str, name, text, overwrite: bool = False) -> dict:
+    """上传/保存 BVH 文件到动作库目录；同名需显式 overwrite。"""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("BVH 内容为空")
+    encoded = text.encode("utf-8")
+    if len(encoded) > _MAX_BVH_BYTES:
+        raise ValueError("BVH 文件超过 20 MB 上限")
+    path = _checked_bvh_path(actions_directory(web_root), name)
+    meta = _validate_bvh_text(text)
+    write_action_text(path, text, overwrite=overwrite)
+    return {"name": name, "size_bytes": len(encoded), **meta}
+
+
+def delete_action(web_root: str, name) -> dict:
+    """从动作库删除单个 .json 或 .bvh/.bhv 文件。"""
+    if not isinstance(name, str) or not name:
+        raise ValueError("非法动作文件名")
+    directory = actions_directory(web_root)
+    suffix = Path(name).suffix.lower()
+    if suffix == ".json":
+        path = _checked_path(directory, name)
+        kind = "json"
+    elif suffix in (".bvh", ".bhv"):
+        path = _checked_bvh_path(directory, name)
+        kind = "bvh"
+    else:
+        raise ValueError("仅支持删除动作库内的 .json 或 .bvh/.bhv 文件")
+    if not path.is_file():
+        raise FileNotFoundError(name)
+    path.unlink()
+    return {"name": name, "kind": kind}
 
 
 def write_action_text(path: Path, text: str, *, overwrite=False):

@@ -25,6 +25,8 @@ from enum import Enum
 from typing import Callable, Mapping, NamedTuple
 
 # unit 名与 slice 名是**契约**（web 面板、文档、ADR 都引用它们）：字面量只在这里定义一次。
+UNIT_SIMULATION = "bench-simulation.service"
+UNIT_MOTOR_BACKEND = "bench-motor-backend.service"
 UNIT_AGENT = "bench-agent.service"
 UNIT_GRAVITY_FEEDFORWARD = "bench-gravity-feedforward.service"
 UNIT_FEEDBACK = "bench-firmware-feedback.service"
@@ -46,7 +48,6 @@ _ENV_EXACT = ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "ROBOT2_CONTROLCANFD_LIB"
 class UnitState(Enum):
     ABSENT = "absent"    # 从未创建（LoadState=not-found）
     STOPPED = "stopped"  # 创建过、停着
-    ACTIVATING = "activating"
     RUNNING = "running"
     FAILED = "failed"    # 上次非零退出；returncode 带退出码
 
@@ -61,7 +62,6 @@ class UnitStatus(NamedTuple):
 STATE_NAMES = {
     UnitState.ABSENT: "stopped",
     UnitState.STOPPED: "stopped",
-    UnitState.ACTIVATING: "stopped",  # 进程就绪后才向页面报告 running
     UnitState.RUNNING: "running",
     UnitState.FAILED: "failed",
 }
@@ -188,8 +188,6 @@ class SystemdUnits:
         active = props.get("ActiveState")
         if active == "active":
             return UnitStatus(UnitState.RUNNING)
-        if active == "activating":
-            return UnitStatus(UnitState.ACTIVATING)
         if active == "failed":
             return UnitStatus(UnitState.FAILED,
                               _exit_code(props.get("ExecMainStatus")))
@@ -244,13 +242,22 @@ class SystemdUnits:
         if result.returncode not in (0, _NOT_LOADED_RC):
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"无法停止 {SLICE}：{detail}")
-        for unit in (UNIT_AGENT,
+        for unit in (UNIT_SIMULATION, UNIT_MOTOR_BACKEND, UNIT_AGENT,
                      UNIT_GRAVITY_FEEDFORWARD, UNIT_FEEDBACK):
             self._reset_failed(unit)
 
     def log(self, unit: str, lines: int) -> str:
-        result = self._run(["journalctl", "--user", "-u", unit, "-n", str(lines),
-                            "--output=cat", "--no-pager"], _TIMEOUT_S)
+        # 仅看本次开机（-b），且 unit 已加载时按 InvocationID 隔离本次会话，
+        # 避免未启动的服务把数天前/上次启动的残留错误日志翻出来误导页面。
+        cmd = ["journalctl", "--user", "-b", "-u", unit]
+        show = self._run(["systemctl", "--user", "show", unit, "-p",
+                          "LoadState,InvocationID"], _TIMEOUT_S)
+        props = _parse_properties(show.stdout)
+        invocation = props.get("InvocationID", "").strip()
+        if props.get("LoadState") not in ("", "not-found") and invocation:
+            cmd.append(f"_SYSTEMD_INVOCATION_ID={invocation}")
+        cmd.extend(["-n", str(lines), "--output=cat", "--no-pager"])
+        result = self._run(cmd, _TIMEOUT_S)
         return result.stdout if result.returncode == 0 else ""
 
     # --- 内部 ---------------------------------------------------------------

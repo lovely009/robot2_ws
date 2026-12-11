@@ -1,12 +1,43 @@
 """Request-scoped SDK receiver and latest-frame stream for the motion workbench."""
 
+from ipaddress import IPv4Address
 import threading
 import time
 
 from .vdmocap_record import body_connection, sdk_frame
 
 
-LIVE_PATH = '/api/motion/live/vdmocap'
+def parse_live_endpoint(request, default_ip, default_port):
+    """Validate optional per-request UDP ip and port, falling back to configured defaults."""
+    raw_ip = request.get('ip') if isinstance(request, dict) else None
+    raw_port = request.get('port') if isinstance(request, dict) else None
+    if raw_ip is None or (isinstance(raw_ip, str) and not raw_ip.strip()):
+        ip = str(default_ip)
+    elif isinstance(raw_ip, str):
+        try:
+            ip = str(IPv4Address(raw_ip.strip()))
+        except ValueError as exc:
+            raise ValueError('动捕 IP 地址无效，请填写 IPv4 地址（如 192.168.1.9）') from exc
+    else:
+        raise ValueError('动捕 IP 地址无效，请填写 IPv4 地址（如 192.168.1.9）')
+
+    if raw_port is None or (isinstance(raw_port, str) and not raw_port.strip()):
+        port = int(default_port)
+    elif isinstance(raw_port, bool):
+        raise ValueError('动捕端口无效，请填写 1~65535 之间的整数')
+    else:
+        try:
+            if isinstance(raw_port, str):
+                port = int(raw_port.strip())
+            elif isinstance(raw_port, int):
+                port = raw_port
+            else:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError('动捕端口无效，请填写 1~65535 之间的整数') from exc
+        if not 1 <= port <= 65535:
+            raise ValueError('动捕端口无效，请填写 1~65535 之间的整数')
+    return ip, port
 
 
 class _FrameClock:
@@ -64,9 +95,15 @@ class LiveStream:
             self.owner = self.stop = None
             self.access.notify_all()
 
-    def run(self, model, jobs, emit, stop):
+    def is_active(self) -> bool:
+        with self.access:
+            return self.stop is not None
+
+    def run(self, model, jobs, emit, stop, ip=None, port=None):
         from .vdmocap_live_pose import LivePose
 
+        target_ip = self.ip if ip is None else ip
+        target_port = self.port if port is None else port
         changed = threading.Condition()
         rig, packet, error = None, None, None
         received = seq = 0
@@ -74,7 +111,7 @@ class LiveStream:
         def receive():
             nonlocal rig, received, seq, packet, error
             try:
-                with body_connection(self.sdk_dir, self.ip, self.port) as (sdk, peer, names, rest):
+                with body_connection(self.sdk_dir, target_ip, target_port) as (sdk, peer, names, rest):
                     with changed:
                         rig = (names, rest)
                         changed.notify()
@@ -100,7 +137,7 @@ class LiveStream:
                     error = str(exc) or 'SDK 接收失败'
                     changed.notify()
 
-        emit({'type': 'state', 'state': 'waiting', 'endpoint': f'{self.ip}:{self.port}'})
+        emit({'type': 'state', 'state': 'waiting', 'endpoint': f'{target_ip}:{target_port}'})
         reader = threading.Thread(target=receive, name='vdmocap-udp', daemon=True)
         reader.start()
         try:
@@ -145,56 +182,15 @@ class LiveStream:
             stop.set()
             reader.join()
 
-    def close(self):
+    def request_stop(self) -> None:
         self.shutdown.set()
-        # Wait for the request handler to close its native UDP socket.
         with self.access:
-            if self.stop:
+            if self.stop is not None:
                 self.stop.set()
             self.access.notify_all()
-            self.access.wait_for(lambda: self.stop is None)
 
-
-def serve_live(handler, live, jobs, request):
-    import json
-    from .models import enumerate_arm_models
-
-    model = request.get('model') if isinstance(request, dict) else None
-    if not isinstance(model, str) or model not in enumerate_arm_models(jobs.models_root):
-        handler._send_json(400, {'error': '请选择模型库中的目标模型'})
-        return
-    viewer = request.get('viewer')
-    if viewer is not None and (not isinstance(viewer, str) or len(viewer) != 32
-                               or any(c not in '0123456789abcdef' for c in viewer)):
-        handler._send_json(400, {'error': '实时预览会话标识无效'})
-        return
-    stop = live.acquire(viewer)
-    if stop is None:
-        handler._send_json(409, {'error': '实时接收端正在使用，请先停止原预览再重试'})
-        return
-
-    def emit(message):
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-        handler.wfile.write((data + '\n').encode('utf-8'))
-        handler.wfile.flush()
-
-    try:
-        handler.close_connection = True
-        handler.connection.settimeout(3)
-        handler.send_response(200)
-        handler.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
-        handler.send_header('Cache-Control', 'no-store')
-        handler.send_header('X-Content-Type-Options', 'nosniff')
-        handler.send_header('X-Accel-Buffering', 'no')
-        handler.send_header('Connection', 'close')
-        handler.end_headers()
-        try:
-            live.run(model, jobs, emit, stop)
-        except (ConnectionError, TimeoutError):
-            return
-        except Exception as exc:
-            emit({'type': 'error', 'message': str(exc) or '实时预览已中断'})
-    except (ConnectionError, TimeoutError):
-        pass  # Browser stopped the stream.
-    finally:
-        live.release()
+    def close(self, timeout: float = 2.0) -> None:
+        self.request_stop()
+        # Wait for the request handler to close its native UDP socket.
+        with self.access:
+            self.access.wait_for(lambda: self.stop is None, timeout=timeout)

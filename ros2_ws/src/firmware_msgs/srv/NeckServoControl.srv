@@ -1,0 +1,56 @@
+# 颈部 8 轴 HLS3640M 舵机维护与控制服务（/neck/service）
+uint8 OP_ENABLE=1
+uint8 OP_DISABLE=2
+uint8 OP_SCAN=3
+uint8 OP_CLEAR_FAULT=4
+uint8 OP_OFFSET_GET=5
+uint8 OP_OFFSET_SET=6
+uint8 OP_OFFSET_WRITE_RAW=7
+uint8 OP_OFFSET_CALIBRATE=8
+uint8 OP_STATUS_SINGLE=9
+uint8 OP_PING=10
+uint8 OP_READ_REG=11
+
+uint8 CAL_MODE_UNLOAD_0X0B=0
+uint8 CAL_MODE_HOLD_0X28_128=1
+
+uint8 FLAG_HAS_REFERENCE=1
+uint8 FLAG_CONFIRM_HOLD_CAL=2
+uint8 FLAG_ASYNC=4
+
+uint64 session_id
+uint8 op
+uint8 servo_id
+uint8 axis_mask
+uint8 mode
+uint8 flags
+int16 value
+uint16 raw_value
+uint8 reg_address
+uint8 reg_length
+---
+uint8 STATUS_OK=0
+uint8 STATUS_ACCEPTED=1
+uint8 STATUS_BAD_ARGUMENT=2
+uint8 STATUS_BUSY=3
+uint8 STATUS_FORBIDDEN=4
+uint8 STATUS_TIMEOUT=5
+uint8 STATUS_FAILED=6
+uint8 STATUS_NOT_SUPPORTED=7
+
+uint8 status
+uint8 startup_state
+uint8 fault_axis
+uint8 fault_code
+uint8 enabled_mask
+uint8 unconfirmed_mask
+int16 value
+uint16 raw_value
+int16 position_raw
+int16 speed_raw
+int16 load_raw
+uint8 voltage_0p1v
+uint8 temperature_c
+uint8 servo_error
+uint8 reg_length
+uint8[15] reg_data

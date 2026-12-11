@@ -2,17 +2,18 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Upload, Play, Pause, RotateCcw, Download, Check, ArrowRight, Radio } from '@lucide/vue';
 import LiveMotionPreview from './LiveMotionPreview.vue';
-import { createMotionPreview } from '../panels/motion_preview';
+import { createMotionPreview } from '../renderers/motionPreview';
+import { bffClient } from '../api/bff_client';
+import { useWorkbenchStore } from '../stores/workbench';
 
 type Mapping = { mode?: undefined; torso: string; source_to_robot: number[][];
   arms: Record<string, { source: string[]; robot: string[] }> };
-type ShoulderMapping = { mode: 'shoulders12'; source_to_robot: number[][]; source: string; joints: string[] };
 type GenericMapping = { mode: 'generic'; source_root: string; reference_frame: number;
   source_to_robot: number[][]; limit_policy: 'urdf' | 'preview';
   targets: { source: string; target: string; confidence?: string; reason?: string }[] };
 type Job = { id: string; state: 'mapping' | 'running' | 'done' | 'failed'; progress: number;
   bvh_name: string; urdf_name: string; robot_name: string; frames: number; frame_time: number;
-  joint_count: number; source_joints: string[]; robot_links: string[]; mapping: Mapping | ShoulderMapping | GenericMapping | null;
+  joint_count: number; source_joints: string[]; robot_links: string[]; mapping: Mapping | GenericMapping | null;
   constraint_source?: string; velocity_limit_rad_s?: number;
   up_axis?: 'y_up' | 'z_up'; position_mode?: string;
   warnings?: string[]; mapping_origin?: string; mapping_saved?: boolean;
@@ -22,6 +23,7 @@ type Job = { id: string; state: 'mapping' | 'running' | 'done' | 'failed'; progr
     orientation_max_deg?: number; direction_max_deg?: number }; error?: string };
 type Preview = { times: number[]; duration: number };
 const props = defineProps<{ currentModel: string }>();
+const workbenchStore = useWorkbenchStore();
 const bvh = ref<File>();
 const urdf = ref<File>();
 const sources = ref<string[]>([]);
@@ -30,8 +32,10 @@ const checkingSaved = ref(false);
 const savedStatusError = ref('');
 const models = ref<string[]>([]);
 const bvhSource = ref('');
+const savedModel = localStorage.getItem('web_host.model');
+const LEGACY_MODELS = new Set(['full_body_with_neck', 'full_body_robot']);
 const robotModel = ref(props.currentModel || new URLSearchParams(location.search).get('model')
-  || localStorage.getItem('web_host.model') || 'full_body_robot');
+  || (savedModel && !LEGACY_MODELS.has(savedModel) ? savedModel : '') || 'robot2');
 const catalogLoading = ref(true);
 const modelChosen = ref(false);
 const upAxis = ref('auto');
@@ -88,6 +92,23 @@ watch(() => props.currentModel, name => {
 watch([robotModel, urdf, upAxis, scale, catalogLoading], () => {
   void refreshSavedSources();
 });
+watch(() => workbenchStore.motionLibraryRevision, () => {
+  const snap = workbenchStore.motionLibrary;
+  if (!snap || !Array.isArray(snap.items)) return;
+  const nextNames = snap.items.map(item => item.name);
+  if (JSON.stringify(nextNames) !== JSON.stringify(sources.value)) {
+    sources.value = nextNames;
+    if (bvhSource.value && !nextNames.includes(bvhSource.value)) {
+      bvhSource.value = nextNames[0] || '';
+    } else if (!bvhSource.value && !bvh.value && nextNames.length) {
+      bvhSource.value = nextNames[0] || '';
+    }
+  }
+  if (!urdf.value && (!snap.model || snap.model === robotModel.value)
+      && upAxis.value === 'auto' && scale.value === .01) {
+    savedSources.value = Object.fromEntries(snap.items.map(item => [item.name, item.state === 'ready']));
+  }
+});
 
 async function modelText(modelName: string, file?: File) {
   if (!modelName) return file?.text();
@@ -110,10 +131,10 @@ async function refreshSavedSources() {
   try {
     const text = await modelText(modelName, file);
     if (disposed || version !== statusRequest) return;
-    const result = await request('/api/motion/sources/status', {
+    const result = await bffClient.getMotionSourcesStatus({
       retargeting: 'generic', ...(modelName ? { model: modelName } : {}),
       urdf_text: text, ...options,
-    });
+    }, abort.signal);
     if (disposed || version !== statusRequest) return;
     savedSources.value = Object.fromEntries((result.sources || [])
       .filter((entry: { name?: unknown; saved?: unknown }) => typeof entry.name === 'string')
@@ -127,7 +148,10 @@ async function refreshSavedSources() {
 
 async function loadCatalogs() {
   try {
-    const results = await Promise.allSettled([request('/api/motion/sources'), request('/api/models')]);
+    const results = await Promise.allSettled([
+      bffClient.getMotionSources(abort.signal),
+      bffClient.getModels(abort.signal),
+    ]);
     if (disposed) return;
     const [actions, robots] = results;
     if (actions.status === 'fulfilled' && Array.isArray(actions.value.sources)) {
@@ -147,26 +171,7 @@ async function loadCatalogs() {
 }
 
 async function request(url: string, body?: unknown, timeoutMs = 15000) {
-  const localAbort = new AbortController();
-  const onParentAbort = () => localAbort.abort();
-  abort.signal.addEventListener('abort', onParentAbort, { once: true });
-  const timer = setTimeout(() => localAbort.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { signal: localAbort.signal,
-      ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
-    let result: any = {};
-    try { result = await response.json(); } catch {}
-    if (!response.ok) {
-      const message = result?.error
-        || (typeof result?.detail === 'string' ? result.detail : result?.detail?.error)
-        || '动作请求失败';
-      throw Object.assign(Error(message), { status: response.status });
-    }
-    return result;
-  } finally {
-    clearTimeout(timer);
-    abort.signal.removeEventListener('abort', onParentAbort);
-  }
+  return bffClient.requestApi(url, body, { signal: abort.signal, timeoutMs });
 }
 
 function choose(event: Event, type: 'bvh' | 'urdf') {
@@ -247,7 +252,7 @@ async function accept(current: Job) {
   } else if (current.state === 'running') {
     poll = setTimeout(() => void refresh(), 1000);
   } else if (current.state === 'done') {
-    const data = await request(`${base(current.id)}/preview.json`);
+    const data = await bffClient.getMotionArtifact(current.id, 'preview.json', abort.signal);
     if (disposed) return;
     preview.value = data;
     await nextTick();
@@ -264,7 +269,7 @@ async function accept(current: Job) {
 
 async function refresh() {
   if (!job.value || disposed) return;
-  try { await accept(await request(base(job.value.id))); }
+  try { await accept(await bffClient.getMotionJob(job.value.id, abort.signal) as unknown as Job); }
   catch (e) {
     if (disposed) return;
     if ((e as { status?: number }).status === 404 && job.value) {
@@ -302,12 +307,12 @@ async function submit() {
     sessionStorage.setItem('robot2.motionSelection', JSON.stringify({
       model: modelName, up_axis: upAxis.value, scale: scale.value,
     }));
-    await accept(await request('/api/motion/jobs', {
+    await accept(await bffClient.createMotionJob({
       retargeting: 'generic', review_mapping: reviewMapping.value,
       ...(modelName ? {model: modelName} : {}),
       ...(sourceName ? { bvh_source: sourceName } : { bvh_name: bvhFile!.name, bvh_text: await bvhFile!.text() }),
       urdf_name: modelName ? `${modelName}.urdf` : urdfFile!.name,
-      urdf_text: urdfText, up_axis: upAxis.value, scale: scale.value }));
+      urdf_text: urdfText, up_axis: upAxis.value, scale: scale.value }, abort.signal) as unknown as Job);
   } catch (e) { if (!disposed) error.value = String(e); }
   finally { uploading.value = false; }
 }
@@ -322,10 +327,10 @@ async function convert() {
       [sy*cp, sy*sp*sr+cy*cr, sy*sp*cr-cy*sr], [-sp, cp*sr, cp*cr]];
   } else if (mapping.value) mapping.value.source_to_robot = robotAxes.value === 'cad'
     ? [[0, -1, 0], [1, 0, 0], [0, 0, 1]] : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-  try { await accept(await request(`${base(job.value.id)}/convert`, {
+  try { await accept(await bffClient.convertMotionJob(job.value.id, {
     mapping: genericMapping.value || mapping.value,
     remember_mapping: !!genericMapping.value && rememberMapping.value,
-  })); }
+  }, abort.signal) as unknown as Job); }
   catch (e) { if (!disposed) error.value = String(e); }
   finally { uploading.value = false; }
 }
@@ -422,8 +427,7 @@ onBeforeUnmount(() => {
           <span v-if="job.up_axis">BVH 格式 <strong>{{ job.up_axis === 'z_up' ? 'Z 向上' : 'Y 向上' }}{{ job.position_mode === 'local_translation' ? ' · 已识别骨段位置通道' : '' }}</strong></span>
           <span>机器人 <strong>{{ job.joint_count }} 个关节</strong></span>
           <span v-if="job.constraint_source === 'simulation'">预览范围 <strong>仿真几何与耦合限位 · {{ job.velocity_limit_rad_s?.toFixed(2) }} rad/s</strong></span>
-          <span v-if="job.mapping_origin">映射来源 <strong>{{ job.mapping_origin === 'saved' ? '复用已确认映射' : job.mapping_origin === 'builtin' ? '已支持的双臂或肩关节映射' : job.mapping_saved ? '已确认并记住' : job.state === 'mapping' ? '候选待确认' : '本次已确认' }}</strong></span>
-          <span v-if="job.mapping?.mode === 'shoulders12'">转换范围 <strong>右肩 → joint_link1、joint_link2；其余关节保持中立位，保留原帧与时间</strong></span>
+          <span v-if="job.mapping_origin">映射来源 <strong>{{ job.mapping_origin === 'saved' ? '复用已确认映射' : job.mapping_origin === 'builtin' ? '已支持的双臂映射' : job.mapping_saved ? '已确认并记住' : job.state === 'mapping' ? '候选待确认' : '本次已确认' }}</strong></span>
         </div>
       </div>
     </section>

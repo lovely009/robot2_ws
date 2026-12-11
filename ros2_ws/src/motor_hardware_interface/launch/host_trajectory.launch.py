@@ -14,14 +14,31 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from robot_transmission import Model
 from motor_hardware_interface.control_subset import materialize_control_subset
+from motor_hardware_interface.helpers import (
+    default_gravity_joint_effort_gains, disabled_gravity_joints, gravity_excluded_joints,
+    gravity_ignored_joints, resolve_gravity_urdf,
+)
+from motor_hardware_interface.self_collision_pusher import resolve_collision_assets
+from motor_hardware_interface.topic_bridge import BridgeError
+from motor_hardware_interface.transmission_bridge import (
+    default_joint_limits_file, load_persisted_joint_limits,
+)
 
 
-def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware_interface/MicroRosSystem'):
+def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware_interface/MicroRosSystem',
+                         joint_limits_overrides=None):
     config_file = str(Path(config_file).resolve(strict=True))
     model = Model.load(config_file)
     ids = list(model.actuator_ids.values())
-    if not 0 < len(ids) <= 37 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
-        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 37')
+    if not 0 < len(ids) <= 48 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
+        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 48')
+    raw_cfg = yaml.safe_load(Path(config_file).read_text(encoding='utf-8')) or {}
+    can_motor_count = sum(
+        1 for spec in ((raw_cfg.get('motor_hardware') or {}).get('motors') or {}).values()
+        if isinstance(spec, dict) and spec.get('neck_servo_id') in (None, '')
+    )
+    if can_motor_count > 37:
+        raise ValueError('CAN 电机总数不得超过 Schema 8 上限 37 台')
     root = ET.parse(Path(urdf_file).resolve(strict=True)).getroot()
     if root.tag != 'robot' or any('xacro' in element.tag for element in root.iter()):
         raise ValueError('urdf_file 必须是展开后的 robot URDF')
@@ -54,6 +71,14 @@ def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware
                     raise ValueError()
         except (AttributeError, TypeError, ValueError) as error:
             raise ValueError(f'{name} 缺少有效的位置/速度限位') from error
+        if joint_limits_overrides and name in joint_limits_overrides:
+            override = joint_limits_overrides[name]
+            if (not isinstance(override, (tuple, list)) or len(override) != 2
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                               for v in override)
+                    or override[0] >= override[1]):
+                raise ValueError(f'{name} 持久化限位无效')
+            position = (float(override[0]), float(override[1]))
         joint = ET.SubElement(control, 'joint', {'name': name})
         for channel, bounds in (('position', position), ('velocity', (-velocity, velocity)),
                                 ('effort', (-effort, effort))):
@@ -66,11 +91,67 @@ def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware
     return ET.tostring(root, encoding='unicode'), joints
 
 
-def controller_parameters(joints, urdf_file):
+def _validate_joint_effort_gains(joint_effort_gains, joints):
+    if joint_effort_gains is None:
+        return {}
+    if not isinstance(joint_effort_gains, dict):
+        raise ValueError('joint_effort_gains 必须是关节名到 [0,2] 增益的映射')
+    allowed = set(joints)
+    validated = {}
+    for name, value in joint_effort_gains.items():
+        if not isinstance(name, str) or name not in allowed:
+            raise ValueError(f'joint_effort_gains 包含未知关节: {name}')
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f'joint_effort_gains.{name} 必须是 [0,2] 内的有限数值')
+        gain = float(value)
+        if not math.isfinite(gain) or not 0.0 <= gain <= 2.0:
+            raise ValueError(f'joint_effort_gains.{name} 必须是 [0,2] 内的有限数值')
+        validated[name] = gain
+    return validated
+
+
+def load_joint_effort_gains(config_file, joints):
+    if not config_file:
+        return {}
+    path = Path(config_file).resolve(strict=True)
+    document = yaml.safe_load(path.read_text(encoding='utf-8'))
+    if not isinstance(document, dict) or set(document) != {'joint_effort_gains'}:
+        raise ValueError('gravity_config_file 必须只包含 joint_effort_gains 映射')
+    if not isinstance(document['joint_effort_gains'], dict):
+        raise ValueError('joint_effort_gains 必须是关节名到 [0,1] 增益的映射')
+    return _validate_joint_effort_gains(document['joint_effort_gains'], joints)
+
+
+def gravity_urdf_file(urdf_file, joints):
+    """Use the 37-DOF physical URDF for gravity compensation when HIL URDF adds auxiliary joints."""
+    return resolve_gravity_urdf(urdf_file, joints)
+
+
+def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_urdf=None,
+                          ignored_gravity_joints=None, assumed_zero_gravity_joints=None,
+                          collision_urdf='', collision_srdf='', collision_enabled=False,
+                          collision_margin_m=0.01):
     nodes = {joint.get('name'): joint for joint in ET.parse(urdf_file).getroot().findall('joint')}
+    gravity_parameters = {
+        'joints': list(joints), 'urdf_file': gravity_urdf or urdf_file,
+        'enabled': False, 'effort_gain': 1.0,
+        'collision_enabled': bool(collision_enabled and collision_urdf),
+        'collision_margin_m': float(collision_margin_m),
+    }
+    if collision_urdf:
+        gravity_parameters['collision_urdf_file'] = str(collision_urdf)
+    if collision_srdf:
+        gravity_parameters['collision_srdf_file'] = str(collision_srdf)
+    if ignored_gravity_joints:
+        gravity_parameters['ignored_joints'] = list(ignored_gravity_joints)
+    if assumed_zero_gravity_joints:
+        gravity_parameters['assumed_zero_joints'] = list(assumed_zero_gravity_joints)
+    validated_gains = _validate_joint_effort_gains(joint_effort_gains, joints)
+    if validated_gains:
+        gravity_parameters['joint_effort_gains'] = validated_gains
     parameters = {
         '/host_control/controller_manager': {'ros__parameters': {
-            'update_rate': 50,
+            'update_rate': 200,
             'joint_state_broadcaster': {'type': 'joint_state_broadcaster/JointStateBroadcaster'},
             'trajectory_controller': {'type': 'joint_trajectory_controller/JointTrajectoryController'},
             'gravity_controller': {'type': 'robot_dynamics/GravityCompensationController'},
@@ -91,10 +172,7 @@ def controller_parameters(joints, urdf_file):
             'joints': list(joints),
             'max_velocity': [float(nodes[name].find('limit').get('velocity')) for name in joints],
         }},
-        '/host_control/gravity_controller': {'ros__parameters': {
-            'joints': list(joints), 'urdf_file': urdf_file,
-            'enabled': False, 'effort_gain': 1.0,
-        }},
+        '/host_control/gravity_controller': {'ros__parameters': gravity_parameters},
     }
     return parameters
 
@@ -107,8 +185,6 @@ def control_urdf_file(config_file, urdf_file):
         dedicated = source.with_name(source.name.replace('.standalone.urdf', '.hil.urdf'))
         if dedicated.is_file():
             return str(dedicated)
-        if source.name == 'full_body_robot.standalone.urdf':
-            raise ValueError('full_body_robot 缺少 HIL 控制 URDF，请运行 build_hil_config.py')
     return urdf_file
 
 
@@ -136,19 +212,64 @@ def _big_core_prefix():
 
 
 def launch_control_stack(context):
-    config_file = LaunchConfiguration('motor_config_file').perform(context)
+    original_config_file = LaunchConfiguration('motor_config_file').perform(context)
+    config_file = original_config_file
     urdf_file = control_urdf_file(config_file, LaunchConfiguration('urdf_file').perform(context))
     temporary = tempfile.TemporaryDirectory(prefix='host-trajectory-')
     motor_ids = LaunchConfiguration('motor_ids').perform(context)
     if motor_ids:
         config_file = materialize_control_subset(config_file, motor_ids, temporary.name)
     hardware_plugin = LaunchConfiguration('hardware_plugin').perform(context)
-    description, joints = hardware_description(config_file, urdf_file, hardware_plugin=hardware_plugin)
+    model_name = LaunchConfiguration('model').perform(context)
+    limits_file = LaunchConfiguration('joint_limits_file').perform(context)
+    if not limits_file and model_name:
+        resolved_limits = default_joint_limits_file(model_name)
+        limits_file = str(resolved_limits) if resolved_limits else ''
+    joint_limits_overrides = {}
+    if limits_file and model_name:
+        try:
+            joint_limits_overrides = load_persisted_joint_limits(
+                limits_file, model_name, Model.load(config_file).joint_names)
+        except (BridgeError, OSError) as error:
+            print(f'[host_trajectory.launch] 忽略无效持久化关节限位 {limits_file}: {error}')
+    description, joints = hardware_description(
+        config_file, urdf_file, hardware_plugin=hardware_plugin,
+        joint_limits_overrides=joint_limits_overrides)
+    joint_effort_gains = default_gravity_joint_effort_gains(config_file, joints)
+    joint_effort_gains.update(load_joint_effort_gains(
+        LaunchConfiguration('gravity_config_file').perform(context), joints))
     started = LaunchConfiguration('start_controllers').perform(context).lower() == 'true'
     parameters_file = str(Path(temporary.name) / 'controllers.yaml')
+    resolved_urdf = str(Path(urdf_file).resolve())
+    resolved_gravity_urdf = gravity_urdf_file(urdf_file, joints)
+    ignored_gravity = list(dict.fromkeys(
+        gravity_ignored_joints(resolved_urdf, resolved_gravity_urdf, joints)
+        + gravity_excluded_joints(config_file)
+    ))
+    assumed_zero_gravity = disabled_gravity_joints(config_file)
+    collision_urdf, collision_srdf = resolve_collision_assets(resolved_gravity_urdf)
+    raw_col_enabled = LaunchConfiguration('collision_enabled').perform(context).lower()
+    if raw_col_enabled == 'auto':
+        # Fail-safe rollout: auto-enable L1 elastic collision in simulation, keep false on real hardware until HIL sign-off.
+        collision_enabled = bool(collision_urdf) and (
+            hardware_plugin != 'motor_hardware_interface/MicroRosSystem'
+        )
+    else:
+        collision_enabled = raw_col_enabled == 'true'
+        if collision_enabled and not collision_urdf:
+            raise ValueError(
+                f'已显式启用 collision_enabled=true，但未找到 {resolved_gravity_urdf} 对应的碰撞 URDF/SRDF 资产'
+            )
     with open(parameters_file, 'w', encoding='utf-8') as handle:
-        yaml.safe_dump(controller_parameters(joints, str(Path(urdf_file).resolve())), handle,
-                       sort_keys=False)
+        yaml.safe_dump(controller_parameters(joints, resolved_urdf,
+                                             joint_effort_gains=joint_effort_gains,
+                                             gravity_urdf=resolved_gravity_urdf,
+                                             ignored_gravity_joints=ignored_gravity,
+                                             assumed_zero_gravity_joints=assumed_zero_gravity,
+                                             collision_urdf=collision_urdf,
+                                             collision_srdf=collision_srdf,
+                                             collision_enabled=collision_enabled),
+                       handle, sort_keys=False)
     def cleanup(context):
         temporary.cleanup()
         return []
@@ -168,8 +289,11 @@ def launch_control_stack(context):
                              '--controller-manager', '/host_control/controller_manager', '--inactive'])
     client = Node(package='motor_hardware_interface', executable='workbench_control.py',
                   name='workbench_control', output='screen', parameters=[{
-                      'config_file': config_file, 'urdf_file': urdf_file,
-                      'model_name': LaunchConfiguration('model').perform(context),
+                      'config_file': config_file,
+                      'full_config_file': original_config_file,
+                      'urdf_file': urdf_file,
+                      'model_name': model_name,
+                      'joint_limits_file': limits_file,
                       'publish_joint_states': LaunchConfiguration(
                           'publish_joint_states').perform(context).lower() == 'true',
                   }])
@@ -199,5 +323,11 @@ def generate_launch_description():
         DeclareLaunchArgument('publish_robot_state', default_value='true'),
         DeclareLaunchArgument('hardware_plugin', default_value='motor_hardware_interface/MicroRosSystem',
                               description='ros2_control 硬件插件（实机 MicroRosSystem / 仿真 MotorSimSystem）'),
+        DeclareLaunchArgument('gravity_config_file', default_value='',
+                              description='可选重力补偿分关节增益 YAML（joint_effort_gains: {joint: gain}）'),
+        DeclareLaunchArgument('collision_enabled', default_value='auto', choices=['auto', 'true', 'false'],
+                              description='是否启用 200Hz 自碰撞 1cm 弹性排斥力场（auto: 仿真默认开启、实机默认关闭）'),
+        DeclareLaunchArgument('joint_limits_file', default_value='',
+                              description='持久化关节软限位 JSON 路径；留空时按 model 自动使用 XDG 数据目录'),
         OpaqueFunction(function=launch_control_stack),
     ])

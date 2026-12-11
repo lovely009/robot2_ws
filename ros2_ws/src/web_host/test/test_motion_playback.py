@@ -1,31 +1,24 @@
 """HTTP adapter for full-resolution motion playback data."""
 
-from io import BytesIO
-import json
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
+from web_host.bff.app import create_app
+from web_host.bff.ros_gateway import MockRosGateway
 from web_host.motion import MotionJobs
-from web_host.motion_playback import handle_motion_playback
 
 
-class Handler:
-    def __init__(self):
-        self.command = 'GET'
-        self.path = '/api/motion/jobs'
-        self.wfile = BytesIO()
-        self.code = None
-
-    def send_response(self, code):
-        self.code = code
-
-    def send_header(self, *args):
-        pass
-
-    def end_headers(self):
-        pass
+def _client(tmp_path: Path, jobs: MotionJobs) -> TestClient:
+    app = create_app(
+        ros_gateway=MockRosGateway(),
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        motion_jobs=jobs,
+    )
+    return TestClient(app)
 
 
 def make_job(jobs, name='joint_a', frames=1001, frame_time=0.01, status='done'):
@@ -39,15 +32,14 @@ def make_job(jobs, name='joint_a', frames=1001, frame_time=0.01, status='done'):
     return positions
 
 
-def test_http_returns_every_full_resolution_frame():
+def test_http_returns_every_full_resolution_frame(tmp_path):
     manager = MotionJobs()
     try:
         expected = make_job(manager)
-        handler = Handler()
-        handler.path = '/api/motion/jobs/fixture/trajectory'
-        assert handle_motion_playback(handler, manager)
-        assert handler.code == 200
-        payload = json.loads(handler.wfile.getvalue())
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/jobs/fixture/trajectory')
+        assert resp.status_code == 200
+        payload = resp.json()
         assert payload['joint_names'] == ['joint_a', 'joint_a_b']
         assert payload['frame_time'] == pytest.approx(0.01)
         assert len(payload['positions']) == 1001
@@ -58,27 +50,25 @@ def test_http_returns_every_full_resolution_frame():
 
 
 @pytest.mark.parametrize('status', ['running', 'failed'])
-def test_http_rejects_incomplete_job(status):
+def test_http_rejects_incomplete_job(tmp_path, status):
     manager = MotionJobs()
     try:
         make_job(manager, status=status)
-        handler = Handler()
-        handler.path = '/api/motion/jobs/fixture/trajectory'
-        assert handle_motion_playback(handler, manager)
-        assert handler.code == 400
-        assert '尚未完成' in json.loads(handler.wfile.getvalue())['error']
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/jobs/fixture/trajectory')
+        assert resp.status_code == 400
+        assert '尚未完成' in resp.json()['detail']['error']
     finally:
         manager.close()
 
 
-def test_http_rejects_missing_job():
+def test_http_rejects_missing_job(tmp_path):
     manager = MotionJobs()
     try:
-        handler = Handler()
-        handler.path = '/api/motion/jobs/missing/trajectory'
-        assert handle_motion_playback(handler, manager)
-        assert handler.code == 404
-        assert json.loads(handler.wfile.getvalue())['error']
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/jobs/missing/trajectory')
+        assert resp.status_code == 404
+        assert resp.json()['detail']['error']
     finally:
         manager.close()
 
@@ -99,29 +89,27 @@ def test_http_rejects_missing_job():
                                     frame_time=1e100),
 ], ids=['empty-name', 'duplicate-name', 'bad-shape', 'nonfinite', 'zero-frame-time',
         'duration-overflow'])
-def test_http_rejects_invalid_motion_data(mutate):
+def test_http_rejects_invalid_motion_data(tmp_path, mutate):
     manager = MotionJobs()
     try:
         make_job(manager)
         mutate(Path(manager.directory.name) / 'playback-fixture' / 'motion.npz')
-        handler = Handler()
-        handler.path = '/api/motion/jobs/fixture/trajectory'
-        assert handle_motion_playback(handler, manager)
-        assert handler.code == 400
-        assert json.loads(handler.wfile.getvalue())['error']
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/jobs/fixture/trajectory')
+        assert resp.status_code == 400
+        assert resp.json()['detail']['error']
     finally:
         manager.close()
 
 
-def test_http_rejects_corrupt_motion_data():
+def test_http_rejects_corrupt_motion_data(tmp_path):
     manager = MotionJobs()
     try:
         make_job(manager)
         (Path(manager.directory.name) / 'playback-fixture' / 'motion.npz').write_bytes(b'not-a-zip')
-        handler = Handler()
-        handler.path = '/api/motion/jobs/fixture/trajectory'
-        assert handle_motion_playback(handler, manager)
-        assert handler.code == 400
-        assert json.loads(handler.wfile.getvalue())['error']
+        with _client(tmp_path, manager) as client:
+            resp = client.get('/api/motion/jobs/fixture/trajectory')
+        assert resp.status_code == 400
+        assert resp.json()['detail']['error']
     finally:
         manager.close()

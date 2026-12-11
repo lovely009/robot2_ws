@@ -1,6 +1,8 @@
 // BVH 转换保留全部关节帧，执行限位和传动换算由主机控制入口检查。
-import { controlSessionError } from './joint_control';
+import { controlGroups, controlSessionError } from './joint_control';
 import { jointLimitSyncError } from './joint_limits';
+import { selectActiveFollowJoints, type BodyRegion } from './live_robot_follow';
+import { bffClient } from '../api/bff_client';
 
 export function bvhSelection(model: string) {
   let selection: any;
@@ -26,41 +28,38 @@ export async function loadBvhMotion(
   model: string,
   { signal, check, progress }: { signal: AbortSignal; check: () => void; progress: (detail: string) => void },
 ) {
-  async function request(path: string, body?: unknown) {
-    const response = await fetch(path, {
-      cache: 'no-store', signal,
-      ...(body === undefined ? {} : {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }),
-    });
-    check();
-    const result = await response.json();
-    check();
-    if (!response.ok) throw new Error(result.error || `动作转换失败：HTTP ${response.status}`);
-    return result;
-  }
   const selection = bvhSelection(model);
   const urdf = await bvhModelText(model, signal);
   check();
-  let job = await request('/api/motion/jobs', {
+  let job = await bffClient.createMotionJob({
     ...selection, bvh_source: name, urdf_text: urdf,
-  });
-  const base = `/api/motion/jobs/${encodeURIComponent(job.id)}`;
+  }, signal);
+  check();
   while (job.state === 'running') {
     progress(`转换 ${name} · ${job.progress || 0}%`);
     await new Promise(resolve => setTimeout(resolve, 500));
     check();
-    job = await request(base);
+    job = await bffClient.getMotionJob(job.id, signal);
+    check();
   }
   if (job.state === 'mapping') {
     throw new Error('该动作需要先在动作工作台确认人体与机器人映射，保存映射后可在这里播放');
   }
   if (job.state !== 'done') throw new Error(job.error || '动作转换未完成');
-  return request(`${base}/trajectory`);
+  const traj = await bffClient.getMotionTrajectory(job.id, signal);
+  check();
+  return traj;
 }
 
-export function buildBvhPlan(motion: any, state: any, model: string, alignMs: number) {
+export function buildBvhPlan(
+  motion: any,
+  state: any,
+  model: string,
+  alignMs: number,
+  speed = 1,
+  regions?: ReadonlySet<BodyRegion>,
+) {
+  if (!Number.isFinite(speed) || speed <= 0) throw new Error('播放速度必须为正数');
   const error = controlSessionError(state, model);
   if (error) throw new Error(error);
   if (state.commandStatus.data.joint_trajectory_ids !== true) {
@@ -76,7 +75,19 @@ export function buildBvhPlan(motion: any, state: any, model: string, alignMs: nu
         || row.some(value => !Number.isFinite(value)))) {
     throw new Error('BVH 关节轨迹格式无效');
   }
-  const names: string[] = [...state.transmissionStatus.data.joint_names];
+  const allControlled: string[] = [...state.transmissionStatus.data.joint_names];
+  const groups = (controlGroups(state) || []).filter((group: any) =>
+    Array.isArray(group?.joints) && group.joints.length > 0);
+  let names = allControlled;
+  if (regions) {
+    const controlledSet = new Set(allControlled);
+    const activeGroups = groups.filter((group: any) =>
+      group.joints.every((name: string) => controlledSet.has(name)),
+    );
+    const allowed = new Set(selectActiveFollowJoints(activeGroups, regions));
+    names = allControlled.filter(name => allowed.has(name));
+    if (!names.length) throw new Error('当前所选播放部位没有可控制的关节');
+  }
   const indices = names.map(name => {
     const index = sourceNames.indexOf(name);
     if (index < 0) throw new Error(`BVH 转换结果缺少当前控制关节 ${name}`);
@@ -91,8 +102,6 @@ export function buildBvhPlan(motion: any, state: any, model: string, alignMs: nu
     }
     return limit as number;
   });
-  const groups = state.modelTransmissions.hardware_ready === false
-    ? state.transmissionStatus.data.control_groups : state.modelTransmissions.groups;
   const ids: number[] = [...new Set<number>(groups.filter((group: any) => group.joints.some((name: string) => names.includes(name)))
     .flatMap((group: any) => group.motors.map((motor: any) => Number(motor.id))))];
   const times = positions.map((_, index) => alignMs + Math.round(index * frameTime * 1000));
@@ -120,7 +129,7 @@ export function buildBvhPlan(motion: any, state: any, model: string, alignMs: nu
       }
     }
   }
-  let requiredScale = 1;
+  let minLimitScale = 0;
   for (let i = 1; i < points.length; i++) {
     const before = points[i - 1]!, after = points[i]!;
     const dt = (times[i]! - times[i - 1]!) / 1000;
@@ -135,10 +144,20 @@ export function buildBvhPlan(motion: any, state: any, model: string, alignMs: nu
         peak = Math.max(peak, Math.abs((3 * a * s * s + 2 * b * s + dt * v0) / dt));
       }
       if (!Number.isFinite(peak)) throw new Error('BVH 插值速度必须为有限值');
-      requiredScale = Math.max(requiredScale, peak / velocityLimits[joint]!);
+      minLimitScale = Math.max(minLimitScale, peak / velocityLimits[joint]!);
     }
   }
-  const scalePermille = requiredScale > 1 ? Math.ceil(requiredScale * (1 + 1e-6) * 1000) : 1000;
+  const requestedScale = 1 / speed;
+  const limitClamped = minLimitScale > requestedScale;
+  const exactRequestedPermille = requestedScale * 1000;
+  const roundedRequestedPermille = Math.round(exactRequestedPermille);
+  const scalePermille = limitClamped
+    ? Math.ceil(minLimitScale * (1 + 1e-6) * 1000)
+    : (Math.abs(exactRequestedPermille - roundedRequestedPermille) < 1e-9
+       && roundedRequestedPermille >= 1
+       && minLimitScale <= roundedRequestedPermille / 1000)
+      ? roundedRequestedPermille
+      : Math.max(1, Math.ceil(requestedScale * (1 + 1e-6) * 1000));
   const timeScale = scalePermille / 1000;
   const nanoseconds = times.map(t => alignMs * 1e6 + (t - alignMs) * scalePermille * 1000);
   if (nanoseconds.some(t => !Number.isSafeInteger(t) || t > 0xffffffff * 1e6)) {
@@ -150,5 +169,13 @@ export function buildBvhPlan(motion: any, state: any, model: string, alignMs: nu
       sec: Math.floor(nanoseconds[i]! / 1e9), nanosec: nanoseconds[i]! % 1e9,
     };
   }
-  return { names, ids, points, timeScale, durationMs: Math.floor(nanoseconds.at(-1)! / 1e6) };
+  return {
+    names,
+    ids,
+    points,
+    timeScale,
+    limitClamped,
+    totalJointCount: allControlled.length,
+    durationMs: Math.floor(nanoseconds.at(-1)! / 1e6),
+  };
 }

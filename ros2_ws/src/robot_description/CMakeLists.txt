@@ -6,7 +6,9 @@ find_package(ament_cmake REQUIRED)
 # 主机、TF、规划和网页共享机械资源。
 # CAD exports are reference sources, not nested packages to build.
 install(DIRECTORY models config DESTINATION share/${PROJECT_NAME}
-  PATTERN "__pycache__" EXCLUDE)
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "package.xml" EXCLUDE
+  PATTERN "CMakeLists.txt" EXCLUDE)
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)

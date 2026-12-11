@@ -214,14 +214,14 @@ def retarget_packages(arm, tmp_path, monkeypatch):
     index.mkdir(parents=True)
     for package in ('bvh_broadcaster', 'robot_description'):
         (index / package).touch()
-    mapping = prefix / 'share/bvh_broadcaster/config/half_body_robot.yaml'
+    mapping = prefix / 'share/bvh_broadcaster/config/arm_mapping.yaml'
     mapping.parent.mkdir(parents=True)
     mapping.write_text(yaml.safe_dump(arm[1]))
-    urdf = prefix / 'share/robot_description/models/half_body_robot/urdf/half_body_robot.urdf'
+    urdf = prefix / 'share/robot_description/models/robot2/urdf/robot2.urdf'
     urdf.parent.mkdir(parents=True)
     urdf.write_text(arm[0].read_text())
     monkeypatch.setenv('AMENT_PREFIX_PATH', str(prefix))
-    return prefix, urdf
+    return prefix, urdf, mapping
 
 
 @pytest.mark.parametrize('external_urdf', [False, True], ids=['default-model', 'external-model'])
@@ -229,14 +229,13 @@ def test_retarget_cli_resolves_model_without_robot_sim(
         arm, retarget_packages, tmp_path, monkeypatch, external_urdf):
     from bvh_broadcaster.retarget import main
 
-    prefix, default_urdf = retarget_packages
+    prefix, default_urdf, mapping = retarget_packages
     urdf = arm[0] if external_urdf else default_urdf
     output = tmp_path / 'converted.npz'
-    argv = ['retarget_bvh', str(tmp_path / 'arm.bvh'), '--output', str(output)]
+    argv = ['retarget_bvh', str(tmp_path / 'arm.bvh'), '--urdf', str(urdf), '--mapping', str(mapping), '--output', str(output)]
     if external_urdf:
         # 外部模型不应要求安装默认模型包。
         (prefix / 'share/ament_index/resource_index/packages/robot_description').unlink()
-        argv.extend(['--urdf', str(urdf)])
     monkeypatch.setattr(sys, 'argv', argv)
 
     main()
@@ -255,7 +254,7 @@ def test_retarget_launch_resolves_model_without_robot_sim(
     from launch import LaunchContext
     from launch.actions import DeclareLaunchArgument
 
-    prefix, default_urdf = retarget_packages
+    prefix, default_urdf, _ = retarget_packages
     context = LaunchContext()
     if external_urdf:
         (prefix / 'share/ament_index/resource_index/packages/robot_description').unlink()

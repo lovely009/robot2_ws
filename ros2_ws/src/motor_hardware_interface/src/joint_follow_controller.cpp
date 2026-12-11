@@ -35,18 +35,26 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
     joints_ = get_node()->get_parameter("joints").as_string_array();
     const auto limits = get_node()->get_parameter("max_velocity").as_double_array();
     const std::set<std::string> names(joints_.begin(), joints_.end());
-    if (joints_.empty() || names.count("") || names.size() != joints_.size() || limits.size() != joints_.size()) {
+    if (joints_.empty() || joints_.size() > TargetSample::kMaxJoints ||
+        names.count("") || names.size() != joints_.size() || limits.size() != joints_.size()) {
       throw std::invalid_argument("follow joints and velocity limits must match and be unique");
     }
     profiles_.clear();
     for (const auto velocity : limits) profiles_.emplace_back(velocity, 2 * velocity);
+    target_.initRT(TargetSample{});
     subscription_ = get_node()->create_subscription<sensor_msgs::msg::JointState>("~/target", 1,
       [this](sensor_msgs::msg::JointState::SharedPtr message) {
         if (message->name != joints_ || message->position.size() != joints_.size() ||
             !message->velocity.empty() || !message->effort.empty() ||
             message->header.stamp.sec < 0 || message->header.stamp.nanosec >= 1000000000) return;
-        for (const auto value : message->position) if (!std::isfinite(value)) return;
-        target_.writeFromNonRT(message);
+        TargetSample sample;
+        sample.stamp_ns = rclcpp::Time(message->header.stamp).nanoseconds();
+        sample.count = joints_.size();
+        for (std::size_t i = 0; i < joints_.size(); ++i) {
+          if (!std::isfinite(message->position[i])) return;
+          sample.position[i] = message->position[i];
+        }
+        target_.writeFromNonRT(sample);
       });
     diagnostics_pub_ = rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       get_node(), "~/diagnostics", 1);
@@ -129,12 +137,12 @@ Return JointFollowController::update(const rclcpp::Time &time, const rclcpp::Dur
       return Return::ERROR;
     }
   }
-  const auto message = *target_.readFromRT();
-  if (message) {
-    const auto stamp = rclcpp::Time(message->header.stamp).nanoseconds();
+  const auto *sample = target_.readFromRT();
+  if (sample && sample->count == joints_.size()) {
+    const auto stamp = sample->stamp_ns;
     const auto age = time.nanoseconds() - stamp;
     if (stamp >= activation_stamp_ && stamp > target_stamp_ && age >= -50000000 && age <= 500000000) {
-      for (std::size_t i = 0; i < joints_.size(); ++i) profiles_[i].target(message->position[i]);
+      for (std::size_t i = 0; i < joints_.size(); ++i) profiles_[i].target(sample->position[i]);
       target_stamp_ = stamp;
     }
   }

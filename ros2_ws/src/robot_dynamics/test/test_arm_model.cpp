@@ -170,3 +170,27 @@ TEST(ArmModelInput, RejectsMismatchedNameAndPositionLengths) {
   EXPECT_THROW(model.gravity_torque_at({"joint_1", "joint_2"}, {0.0}),
                std::invalid_argument);
 }
+
+TEST(ArmModelTopology, ReturnsDescendantAndAncestorMovableJoints) {
+  const std::string branched =
+      std::string(TEST_SOURCE_DIR) + "/test/fixtures/branched_robot.urdf";
+  const robot_dynamics::ArmModel model(branched);
+
+  EXPECT_EQ(model.descendant_joint_names("left_arm_shoulder"),
+            (std::vector<std::string>{"left_arm_elbow"}));
+  EXPECT_TRUE(model.descendant_joint_names("left_arm_elbow").empty());
+  EXPECT_EQ(model.descendant_joint_names("waist"),
+            (std::vector<std::string>{"left_leg_hip", "left_leg_knee",
+                                      "right_leg_hip", "right_leg_knee"}));
+  EXPECT_EQ(model.ancestor_joint_names("left_leg_knee"),
+            (std::vector<std::string>{"left_leg_hip", "waist"}));
+  EXPECT_TRUE(model.ancestor_joint_names("left_arm_shoulder").empty());
+  EXPECT_TRUE(model.descendant_joint_names("nonexistent").empty());
+  EXPECT_TRUE(model.ancestor_joint_names("nonexistent").empty());
+
+  const robot_dynamics::ArmModel planar(fixture_path());
+  EXPECT_EQ(planar.descendant_joint_names("joint_2"),
+            (std::vector<std::string>{"joint_3", "joint_aux"}));
+  EXPECT_EQ(planar.ancestor_joint_names("joint_aux"),
+            (std::vector<std::string>{"joint_3", "joint_2", "joint_1"}));
+}

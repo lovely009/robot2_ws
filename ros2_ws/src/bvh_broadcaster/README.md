@@ -2,7 +2,7 @@
 
 将 `bvh_broadcaster` 的文件回放功能迁入 ROS 2 Humble。解析与广播层为 Python 3
 重写，运行时不依赖 ROS 1 或厂商二进制 SDK。人体回放输出 `/tf`，保留原始人体骨架
-及 End Site。另提供 `half_body_robot` 双臂 IK 离线转换与独立机器人预览，
+及 End Site。另提供固定底座双臂 IK 离线转换与独立机器人预览，
 不连接电机控制链路。
 
 工作台的“动作工作台”另提供通用 BVH + URDF 转换：名称/人体语义生成候选，
@@ -11,7 +11,7 @@
 “仅几何预览”，原 URDF 不改写。全身模型提供部位候选，仍须核对。
 导出包括关节运动、覆盖范围与拟合误差，不代表平衡、碰撞或实机可执行性。
 映射记录在 `${XDG_DATA_HOME:-~/.local/share}/robot2/motion_mappings/`；
-网页版只画本地预览，不发布 ROS 控制话题。设计见[通用映射说明](../../../docs/architecture/generic-bvh-retarget.md)。
+网页版只画本地预览，不发布 ROS 控制话题。
 
 ## 构建与回放
 
@@ -52,9 +52,9 @@ ros2 launch bvh_broadcaster play.launch.py \
 有位置通道的节点要求位置通道排在旋转之前；不支持的布局会报错。
 提供 TF 时，位置和旋转一起做坐标基变换，单位统一为米，四元数为 ROS `xyzw`。
 
-## half_body_robot 双臂映射
+## 双臂映射
 
-映射采用 Pinocchio + SciPy IK。`config/half_body_robot.yaml` 指定人体躯干、
+映射采用 Pinocchio + SciPy IK。`--mapping` YAML 指定人体躯干、
 左右肩/肘/手与机器人连杆的语义对应及坐标基变换。**首帧必须是参考 T-pose**；
 转换前须核对输入文件。用上臂、前臂的单位方向适配骨长差异，手腕朝向相对于
 参考姿态标定；人体根平移、躯干转向和腿部动作不映射到固定底座双臂。
@@ -65,10 +65,11 @@ source /opt/ros/humble/setup.bash
 source /home/ly/robot2_ws/ros2_ws/install/setup.bash
 ros2 run bvh_broadcaster retarget_bvh \
   /absolute/path/to/full-body.bvh \
-  --urdf /home/ly/robot2_ws/ros2_ws/src/robot_description/models/half_body_robot/urdf/half_body_robot.urdf \
-  --output /tmp/half_body_robot-preview.npz
+  --urdf /path/to/robot.urdf \
+  --mapping /path/to/arm_mapping.yaml \
+  --output /tmp/arm-preview.npz
 ros2 launch bvh_broadcaster retarget.launch.py \
-  motion_file:=/tmp/half_body_robot-preview.npz rviz:=true
+  motion_file:=/tmp/arm-preview.npz rviz:=true
 ```
 
 输出 `.npz` 保存关节角、帧时间、逐帧误差与模型/配置摘要，旁边 `.json` 为误差报告；

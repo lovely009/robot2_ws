@@ -1,0 +1,7 @@
+# 枚举动作库可用动作及当前模型缓存状态（/playback/list_actions）。
+string model               # 空串表示当前活跃模型
+---
+bool ok
+string model
+ActionInfo[] actions
+string error_message

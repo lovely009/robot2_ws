@@ -48,6 +48,30 @@ export function getJointLimits(state: any, model: string, joint: any): JointBoun
   return { lower: bounds.lower, upper: bounds.upper, error: '' };
 }
 
+export function getConfiguredJointLimits(state: any, model: string, joint: any): JointBounds {
+  const runtime = state.transmissionStatus?.data;
+  if (runtime?.model === model && Array.isArray(runtime.joint_names) && runtime.joint_names.includes(joint.name)) {
+    const configured = runtime.configured_joint_limits?.[joint.name];
+    if (configured && (['lower', 'upper'] as const).every(side => configured[side] === null || Number.isFinite(configured[side]))
+        && !(configured.lower !== null && configured.upper !== null && configured.lower >= configured.upper)) {
+      return { lower: configured.lower, upper: configured.upper, error: '' };
+    }
+  }
+  return getJointLimits(state, model, joint);
+}
+
+export function isJointLimitCustomized(state: any, model: string, name: string): boolean {
+  const runtime = state.transmissionStatus?.data;
+  return runtime?.model === model && Array.isArray(runtime.custom_joint_limit_names)
+    && runtime.custom_joint_limit_names.includes(name);
+}
+
+export function hasAnyCustomJointLimits(state: any, model: string): boolean {
+  const runtime = state.transmissionStatus?.data;
+  return runtime?.model === model && Array.isArray(runtime.custom_joint_limit_names)
+    && runtime.custom_joint_limit_names.length > 0;
+}
+
 export function saveJointLimits(model: string, joint: any, bounds: { lower: number | null; upper: number | null }, storage = globalThis.localStorage): void {
   if (!storage) throw new Error('浏览器本地存储不可用');
   let records: Record<string, any>;
@@ -63,18 +87,17 @@ export function jointLimitsParameter(state: any, model: string, change: { name: 
     throw new Error('主机关节模型未就绪');
   }
   if (!change || !runtime.joint_names.includes(change.name)) throw new Error('该关节未接入当前控制会话，不能提交限位');
-  if (runtime.dynamic_joint_names?.includes(change.name)) {
-    throw new Error('动态限位由模型和姿态计算，不能手动覆盖');
-  }
   if (!['lower', 'upper'].includes(change.side) || !Number.isFinite(change.value)) {
     throw new Error('关节软限位必须是有限数值');
   }
   const joint_limits: Record<string, { lower: number; upper: number }> = {};
   for (const name of runtime.joint_names) {
-    if (runtime.dynamic_joint_names?.includes(name)) continue;
+    const isDynamic = runtime.dynamic_joint_names?.includes(name) === true;
+    const hasConfigured = Boolean(runtime.configured_joint_limits?.[name]);
+    if (isDynamic && !hasConfigured && name !== change.name) continue;
     const joint = state.modelJoints?.find((j: any) => j.name === name);
     if (!joint) throw new Error(`关节 ${name} 的模型限位尚未加载`);
-    const bounds = getJointLimits(state, model, joint);
+    const bounds = getConfiguredJointLimits(state, model, joint);
     if (bounds.error) throw new Error(bounds.error);
     if (name === change.name) {
       bounds[change.side] = change.value;
@@ -89,6 +112,45 @@ export function jointLimitsParameter(state: any, model: string, change: { name: 
   return {
     name: 'joint_limits_json',
     value: { type: 4, string_value: JSON.stringify({ model, joint_limits }) },
+  };
+}
+
+export function resetJointLimitParameter(state: any, model: string, targetName: string) {
+  const runtime = state.transmissionStatus?.data;
+  if (runtime?.model !== model || !Array.isArray(runtime.joint_names)) {
+    throw new Error('主机关节模型未就绪');
+  }
+  if (!runtime.joint_names.includes(targetName)) {
+    throw new Error('该关节未接入当前控制会话，不能恢复默认限位');
+  }
+  const joint_limits: Record<string, { lower: number; upper: number }> = {};
+  for (const name of runtime.joint_names) {
+    if (name === targetName) continue;
+    const isDynamic = runtime.dynamic_joint_names?.includes(name) === true;
+    const hasConfigured = Boolean(runtime.configured_joint_limits?.[name]);
+    if (isDynamic && !hasConfigured) continue;
+    const joint = state.modelJoints?.find((j: any) => j.name === name);
+    if (!joint) throw new Error(`关节 ${name} 的模型限位尚未加载`);
+    const bounds = getConfiguredJointLimits(state, model, joint);
+    if (bounds.error) throw new Error(bounds.error);
+    if (bounds.lower !== null && bounds.upper !== null) {
+      joint_limits[name] = { lower: bounds.lower, upper: bounds.upper };
+    }
+  }
+  return {
+    name: 'joint_limits_json',
+    value: { type: 4, string_value: JSON.stringify({ model, joint_limits }) },
+  };
+}
+
+export function resetAllJointLimitsParameter(state: any, model: string) {
+  const runtime = state.transmissionStatus?.data;
+  if (runtime?.model !== model || !Array.isArray(runtime.joint_names)) {
+    throw new Error('主机关节模型未就绪');
+  }
+  return {
+    name: 'joint_limits_json',
+    value: { type: 4, string_value: JSON.stringify({ model, joint_limits: {} }) },
   };
 }
 
@@ -108,4 +170,24 @@ export function jointTargetLimitError(state: any, model: string, name: string, t
     return `${name} 目标超出关节软限位 [${bounds.lower}, ${bounds.upper}]`;
   }
   return '';
+}
+
+export function clampJointTarget(
+  state: any,
+  model: string,
+  name: string,
+  target: number,
+): { value: number; clamped: boolean; lower: number | null; upper: number | null; error: string } {
+  const joint = state.modelJoints?.find((j: any) => j.name === name);
+  if (!joint) return { value: target, clamped: false, lower: null, upper: null, error: '关节软限位尚未加载' };
+  const bounds = getJointLimits(state, model, joint);
+  if (bounds.error) return { value: target, clamped: false, lower: bounds.lower, upper: bounds.upper, error: bounds.error };
+  if (bounds.lower === null || bounds.upper === null) {
+    return { value: target, clamped: false, lower: null, upper: null, error: '请先设置该关节的左右软限位' };
+  }
+  if (!Number.isFinite(target)) {
+    return { value: target, clamped: false, lower: bounds.lower, upper: bounds.upper, error: '目标必须为有限值' };
+  }
+  const value = Math.min(bounds.upper, Math.max(bounds.lower, target));
+  return { value, clamped: value !== target, lower: bounds.lower, upper: bounds.upper, error: '' };
 }

@@ -172,7 +172,8 @@ def test_feedback_tick_runs_even_without_status_subscribers() -> None:
     node.feedback.reconcile = lambda *args, **kwargs: reconciled.append((args, kwargs))
     node._tick()
     assert reconciled == [(('',), {'agent_running': False,
-                                   'external_publishers': [], 'motor_ids': [], 'session_id': 0})]
+                                   'external_publishers': [], 'motor_ids': [], 'session_id': 0,
+                                   'faulted_motor_ids': []})]
 
 
 def test_feedback_model_parameter_rejects_paths_without_changing_units() -> None:
@@ -304,7 +305,7 @@ def test_unit_log_accepts_contract_units(unit: str) -> None:
     response = BenchManager._on_get_unit_log(node, _Request(), _Response())
 
     assert response.ok
-    assert ['journalctl', '--user', '-u', unit, '-n', '40',
+    assert ['journalctl', '--user', '-b', '-u', unit, '-n', '40',
             '--output=cat', '--no-pager'] in systemd.commands()
 
 
@@ -385,8 +386,10 @@ def test_configure_subscribes_to_real_control_status_without_creating_a_ros_grap
     node.create_service = lambda kind, name, callback: services.append(name)
     node.create_timer = lambda *args: object()
     assert node.on_configure(None) is TransitionCallbackReturn.SUCCESS
-    from can_bridge_msgs.msg import MotorSystemState
-    assert subscriptions == [(MotorSystemState, '/motor/state', node._feedback_inventory.observe, 10),
+    from firmware_msgs.msg import MotorSystemState, NeckServoState
+    from rclpy.qos import qos_profile_sensor_data
+    assert subscriptions == [(MotorSystemState, '/motor/state', node._on_motor_state, qos_profile_sensor_data),
+                             (NeckServoState, '/neck/state', node._on_neck_state, qos_profile_sensor_data),
                              (String, '/control/status', node._on_control_status, 10)]
     assert '/bench/start_gravity_feedforward' in services
     assert '/bench/stop_gravity_feedforward' in services
@@ -482,14 +485,20 @@ def test_tick_expires_pending_request_even_without_status_subscribers(models):
     assert node._gravity_client.pending[0].cancelled()
 
 
-def test_set_gain_requires_active_enabled_controller(models):
+def test_set_gain_allows_preset_when_disabled_and_requires_fresh_status(models):
     node = _shell(_all_absent(), models)
-    _observe(node, mode='manual', gravity_enabled=True)
+    _observe(node, mode='stopped', gravity_enabled=False)
     response = node._on_set_gravity_feedforward_gain(
         type('Request', (), {'effort_gain': 0.5})(), _Response())
-    assert not response.ok
-    assert 'not running' in _ff(response)['error']
-    assert not node._gravity_client.requests
+    assert response.ok and _ff(response)['pending'] == 'gain'
+    assert _values(node._gravity_client) == [{'effort_gain': 0.5}]
+
+    stale_node = _shell(_all_absent(), models)
+    stale_response = stale_node._on_set_gravity_feedforward_gain(
+        type('Request', (), {'effort_gain': 0.5})(), _Response())
+    assert not stale_response.ok
+    assert 'stale' in _ff(stale_response)['error']
+    assert not stale_node._gravity_client.requests
 
 
 def test_gain_changes_only_on_real_readback(models):
@@ -559,7 +568,7 @@ def test_feedback_ownership_excludes_only_one_managed_publisher(
             'Environment': 'BENCH_FEEDBACK_MODEL=arm BENCH_CONTROL_EXECUTION=ros2_control BENCH_CONTROL_MOTORS=1 BENCH_MCU_SESSION=100'}
     node = _shell(systemd)
     node._feedback_inventory.current = lambda: ([1], 100)
-    node.feedback._validate = lambda _: SimpleNamespace(actuator_ids={'m1':1}, groups=[SimpleNamespace(actuators=['m1'])])
+    node.feedback._validate = lambda _: SimpleNamespace(actuator_ids={'m1': 1}, groups=[SimpleNamespace(name='g1', actuators=['m1'])])
     node.agent.status = lambda: {'state': 'running'}
     node.get_parameter = lambda _name: SimpleNamespace(value='arm')
     node.get_publishers_info_by_topic = lambda _topic: [

@@ -12,10 +12,10 @@ from launch.actions import (
     RegisterEventHandler,
 )
 from launch.event_handlers import OnProcessStart
-from launch.conditions import LaunchConfigurationNotEquals
+from launch.conditions import IfCondition, LaunchConfigurationNotEquals
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import LifecycleNode
+from launch_ros.actions import LifecycleNode, Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.event_handlers import OnStateTransition
 from launch_ros.events.lifecycle import ChangeState
@@ -50,33 +50,60 @@ def generate_launch_description():
     )
     bench_matcher = matches_node_name('bench_manager')
 
+    control_arbiter = Node(
+        package='robot_bringup',
+        executable='control_arbiter',
+        name='control_arbiter',
+        output='screen',
+        parameters=[{
+            'lease_ttl_s': ParameterValue(LaunchConfiguration('lease_ttl_s'), value_type=float),
+            'pin': ParameterValue(LaunchConfiguration('pin'), value_type=str),
+            'require_pin_for_ros': ParameterValue(
+                LaunchConfiguration('require_pin_for_ros'), value_type=bool),
+        }],
+    )
+
+    action_player = Node(
+        package='robot_bringup',
+        executable='action_player',
+        name='action_player',
+        output='screen',
+        parameters=[{
+            'model_dir': LaunchConfiguration('model_dir'),
+            'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+        }],
+    )
+
     return LaunchDescription([
         DeclareLaunchArgument('model_dir', default_value=model_dir,
                               description='模型包根目录（含 models/）：臂视图几何与'
                                           '模型枚举的共同来源；可指向源码目录。'),
         DeclareLaunchArgument('auto_start_agent', default_value='true',
                               description='检测到唯一 STM32/串口控制板时默认自动启动 micro-ROS Agent。'),
-        DeclareLaunchArgument('rosbridge_port', default_value='9090',
-                              description='rosbridge WebSocket 端口。'),
+        DeclareLaunchArgument('start_web_host', default_value='true',
+                              description='是否同时启动 Web 工作台 BFF（false 可无头独立运行 ROS 侧控制与播放）。'),
         DeclareLaunchArgument('web_port', default_value='8080',
-                              description='静态页面 HTTP 端口。'),
-        DeclareLaunchArgument('firmware_model', default_value='',
-                              description='固件实测 TF 的模型；空值不启动。'),
-        DeclareLaunchArgument('backend', default_value='bff',
-                              description='Web backend: bff or legacy.'),
-        DeclareLaunchArgument('host', default_value='0.0.0.0',
-                              description='HTTP/WS listen host for bff_server.'),
+                              description='工作台 HTTP/WS 端口。'),
         DeclareLaunchArgument('pin', default_value='',
-                              description='Optional control lease PIN for bff_server.'),
+                              description='工作台控制租约可选 PIN（局域网开放时用于保护控制权获取与抢占）。'),
+        DeclareLaunchArgument('lease_ttl_s', default_value='10.0',
+                              description='控制权租约超时时间（秒）。'),
+        DeclareLaunchArgument('require_pin_for_ros', default_value='false',
+                              description='ROS 直调是否也必须提供 PIN（本机 LOCALHOST 默认免 PIN）。'),
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description='action_player 是否与仿真时钟同步。'),
+        DeclareLaunchArgument('firmware_model', default_value='',
+                              description='固件实测 TF 的模型；空值不启动，仿真时保持为空。'),
+
+        control_arbiter,
+        action_player,
 
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(web_launch),
+            condition=IfCondition(LaunchConfiguration('start_web_host')),
             launch_arguments={
                 'model_dir': LaunchConfiguration('model_dir'),
-                'rosbridge_port': LaunchConfiguration('rosbridge_port'),
                 'web_port': LaunchConfiguration('web_port'),
-                'backend': LaunchConfiguration('backend'),
-                'host': LaunchConfiguration('host'),
                 'pin': LaunchConfiguration('pin'),
                 'control_mode': 'bench',
             }.items(),

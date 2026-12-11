@@ -15,9 +15,9 @@
 
 #include <unistd.h>
 
-#include "can_bridge_msgs/msg/motor_command_array.hpp"
-#include "can_bridge_msgs/msg/motor_motion_state_array.hpp"
-#include "can_bridge_msgs/msg/motor_system_state.hpp"
+#include "firmware_msgs/msg/motor_command_array.hpp"
+#include "firmware_msgs/msg/motor_motion_state_array.hpp"
+#include "firmware_msgs/msg/motor_system_state.hpp"
 #include "motor_hardware_interface/micro_ros_system.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp/parameter_client.hpp"
@@ -25,9 +25,9 @@
 #include "std_msgs/msg/empty.hpp"
 
 namespace {
-using M = can_bridge_msgs::msg::MotorMotionStateArray;
-using C = can_bridge_msgs::msg::MotorSystemState;
-using Q = can_bridge_msgs::msg::MotorCommandArray;
+using M = firmware_msgs::msg::MotorMotionStateArray;
+using C = firmware_msgs::msg::MotorSystemState;
+using Q = firmware_msgs::msg::MotorCommandArray;
 using CallbackReturn = hardware_interface::CallbackReturn;
 using namespace std::chrono_literals;
 
@@ -69,7 +69,7 @@ protected:
     motion_pub_ = peer_->create_publisher<M>("/motor/motion",
       rclcpp::QoS(1).best_effort());
     control_pub_ = peer_->create_publisher<C>("/motor/state",
-      rclcpp::QoS(1).reliable());
+      rclcpp::QoS(1).best_effort());
     stop_pub_ = peer_->create_publisher<std_msgs::msg::Empty>("/control/stop",
       rclcpp::QoS(1).reliable());
     command_sub_ = peer_->create_subscription<Q>("/motor/command",
@@ -170,13 +170,13 @@ protected:
     for (const auto &[id, position, velocity, effort] :
          std::vector<std::tuple<uint16_t, float, float, float>>{
            {8, 0.2f, 0.3f, 0.4f}, {9, -0.2f, -0.3f, -0.4f}}) {
-      can_bridge_msgs::msg::MotorMotionStateTarget state;
+      firmware_msgs::msg::MotorMotionStateTarget state;
       state.motor_id = id;
       state.position = position;
       state.velocity = velocity;
       state.effort = effort;
       state.state_age_ms = age;
-      state.target_source = can_bridge_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
+      state.target_source = firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
       message.states.push_back(state);
     }
     return message;
@@ -189,7 +189,7 @@ protected:
   C control_message(
     uint64_t session = 1, bool armed = true, uint32_t age = 0, bool complete = true,
     bool motion_enabled = true,
-    uint8_t execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND,
+    uint8_t execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND,
     uint16_t last_failure_reason = 0) {
     C message;
     message.schema_version = C::SCHEMA_VERSION;
@@ -201,10 +201,10 @@ protected:
       if (!complete && id == 9) {
         continue;
       }
-      can_bridge_msgs::msg::MotorControlState state;
+      firmware_msgs::msg::MotorState state;
       state.motor_id = id;
       state.online = true;
-      state.control_lifecycle = can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE;
+      state.control_lifecycle = firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE;
       state.execution_state = execution_state;
       state.policy_enabled = armed;
       state.motion_enabled = motion_enabled;
@@ -213,7 +213,7 @@ protected:
       state.vendor_fault_code = 0;
       state.last_failure_reason = last_failure_reason;
       state.policy_generation = 1;
-      message.control_states.push_back(state);
+      message.motors.push_back(state);
     }
     return message;
   }
@@ -221,7 +221,7 @@ protected:
   void publish_control(
     uint64_t session = 1, bool armed = true, uint32_t age = 0, bool complete = true,
     bool motion_enabled = true,
-    uint8_t execution_state = can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND,
+    uint8_t execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND,
     uint16_t last_failure_reason = 0) {
     control_pub_->publish(control_message(session, armed, age, complete, motion_enabled,
                                           execution_state, last_failure_reason));
@@ -329,9 +329,9 @@ TEST_F(MicroRosSystemTest, PartialPolicyCommandsOnlyEnabledMotorInCoupledGroup) 
   activate(*system, false);
   start_writer(*system);
   auto control = control_message();
-  control.control_states[1].policy_enabled = false;
-  control.control_states[1].control_lifecycle =
-    can_bridge_msgs::msg::MotorControlState::LIFECYCLE_INACTIVE;
+  control.motors[1].policy_enabled = false;
+  control.motors[1].control_lifecycle =
+    firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
   control_pub_->publish(control);
   publish_motion();
   std::this_thread::sleep_for(5ms);
@@ -429,7 +429,7 @@ TEST_F(MicroRosSystemTest, HistoricalFailureDoesNotOverrideCurrentActivePermissi
   arm(*system);
   publish_motion();
   publish_control(1, true, 0, true, true,
-    can_bridge_msgs::msg::MotorControlState::EXECUTION_COMMAND, 9);
+    firmware_msgs::msg::MotorState::EXECUTION_COMMAND, 9);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
   ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
@@ -445,7 +445,7 @@ TEST_F(MicroRosSystemTest, UnarmedCurrentFaultCannotResumePendingCommand) {
   interfaces[0].set_value(0.8);
   publish_motion();
   auto fault = control_message(1, false);
-  fault.control_states[0].unified_fault_code = 1;
+  fault.motors[0].unified_fault_code = 1;
   control_pub_->publish(fault);
   std::this_thread::sleep_for(10ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
@@ -515,7 +515,7 @@ TEST_F(MicroRosSystemTest, ActivationRejectsPresentDeviceFault) {
   std::thread feedback([&] {
     while (!stop.load()) {
       auto control = control_message(1, false);
-      control.control_states[0].vendor_fault_code = 2;
+      control.motors[0].vendor_fault_code = 2;
       control_pub_->publish(control);
       publish_motion();
       std::this_thread::sleep_for(2ms);
@@ -535,17 +535,17 @@ TEST_F(MicroRosSystemTest, AggregatedFeedbackControlsOnlyConfiguredDevices) {
   std::thread feedback([&] {
     while (!stop.load()) {
       auto control = control_message();
-      can_bridge_msgs::msg::MotorControlState unrelated_control;
+      firmware_msgs::msg::MotorState unrelated_control;
       unrelated_control.motor_id = 10;
       unrelated_control.vendor_fault_code = 1;
-      control.control_states.push_back(unrelated_control);
+      control.motors.push_back(unrelated_control);
       control_pub_->publish(control);
       auto motion = motion_message();
-      can_bridge_msgs::msg::MotorMotionStateTarget unrelated_motion;
+      firmware_msgs::msg::MotorMotionStateTarget unrelated_motion;
       unrelated_motion.motor_id = 10;
       unrelated_motion.position = std::numeric_limits<float>::quiet_NaN();
       unrelated_motion.state_age_ms = std::numeric_limits<uint32_t>::max();
-      unrelated_motion.target_source = unrelated_motion.TARGET_SOURCE_TRAJECTORY;
+      unrelated_motion.target_source = 2;
       motion.states.push_back(unrelated_motion);
       motion_pub_->publish(motion);
       std::this_thread::sleep_for(2ms);
@@ -591,7 +591,7 @@ TEST_F(MicroRosSystemTest, ActivationCannotSucceedAfterRejectedStartupFrame) {
       publish_control(1, false);
       auto motion = motion_message();
       if (std::chrono::steady_clock::now() < healthy_at) {
-        motion.states[0].target_source = motion.states[0].TARGET_SOURCE_TRAJECTORY;
+        motion.states[0].target_source = 2;
       }
       motion_pub_->publish(motion);
       std::this_thread::sleep_for(2ms);
@@ -663,7 +663,7 @@ TEST_F(MicroRosSystemTest, MeasuredAgeIncludesQueuedSourceDelay) {
   activate(*system, false);
   start_writer(*system);
   std::this_thread::sleep_for(60ms);
-  auto motion = motion_message(70);
+  auto motion = motion_message(270);
   motion.header.stamp = ns_to_stamp(stamp() - 50000000ULL);
   motion_pub_->publish(motion);
   publish_control(1, false);
@@ -677,14 +677,14 @@ TEST_F(MicroRosSystemTest, QueuedMeasuredAgeContinuesAgingAfterReception) {
   activate(*system, false);
   start_writer(*system);
   std::this_thread::sleep_for(60ms);
-  auto motion = motion_message(40);
+  auto motion = motion_message(235);
   motion.header.stamp = ns_to_stamp(stamp() - 40000000ULL);
   motion_pub_->publish(motion);
   publish_control(1, false);
   std::this_thread::sleep_for(5ms);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
-  std::this_thread::sleep_for(30ms);
+  std::this_thread::sleep_for(40ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::ERROR);
 }
@@ -778,7 +778,7 @@ TEST_F(MicroRosSystemTest, EnablingAfterFirstTargetDoesNotRevokeAuthority) {
   for (int cycle = 0; cycle < 5; ++cycle) {
     publish_motion();
     publish_control(1, true, 0, true, false,
-                    can_bridge_msgs::msg::MotorControlState::EXECUTION_ENABLING);
+                    firmware_msgs::msg::MotorState::EXECUTION_ENABLING);
     std::this_thread::sleep_for(10ms);
     ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
               hardware_interface::return_type::OK);
@@ -797,7 +797,7 @@ TEST_F(MicroRosSystemTest, EnablingAfterFirstTargetDoesNotRevokeAuthority) {
 
   for (int cycle = 0; cycle < 5; ++cycle) {
     publish_control(1, true, 0, true, false,
-                    can_bridge_msgs::msg::MotorControlState::EXECUTION_ENABLING);
+                    firmware_msgs::msg::MotorState::EXECUTION_ENABLING);
     std::this_thread::sleep_for(10ms);
     EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
               hardware_interface::return_type::OK);
@@ -920,6 +920,40 @@ TEST_F(MicroRosSystemTest, AtomicPositionLimitsAllowOverrideAndKeepCommandValida
   reset[0].set_value(2.0); reset[2].set_value(2.0);
   EXPECT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::ERROR);
+}
+
+TEST_F(MicroRosSystemTest, PositionLimitsCanBeUpdatedWhenOnlyEffortClaimed) {
+  auto system = initialized(info());
+  activate(*system, false);
+  auto client = std::make_shared<rclcpp::AsyncParametersClient>(
+    peer_, "micro_ros_system_micro_ros_system_test");
+  ASSERT_TRUE(client->wait_for_service(500ms));
+  const auto pump = [&](auto &future) {
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (future.wait_for(0ms) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+      publish_motion(); publish_control(1, true);
+      EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+                hardware_interface::return_type::OK);
+      rclcpp::spin_some(peer_);
+      std::this_thread::sleep_for(2ms);
+    }
+    return future.wait_for(0ms) == std::future_status::ready;
+  };
+  ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
+            hardware_interface::return_type::OK);
+  auto set_future = client->set_parameters_atomically({
+    rclcpp::Parameter("position_limit_names", std::vector<std::string>{"pitch"}),
+    rclcpp::Parameter("position_limit_bounds", std::vector<double>{-0.4, 0.4})});
+  ASSERT_TRUE(pump(set_future));
+  EXPECT_TRUE(set_future.get().successful);
+  arm(*system);
+  auto reject_future = client->set_parameters_atomically({
+    rclcpp::Parameter("position_limit_names", std::vector<std::string>{"pitch"}),
+    rclcpp::Parameter("position_limit_bounds", std::vector<double>{-0.5, 0.5})});
+  ASSERT_TRUE(pump(reject_future));
+  EXPECT_FALSE(reject_future.get().successful);
+  stop_writer(*system);
 }
 
 TEST_F(MicroRosSystemTest, JointCommandOutsideUrdfBoundsStopsWholeSnapshot) {
@@ -1184,11 +1218,11 @@ TEST_F(MicroRosSystemTest, SessionChangeWhileActiveButUnarmedLatchesUntilReactiv
 
 TEST_F(MicroRosSystemTest, ExpiredMeasuredMotionLatchesAndDoesNotRecoverOnFreshInput) {
   auto system = initialized(info());
-  ASSERT_EQ(run_activation(*system, true, 90), CallbackReturn::SUCCESS);
+  ASSERT_EQ(run_activation(*system, true, 280), CallbackReturn::SUCCESS);
   start_writer(*system);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
-  std::this_thread::sleep_for(20ms);
+  std::this_thread::sleep_for(30ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::ERROR);
   publish_motion();
@@ -1307,6 +1341,8 @@ TEST_F(MicroRosSystemTest, MapsEffortAndClearsItAcrossControllerSwitches) {
   ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
             hardware_interface::return_type::OK);
   EXPECT_DOUBLE_EQ(interfaces[2].get_value(), 0.0);
+  ASSERT_EQ(system->perform_command_mode_switch({}, effort_interfaces()),
+            hardware_interface::return_type::OK);
   stop_writer(*system);
   interfaces[2].set_value(1.0);
   ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
@@ -1359,13 +1395,13 @@ TEST_F(MicroRosSystemTest, NonlinearMotionExpiryBetweenFreshReadAndWriteRejectsR
   ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(),{}),hardware_interface::return_type::OK);
   auto interfaces=system->export_command_interfaces();
   interfaces[2].set_value(.8); interfaces[5].set_value(-.6);
-  publish_motion(); publish_control(1,true);
+  publish_motion(220); publish_control(1,true);
   ASSERT_EQ(system->read(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::OK);
   ASSERT_EQ(system->write(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::OK);
   ASSERT_TRUE(spin_until_target_count(2));
   commands_.clear();
-  // 运动反馈 100 ms 到期，控制授权 300 ms 仍新鲜；刻意不再调用 read。
-  std::this_thread::sleep_for(120ms);
+  // 运动反馈 300 ms 到期（初始 age=220 ms），控制授权 300 ms 仍新鲜；刻意不再调用 read。
+  std::this_thread::sleep_for(100ms);
   EXPECT_EQ(system->write(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::ERROR);
   ASSERT_TRUE(spin_until_target_count(0));
   for(const auto &command:commands_) EXPECT_TRUE(command.targets.empty());
@@ -1388,17 +1424,60 @@ TEST_F(MicroRosSystemTest, NonlinearMissingOrStaleFeedbackStopsWholeSnapshot) {
   }
 }
 
-TEST_F(MicroRosSystemTest, EffortOnlyNeverDrivesAndManualSwitchDropsOldTorque) {
+TEST_F(MicroRosSystemTest, EffortOnlyDrivesWithMeasuredPoseAndManualSwitchDropsOldTorque) {
   auto system = initialized(effort_info());
   activate(*system, true);
   ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
             hardware_interface::return_type::OK);
   auto interfaces = system->export_command_interfaces();
-  interfaces[2].set_value(1.0);
+  interfaces[2].set_value(0.8);
+  interfaces[5].set_value(-0.6);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(1);
+  ASSERT_EQ(commands_.size(), 1U);
+  ASSERT_EQ(commands_.back().targets.size(), 2U);
+  const auto model = robot_transmission::Model::load((root_ / "driver.yaml").string());
+  const auto measured = model.actuator_to_joint({
+    {"a", robot_transmission::Axis(double(0.2f))},
+    {"b", robot_transmission::Axis(double(-0.2f))}});
+  const auto expected = model.joint_to_actuator({
+    {"pitch", robot_transmission::Axis(measured.at("pitch").position, 0.0, 0.8)},
+    {"yaw", robot_transmission::Axis(measured.at("yaw").position, 0.0, -0.6)}});
+  for (const auto &target : commands_.back().targets) {
+    const auto &axis = expected.at(target.motor_id == 8 ? "a" : "b");
+    EXPECT_NEAR(target.position, axis.position, 1e-6);
+    EXPECT_NEAR(target.velocity, 0.0, 1e-6);
+    EXPECT_NEAR(target.effort, axis.effort, 1e-6);
+  }
+  // Effort-only mode tracks measured pose even if a joint rests slightly outside host position limits.
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 2.5f;
+    motion.states[1].position = -2.5f;
+    motion_pub_->publish(motion);
+  }
+  publish_control(1, true);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(2);
+  ASSERT_EQ(commands_.back().targets.size(), 2U);
+
+  ASSERT_EQ(system->perform_command_mode_switch({}, effort_interfaces()),
+            hardware_interface::return_type::OK);
   ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
   ASSERT_TRUE(spin_until_target_count(0));
+
+  publish_motion();
+  publish_control(1, true);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
   start_writer(*system);
+  ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
+            hardware_interface::return_type::OK);
   interfaces[2].set_value(1.0);
   auto pve = all_command_interfaces();
   const auto effort = effort_interfaces();
@@ -1458,7 +1537,7 @@ TEST_F(MicroRosSystemTest, StopTopicParksClaimedControllersUntilFullRestartAndNe
             hardware_interface::return_type::OK);
   expect_snapshot(*system, 0);
   stop_writer(*system);
-  ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), effort_interfaces()),
+  ASSERT_EQ(system->perform_command_mode_switch({}, effort_interfaces()),
             hardware_interface::return_type::OK);
   expect_snapshot(*system, 0);
 
@@ -1523,12 +1602,280 @@ TEST_F(MicroRosSystemTest, TransientSoftStopWhileActiveDoesNotLatchError) {
             hardware_interface::return_type::OK);
   publish_motion();
   publish_control(1, true, 1,
-                  can_bridge_msgs::msg::MotorControlState::LIFECYCLE_ACTIVE,
-                  can_bridge_msgs::msg::MotorControlState::EXECUTION_SOFT_STOP);
+                  firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE,
+                  firmware_msgs::msg::MotorState::EXECUTION_SOFT_STOP);
   std::this_thread::sleep_for(10ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
   EXPECT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  system->on_deactivate(rclcpp_lifecycle::State());
+}
+
+TEST_F(MicroRosSystemTest, EffortOnlyHoldsCoupledGroupPositionWhileDisabledTracksMeasured) {
+  auto system = initialized(effort_info());
+  activate(*system, true);
+  ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
+            hardware_interface::return_type::OK);
+  auto interfaces = system->export_command_interfaces();
+  interfaces[2].set_value(0.2);
+  interfaces[5].set_value(-0.1);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(1);
+  const auto latched_targets = commands_.back().targets;
+  ASSERT_EQ(latched_targets.size(), 2U);
+
+  // Coupled group stays enabled: measured drift must not overwrite latched position targets.
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.6f;
+    motion.states[1].position = -0.6f;
+    motion_pub_->publish(motion);
+  }
+  publish_control(1, true);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_FLOAT_EQ(commands_.back().targets[i].position, latched_targets[i].position);
+  }
+
+  // If motor 8 is disabled (policy_enabled=false), coupled hold tracks measured pose so re-enabling won't jump.
+  {
+    firmware_msgs::msg::MotorSystemState control;
+    control.header.stamp = ns_to_stamp(stamp());
+    control.schema_version = firmware_msgs::msg::MotorSystemState::SCHEMA_VERSION;
+    control.session_id = 1;
+    control.sequence = ++control_seq_;
+    control.clock_valid = true;
+    for (const uint16_t id : {8, 9}) {
+      firmware_msgs::msg::MotorState s;
+      s.motor_id = id;
+      s.online = true;
+      s.policy_enabled = (id == 9);
+      s.control_lifecycle = id == 9
+        ? firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE
+        : firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
+      s.execution_state = firmware_msgs::msg::MotorState::EXECUTION_IDLE;
+      control.motors.push_back(s);
+    }
+    control_pub_->publish(control);
+  }
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.5f;
+    motion.states[1].position = -0.5f;
+    motion_pub_->publish(motion);
+  }
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(3);
+  ASSERT_EQ(commands_.back().targets.size(), 1U);
+  EXPECT_FLOAT_EQ(commands_.back().targets[0].position, -0.5f);
+
+  // Re-enabling both motors latches the updated 0.5 / -0.5 pose without jumping back to 0.2 / -0.2.
+  publish_control(1, true);
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.55f;
+    motion.states[1].position = -0.55f;
+    motion_pub_->publish(motion);
+  }
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(4);
+  ASSERT_EQ(commands_.back().targets.size(), 2U);
+  EXPECT_FLOAT_EQ(commands_.back().targets[0].position, 0.5f);
+  EXPECT_FLOAT_EQ(commands_.back().targets[1].position, -0.5f);
+  system->on_deactivate(rclcpp_lifecycle::State());
+}
+
+TEST_F(MicroRosSystemTest, EffortOnlyHoldsGravityExcludedDirectMotorWhileEnabled) {
+  std::filesystem::remove(root_ / "transmissions.yaml");
+  std::ofstream(root_ / "driver.yaml") <<
+    "motor_hardware:\n"
+    "  gravity_excluded_motor_ids: [8]\n"
+    "  motors:\n"
+    "    a: {id: 8, joint: yaw}\n"
+    "    b: {id: 9, joint: pitch}\n";
+  auto system = initialized(effort_info());
+  activate(*system, true);
+  ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(), {}),
+            hardware_interface::return_type::OK);
+  auto interfaces = system->export_command_interfaces();
+  interfaces[2].set_value(0.25);
+  interfaces[5].set_value(-0.15);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(1);
+  const auto latched_targets = commands_.back().targets;
+  ASSERT_EQ(latched_targets.size(), 2U);
+
+  // Motor 8 (excluded) holds latched position while motor 9 (compensated) tracks measured drift.
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.6f;
+    motion.states[1].position = -0.6f;
+    motion_pub_->publish(motion);
+  }
+  publish_control(1, true);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(2);
+  ASSERT_EQ(commands_.back().targets.size(), 2U);
+  EXPECT_FLOAT_EQ(commands_.back().targets[0].position, latched_targets[0].position);
+  EXPECT_FLOAT_EQ(commands_.back().targets[1].position, -0.6f);
+
+  // When motor 8 is disabled (policy_enabled=false), it tracks measured pose so re-enabling won't jump.
+  {
+    firmware_msgs::msg::MotorSystemState control;
+    control.header.stamp = ns_to_stamp(stamp());
+    control.schema_version = firmware_msgs::msg::MotorSystemState::SCHEMA_VERSION;
+    control.session_id = 1;
+    control.sequence = ++control_seq_;
+    control.clock_valid = true;
+    for (const uint16_t id : {8, 9}) {
+      firmware_msgs::msg::MotorState s;
+      s.motor_id = id;
+      s.online = true;
+      s.policy_enabled = (id == 9);
+      s.control_lifecycle = id == 9
+        ? firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_ACTIVE
+        : firmware_msgs::msg::MotorState::CONTROL_LIFECYCLE_INACTIVE;
+      s.execution_state = firmware_msgs::msg::MotorState::EXECUTION_COMMAND;
+      s.motion_enabled = true;
+      s.state_age_ms = 0;
+      s.policy_generation = 1;
+      control.motors.push_back(s);
+    }
+    control_pub_->publish(control);
+  }
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.5f;
+    motion.states[1].position = -0.5f;
+    motion_pub_->publish(motion);
+  }
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(3);
+  ASSERT_EQ(commands_.back().targets.size(), 1U);
+  EXPECT_FLOAT_EQ(commands_.back().targets[0].position, -0.5f);
+
+  publish_control(1, true);
+  {
+    auto motion = motion_message();
+    motion.states[0].position = 0.55f;
+    motion.states[1].position = -0.55f;
+    motion_pub_->publish(motion);
+  }
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  ASSERT_EQ(system->write(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  spin_until_command(4);
+  ASSERT_EQ(commands_.back().targets.size(), 2U);
+  EXPECT_FLOAT_EQ(commands_.back().targets[0].position, 0.5f);
+  EXPECT_FLOAT_EQ(commands_.back().targets[1].position, -0.55f);
+  system->on_deactivate(rclcpp_lifecycle::State());
+}
+
+TEST_F(MicroRosSystemTest, IdleUnsolvableCoupledGroupPreservesOtherJointsAndGatesWriter) {
+  std::filesystem::copy_file(
+    std::filesystem::path(__FILE__).parent_path() / "fixtures/spatial_transmissions.yaml",
+    root_ / "transmissions.yaml",
+    std::filesystem::copy_options::overwrite_existing);
+  std::ofstream(root_ / "driver.yaml") <<
+    "motor_hardware:\n"
+    "  transmissions_file: transmissions.yaml\n"
+    "  motors:\n"
+    "    a: {id: 8, joint: legacy_a}\n"
+    "    b: {id: 9, joint: legacy_b}\n"
+    "    c: {id: 1, joint: direct_yaw}\n";
+  auto hw_info = info({"pitch", "yaw", "direct_yaw"});
+  auto system = initialized(hw_info);
+  auto states = system->export_state_interfaces();
+  auto state_of = [&](const std::string &name) {
+    for (const auto &s : states) {
+      if (s.get_name() == name) return s.get_value();
+    }
+    ADD_FAILURE() << "missing state interface " << name;
+    return std::numeric_limits<double>::quiet_NaN();
+  };
+
+  auto publish_3 = [&](float b_pos, float c_pos) {
+    M msg;
+    msg.header.stamp = ns_to_stamp(stamp());
+    msg.seq = ++motion_seq_;
+    for (const auto &[id, pos] : std::vector<std::pair<uint16_t, float>>{{8, 0.0f}, {9, b_pos}, {1, c_pos}}) {
+      firmware_msgs::msg::MotorMotionStateTarget st;
+      st.motor_id = id;
+      st.position = pos;
+      st.velocity = 0.0f;
+      st.effort = 0.0f;
+      st.state_age_ms = 0U;
+      st.target_source = firmware_msgs::msg::MotorMotionStateTarget::TARGET_SOURCE_SNAPSHOT;
+      msg.states.push_back(st);
+    }
+    motion_pub_->publish(msg);
+  };
+
+  auto publish_ctrl_3 = [&]() {
+    auto ctrl = control_message(1, false);
+    auto extra = ctrl.motors.front();
+    extra.motor_id = 1;
+    ctrl.motors.push_back(extra);
+    control_pub_->publish(ctrl);
+  };
+
+  std::atomic<bool> stop{false};
+  std::thread pub([&] {
+    while (!stop.load()) {
+      publish_ctrl_3();
+      publish_3(-2.5f, 0.4f);
+      std::this_thread::sleep_for(5ms);
+    }
+  });
+  const auto act_res = system->on_activate(rclcpp_lifecycle::State());
+  stop.store(true);
+  pub.join();
+  ASSERT_EQ(act_res, CallbackReturn::SUCCESS);
+
+  publish_ctrl_3();
+  publish_3(-2.5f, 0.4f);
+  std::this_thread::sleep_for(5ms);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  EXPECT_NEAR(state_of("direct_yaw/position"), 0.4, 1e-5);
+  EXPECT_TRUE(std::isnan(state_of("yaw/position")));
+  EXPECT_TRUE(std::isnan(state_of("pitch/position")));
+
+  const std::vector<std::string> all_cmd{
+    "pitch/position", "pitch/velocity", "yaw/position", "yaw/velocity",
+    "direct_yaw/position", "direct_yaw/velocity"};
+  EXPECT_EQ(system->perform_command_mode_switch(all_cmd, {}),
+            hardware_interface::return_type::ERROR);
+
+  publish_ctrl_3();
+  publish_3(0.0f, 0.45f);
+  std::this_thread::sleep_for(5ms);
+  ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
+            hardware_interface::return_type::OK);
+  EXPECT_NEAR(state_of("direct_yaw/position"), 0.45, 1e-5);
+  EXPECT_NEAR(state_of("yaw/position"), 0.0, 1e-5);
+  EXPECT_NEAR(state_of("pitch/position"), 0.0, 1e-5);
+  EXPECT_EQ(system->perform_command_mode_switch(all_cmd, {}),
             hardware_interface::return_type::OK);
   system->on_deactivate(rclcpp_lifecycle::State());
 }

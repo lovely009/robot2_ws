@@ -56,7 +56,7 @@ def test_retired_shell_assets_are_absent_from_install() -> None:
     from ament_index_python.packages import get_package_share_directory
 
     installed = Path(get_package_share_directory('web_host')) / 'web'
-    for relative in ('panel_templates.html', 'index.html', 'js/main.js', 'js/core/router.js',
+    for relative in ('panel_templates.html', 'index.html', 'roslib.min.js', 'js/main.js', 'js/core/router.js',
                      'css/shell.css', 'css/tokens.css', 'css/panels.css',
                      'js/panels/policy.js', 'js/panels/command.js', 'js/panels/feedforward.js',
                      'js/panels/sim.js', 'js/panels/deviceParams.js',

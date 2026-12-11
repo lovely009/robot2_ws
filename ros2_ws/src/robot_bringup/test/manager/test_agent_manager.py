@@ -139,6 +139,46 @@ def test_status_recovers_the_device_from_the_unit_after_a_restart(monkeypatch):
     assert status['auto_started'] is True
 
 
+def test_reconcile_device_stops_agent_after_serial_port_disappears(monkeypatch):
+    """USB 串口物理拔出后，micro_ros_agent 不会自退；连续 2 次巡检确认消失后应自动停止。"""
+    ports = [PORT]
+    systemd = FakeSystemd({UNIT_AGENT: {
+        'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+        'Environment': f'{DEVICE_ENV}={PORT} {AUTO_STARTED_ENV}=1'}})
+    monkeypatch.setattr(os, 'access', lambda _path, _mode: True)
+    agent = AgentProcessManager(
+        port_provider=lambda: [{'path': p, 'label': os.path.basename(p)} for p in ports],
+        systemd=SystemdUnits(runner=systemd))
+
+    assert agent.reconcile_device() == ''
+    ports.clear()
+    # 第 1 次缺失仅消抖，不立即误杀
+    assert agent.reconcile_device() == ''
+    assert ['systemctl', '--user', 'stop', UNIT_AGENT] not in systemd.commands()
+    # 第 2 次持续缺失：停止残留 unit
+    assert agent.reconcile_device() == PORT
+    assert ['systemctl', '--user', 'stop', UNIT_AGENT] in systemd.commands()
+
+
+def test_reconcile_device_resets_counter_when_port_recovers(monkeypatch):
+    ports = [PORT]
+    systemd = FakeSystemd({UNIT_AGENT: {
+        'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+        'Environment': f'{DEVICE_ENV}={PORT}'}})
+    monkeypatch.setattr(os, 'access', lambda _path, _mode: True)
+    agent = AgentProcessManager(
+        port_provider=lambda: [{'path': p, 'label': os.path.basename(p)} for p in ports],
+        systemd=SystemdUnits(runner=systemd))
+
+    ports.clear()
+    assert agent.reconcile_device() == ''
+    ports.append(PORT)
+    assert agent.reconcile_device() == ''
+    ports.clear()
+    assert agent.reconcile_device() == ''
+    assert ['systemctl', '--user', 'stop', UNIT_AGENT] not in systemd.commands()
+
+
 def test_failed_unit_reports_the_exit_code(monkeypatch):
     systemd = FakeSystemd({UNIT_AGENT: {
         'LoadState': 'loaded', 'ActiveState': 'failed',

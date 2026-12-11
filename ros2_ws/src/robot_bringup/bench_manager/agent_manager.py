@@ -61,6 +61,7 @@ class AgentProcessManager:
         self._port_provider = port_provider
         self._systemd = systemd or SystemdUnits()
         self._proc_root = proc_root
+        self._missing_device_ticks = 0
 
     def _holders(self, path):
         """扫描 `/proc/<pid>/fd`，返回占用设备的进程。
@@ -123,9 +124,34 @@ class AgentProcessManager:
             ['ros2', 'run', 'micro_ros_agent', 'micro_ros_agent',
              'serial', '--dev', device],
             auto=auto, session_env={DEVICE_ENV: device})
+        self._missing_device_ticks = 0
         return self._status()
+
+    def reconcile_device(self, missing_threshold=2):
+        """当 Agent 正在运行但对应 USB 串口已物理消失时，消抖后自动停止残留 Agent。
+
+        micro_ros_agent 串口断开后不会自行退出，若不回收会导致顶栏持续报「进程运行中」。
+        """
+        status = self._status()
+        device = status['device']
+        if status['state'] != 'running' or not device:
+            self._missing_device_ticks = 0
+            return ''
+
+        available = {item['path'] for item in self._port_provider()}
+        if device in available:
+            self._missing_device_ticks = 0
+            return ''
+
+        self._missing_device_ticks += 1
+        if self._missing_device_ticks < missing_threshold:
+            return ''
+        self._missing_device_ticks = 0
+        self.stop()
+        return device
 
     def stop(self):
         """停止 Agent unit；未运行时无操作。"""
+        self._missing_device_ticks = 0
         self._systemd.stop(UNIT_AGENT)
         return self._status()

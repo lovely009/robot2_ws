@@ -19,7 +19,7 @@ private:
   using V = std::array<double,3>;
   using Pair = std::array<double,2>;
   using Matrix = std::array<Pair,2>;
-  struct Rod { V origin, axis, ball, platform; double length, sign, lower, upper; };
+  struct Rod { V origin, axis, ball, platform; double length, sign; };
   std::array<Rod,2> rods_;
   std::array<V,2> origins_, axes_;
   Pair signs_;

@@ -41,6 +41,11 @@ class CoupledLimits:
     @classmethod
     def _group_bounds(cls, group, limits, targets, *, sweep_from=None):
         joints, lower, step, mask = group
+        for joint in joints:
+            if not math.isfinite(targets[joint]):
+                raise ValueError(f"{joint} 目标位置无效: {targets[joint]}")
+            if sweep_from is not None and not math.isfinite(sweep_from[joint]):
+                raise ValueError(f"{joint} 起始位置无效: {sweep_from[joint]}")
         indices = cls.grid_indices(joints, lower, step, targets)
         swept = indices if sweep_from is None else cls.grid_indices(joints, lower, step, sweep_from)
         bounds = {}
@@ -48,14 +53,21 @@ class CoupledLimits:
             rows = mask if axis == 0 else mask.T
             other_low = min(indices[1 - axis][0], swept[1 - axis][0])
             other_high = max(indices[1 - axis][1], swept[1 - axis][1])
+            if not (0 <= other_low <= other_high < rows.shape[1]):
+                raise ValueError(f"{joint} 耦合目标超出可动网格范围")
             valid = rows[:, other_low:other_high + 1].all(axis=1)
             left, right = indices[axis]
+            if not (0 <= left <= right < len(valid)):
+                raise ValueError(f"{joint} 耦合目标超出可动网格范围")
             blocked_left = np.flatnonzero(~valid[:left])
             blocked_right = np.flatnonzero(~valid[right + 1:])
             start = int(blocked_left[-1] + 1) if len(blocked_left) else 0
             end = int(right + blocked_right[0]) if len(blocked_right) else len(valid) - 1
-            bounds[joint] = (max(limits[joint][0], float(lower[axis] + start * step)),
-                             min(limits[joint][1], float(lower[axis] + end * step)))
+            lo = max(limits[joint][0], float(lower[axis] + start * step))
+            hi = min(limits[joint][1], float(lower[axis] + end * step))
+            if lo > hi:
+                raise ValueError(f"{joint} 当前姿态下耦合范围与用户软限位无交集，已锁定")
+            bounds[joint] = (lo, hi)
         return bounds
 
     def active_limits(self, limits, targets, *, groups=None):
@@ -64,15 +76,18 @@ class CoupledLimits:
             bounds.update(self._group_bounds(self.groups[name], limits, targets))
         return bounds
 
-    def project_step(self, limits, previous, requested, max_step):
+    def project_step(self, limits, previous, requested, max_step, *, groups=None):
         """Keep the full frame-to-frame rectangle inside the coupled workspace."""
         result = dict(requested)
-        for group in self.groups.values():
+        for name in (self.groups if groups is None else groups):
+            group = self.groups[name]
             joints = group[0]
             candidates = []
             for order in (joints, joints[::-1]):
                 trial = dict(previous)
                 for joint in order:
+                    if not math.isfinite(requested[joint]):
+                        raise ValueError(f"{joint} 目标位置无效: {requested[joint]}")
                     lower, upper = self._group_bounds(
                         group, limits, trial, sweep_from=previous)[joint]
                     lower = max(lower, previous[joint] - max_step[joint])
@@ -82,5 +97,5 @@ class CoupledLimits:
             selected = min(candidates, key=lambda candidate: sum(
                 (candidate[joint] - requested[joint])**2 for joint in joints))
             result.update({joint: selected[joint] for joint in joints})
-        self.validate(result)
+        self.validate(result, groups=groups)
         return result

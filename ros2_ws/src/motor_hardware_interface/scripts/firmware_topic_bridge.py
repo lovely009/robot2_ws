@@ -24,7 +24,7 @@ def main():  # pragma: no cover - 需要 ROS 环境
                            QoSDurabilityPolicy)
     from sensor_msgs.msg import JointState
     from std_msgs.msg import String
-    from can_bridge_msgs.msg import MotorMotionStateArray, MotorSystemState
+    from firmware_msgs.msg import MotorMotionStateArray, MotorSystemState
 
     def stream_qos():
         """best-effort depth 1：与固件运动状态流 QoS 对齐。"""
@@ -75,7 +75,7 @@ def main():  # pragma: no cover - 需要 ROS 环境
             self.status_pub = self.create_publisher(String, '/robot_transmission/status', status_qos)
             self.create_timer(1., self.publish_status)
             self.create_subscription(MotorSystemState, '/motor/state',
-                                     self.on_system_state, 10)
+                                     self.on_system_state, stream_qos())
 
             self.js_pub = self.create_publisher(
                 JointState, self.get_parameter('joint_state_topic').value, 10)
@@ -121,7 +121,7 @@ def main():  # pragma: no cover - 需要 ROS 环境
 
         def on_system_state(self, msg):
             self.control_states.update(msg.schema_version, msg.session_id,
-                                       msg.sequence, msg.control_states, time.monotonic())
+                                       msg.sequence, msg.motors, time.monotonic())
         def on_motion_states(self, msg):
             monotonic_now = time.monotonic()
             states = [{'motor_id': s.motor_id, 'position': s.position,

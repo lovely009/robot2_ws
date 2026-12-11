@@ -1,8 +1,6 @@
 """全分辨率动作轨迹接口；只导出转换结果的数值，不创建 ROS 数据。"""
 
 import io
-import json
-from urllib.parse import urlsplit
 
 _MAX_DURATION_MILLISECONDS = 2 ** 32
 
@@ -31,29 +29,3 @@ def _load_trajectory(raw):
         raise ValueError('轨迹总时长超过 ROS duration 毫秒表示范围')
     return {'joint_names': names, 'positions': positions.tolist(),
             'frame_time': float(frame_time)}
-
-
-def handle_motion_playback(handler, jobs):
-    """Mount GET /api/motion/jobs/<id>/trajectory for completed jobs."""
-    parts = urlsplit(handler.path).path.strip('/').split('/')
-    if handler.command != 'GET' or len(parts) != 5 or parts[:3] != ['api', 'motion', 'jobs'] \
-            or parts[4] != 'trajectory':
-        return False
-
-    def send(status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        handler.send_response(status)
-        handler.send_header('Content-Type', 'application/json; charset=utf-8')
-        handler.send_header('Content-Length', str(len(body)))
-        handler.send_header('Cache-Control', 'no-store')
-        handler.end_headers()
-        handler.wfile.write(body)
-
-    try:
-        raw = jobs.result(parts[3], 'motion.npz')
-        send(200, _load_trajectory(raw))
-    except FileNotFoundError as exc:
-        send(404, {'error': str(exc)})
-    except Exception as exc:
-        send(400, {'error': str(exc)})
-    return True

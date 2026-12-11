@@ -159,16 +159,20 @@ class _Robot:
         return q
 
 
-def analyze(urdf, clip, *, up_axis='y_up', scale=.01):
-    robot = _Robot(urdf)
+def analyze(urdf, clip, *, up_axis='y_up', scale=.01, robot=None):
+    robot = _Robot(urdf) if robot is None else robot
     sources = [j.name for j in clip.joints if not j.is_end]
+    source_norm = [(s, _normalized(s)) for s in sources]
+    source_role = [(s, r) for s in sources if (r := _role(s)) is not None]
     targets = []
     for name in robot.names:
         if robot.spec[name].find('mimic') is not None:
             continue
         target = robot.spec[name].find('child').get('link')
-        exact = [s for s in sources if _normalized(s) in (_normalized(target), _normalized(name))]
-        semantic = [s for s in sources if _role(s) is not None and _role(s) in (_role(target), _role(name))]
+        target_norms = (_normalized(target), _normalized(name))
+        exact = [s for s, norm in source_norm if norm in target_norms]
+        target_roles = (_role(target), _role(name))
+        semantic = [s for s, role in source_role if role in target_roles]
         matches = exact or semantic
         targets.append({'target': target, 'source': matches[0] if len(matches) == 1 else '',
                         'confidence': 'name' if len(exact) == 1 else 'semantic' if len(matches) == 1 else 'unknown',
@@ -192,7 +196,7 @@ def analyze(urdf, clip, *, up_axis='y_up', scale=.01):
 
 class GenericRetargeter:
     def __init__(self, urdf, mapping, clip, *, up_axis='y_up', scale=.01, position_filter=None,
-                 match_directions=False):
+                 match_directions=False, reference_pose=None):
         self.robot = _Robot(urdf)
         self.model, self.data, self.names = self.robot.model, self.robot.data, self.robot.names
         self.clip, self.up_axis, self.scale = clip, up_axis, scale
@@ -221,7 +225,13 @@ class GenericRetargeter:
             raise ValueError('限位策略无效')
         self.mechanical_limits_enforced = not any(self.robot.missing)
         self.lower, self.upper, self.velocity = self.robot.bounds()
-        self.reference = np.clip(np.zeros(len(self.robot.independent)), self.lower, self.upper)
+        ref_raw = np.zeros(len(self.robot.independent), dtype=float)
+        if isinstance(reference_pose, dict):
+            for idx, jname in enumerate(self.robot.independent):
+                val = reference_pose.get(jname)
+                if val is not None and np.isfinite(float(val)):
+                    ref_raw[idx] = float(val)
+        self.reference = np.clip(ref_raw, self.lower, self.upper)
         self.targets, covered, used = [], set(), set()
         entries = mapping.get('targets')
         if not isinstance(entries, list) or len(entries) > len(self.robot.links):

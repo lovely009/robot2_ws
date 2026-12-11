@@ -42,7 +42,7 @@ def generate_launch_description():
     package = Path(get_package_share_directory('bvh_broadcaster'))
     urdf = PathJoinSubstitution([
         FindPackageShare('robot_description'),
-        'models', 'half_body_robot', 'urdf', 'half_body_robot.urdf',
+        'models', 'robot2', 'urdf', 'robot2.urdf',
     ])
     return LaunchDescription([
         DeclareLaunchArgument('motion_file', description='Validated retarget .npz file'),

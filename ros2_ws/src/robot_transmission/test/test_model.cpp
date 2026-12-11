@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -140,4 +141,108 @@ TEST_F(ModelTest, LinearEffortRemainsBackwardCompatible) {
   EXPECT_EQ(a.size(),2U);
   auto j=m.actuator_effort_to_joint(a);
   EXPECT_NEAR(j.at("yaw"),2,1e-12); EXPECT_NEAR(j.at("pitch"),4,1e-12);
+}
+TEST_F(ModelTest, ParallelLinkageRoundTripsOutsideCadBoundsWhileRejectingUnreachable) {
+  std::ofstream(root / "driver.yaml") <<
+    "motor_hardware:\n"
+    "  motors:\n"
+    "    motor_16: {id: 16}\n"
+    "    motor_15: {id: 15}\n";
+  std::ofstream(root / "transmissions.yaml") <<
+    "transmissions:\n"
+    "  right_shoulder:\n"
+    "    plugin: robot_transmission/ParallelLinkageTransmission\n"
+    "    actuators: [motor_16, motor_15]\n"
+    "    joints: [right_scapula_yaw, right_scapula_roll]\n"
+    "    actuator_reduction: [1, 1]\n"
+    "    joint_reduction: [1, 1]\n"
+    "    joint_offset: [0, 0]\n"
+    "    parameters:\n"
+    "      direct_first: '1'\n"
+    "      joint1_origin: -0.023734028881999505 -0.059000255270200128 1.3143895908260037\n"
+    "      joint1_axis: -2.7755575615628909e-16 1.4000000048142169e-08 1\n"
+    "      joint2_origin: 0.0090659711280004981 -0.064000254920400124 1.3346895908960037\n"
+    "      joint2_axis: 1 1.9999999434361371e-09 0\n"
+    "      motor1_bounds: -1.6708 1.09484\n"
+    "      motor2_bounds: -0.172701 1.42885\n"
+    "      motor2_origin: 8.3970588694054493e-05 -0.094347034973365093 1.2321895223208585\n"
+    "      motor2_axis: -0.036840638118567713 0.9993211532750671 -8.1650508861302458e-08\n"
+    "      motor2_ball: -0.016711141758002621 -0.09496619883207133 1.2213479093180892\n"
+    "      motor2_platform: -0.024234191704674689 -0.097662668081289539 1.3279546561072775\n"
+    "      motor2_length: '0.10690587302803434'\n";
+  auto m = rt::Model::load((root / "driver.yaml").string());
+  auto j = m.actuator_to_joint({
+    {"motor_16", rt::Axis(0.7277, 0.1, 0.2)},
+    {"motor_15", rt::Axis(-0.3113, -0.2, 0.3)},
+  });
+  EXPECT_NEAR(j.at("right_scapula_yaw").position, 0.7277, 1e-6);
+  EXPECT_NEAR(j.at("right_scapula_roll").position, 0.164626, 1e-4);
+  EXPECT_TRUE(std::isfinite(j.at("right_scapula_roll").velocity));
+  EXPECT_TRUE(std::isfinite(j.at("right_scapula_roll").effort));
+  auto a = m.joint_to_actuator(j);
+  EXPECT_NEAR(a.at("motor_16").position, 0.7277, 1e-6);
+  EXPECT_NEAR(a.at("motor_16").velocity, 0.1, 1e-6);
+  EXPECT_NEAR(a.at("motor_16").effort, 0.2, 1e-6);
+  EXPECT_NEAR(a.at("motor_15").position, -0.3113, 1e-6);
+  EXPECT_NEAR(a.at("motor_15").velocity, -0.2, 1e-6);
+  EXPECT_NEAR(a.at("motor_15").effort, 0.3, 1e-6);
+  EXPECT_THROW(m.joint_to_actuator({
+    {"right_scapula_yaw", rt::Axis(0.0)},
+    {"right_scapula_roll", rt::Axis(1.5)},
+  }), std::invalid_argument);
+  EXPECT_THROW(m.actuator_to_joint({
+    {"motor_16", rt::Axis(0.0)},
+    {"motor_15", rt::Axis(2.8)},
+  }), std::invalid_argument);
+  EXPECT_THROW(m.joint_to_actuator({
+    {"right_scapula_yaw", rt::Axis(0.0)},
+    {"right_scapula_roll", rt::Axis(1.5)},
+  }), std::invalid_argument);
+}
+
+TEST_F(ModelTest, RtIndexedApiMatchesAxisMapForLinearAndNonlinearGroups) {
+  auto m = rt::Model::load(write_spatial_driver(root, {1, 1}).string());
+  ASSERT_EQ(m.actuator_count(), 2U);
+  ASSERT_EQ(m.joint_count(), 2U);
+  ASSERT_EQ(m.group_count(), 1U);
+
+  const auto &anames = m.actuator_names();
+  const auto &jnames = m.joint_names();
+  std::vector<rt::Axis> act_in(m.actuator_count()), jnt_out(m.joint_count());
+  rt::AxisMap act_map;
+  for (std::size_t i = 0; i < anames.size(); ++i) {
+    act_in[i] = rt::Axis(0.12 + 0.03 * i, 0.25 - 0.1 * i, 1.5 + 0.5 * i);
+    act_map.emplace(anames[i], act_in[i]);
+  }
+  const auto expected_j = m.actuator_to_joint(act_map);
+  const char *err = nullptr;
+  ASSERT_TRUE(m.actuator_to_joint_group_rt(0, act_in.data(), act_in.size(), jnt_out.data(), jnt_out.size(), &err))
+      << (err ? err : "");
+  for (std::size_t i = 0; i < jnames.size(); ++i) {
+    EXPECT_NEAR(jnt_out[i].position, expected_j.at(jnames[i]).position, 1e-12);
+    EXPECT_NEAR(jnt_out[i].velocity, expected_j.at(jnames[i]).velocity, 1e-12);
+    EXPECT_NEAR(jnt_out[i].effort, expected_j.at(jnames[i]).effort, 1e-12);
+  }
+
+  std::vector<rt::Axis> jnt_target(m.joint_count()), act_out(m.actuator_count());
+  std::vector<double> measured_pos(m.joint_count());
+  rt::AxisMap jnt_map;
+  std::map<std::string, double> eff_map, pose_map;
+  for (std::size_t i = 0; i < jnames.size(); ++i) {
+    jnt_target[i] = rt::Axis(0.17 - 0.05 * i, 0.3, 2.0 + 2.0 * i);
+    measured_pos[i] = 0.08 + 0.04 * i;
+    jnt_map.emplace(jnames[i], jnt_target[i]);
+    eff_map.emplace(jnames[i], jnt_target[i].effort);
+    pose_map.emplace(jnames[i], measured_pos[i]);
+  }
+  const auto expected_a = m.joint_to_actuator(jnt_map);
+  const auto expected_eff = m.joint_effort_to_actuator(eff_map, pose_map);
+  ASSERT_TRUE(m.joint_to_actuator_rt(
+      jnt_target.data(), measured_pos.data(), jnt_target.size(),
+      act_out.data(), act_out.size(), &err)) << (err ? err : "");
+  for (std::size_t i = 0; i < anames.size(); ++i) {
+    EXPECT_NEAR(act_out[i].position, expected_a.at(anames[i]).position, 1e-12);
+    EXPECT_NEAR(act_out[i].velocity, expected_a.at(anames[i]).velocity, 1e-12);
+    EXPECT_NEAR(act_out[i].effort, expected_eff.at(anames[i]), 1e-12);
+  }
 }

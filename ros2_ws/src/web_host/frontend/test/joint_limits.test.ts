@@ -53,6 +53,19 @@ it('requires valid host limits for controlled joints and keeps target validation
   expect(api.jointLimitSyncError(s,'arm','elbow')).toMatch(/主机.*限位/);
 });
 
+it('clamps joint targets to host limits without throwing', () => {
+  const s = state();
+  expect(api.clampJointTarget(s, 'arm', 'elbow', .6)).toEqual({
+    value: .4, clamped: true, lower: -.1, upper: .4, error: '',
+  });
+  expect(api.clampJointTarget(s, 'arm', 'elbow', -.5)).toEqual({
+    value: -.1, clamped: true, lower: -.1, upper: .4, error: '',
+  });
+  expect(api.clampJointTarget(s, 'arm', 'elbow', .2)).toEqual({
+    value: .2, clamped: false, lower: -.1, upper: .4, error: '',
+  });
+});
+
 it('uses dynamic host bounds, locks zero-width ranges, and reports missing feedback', () => {
   const s = state();
   const runtime = s.transmissionStatus.data as any;
@@ -68,18 +81,37 @@ it('uses dynamic host bounds, locks zero-width ranges, and reports missing feedb
   expect(api.getJointLimits(s, 'arm', joint).error).toMatch(/新鲜关节反馈/);
 });
 
-it('prevents editing dynamic axes without saving a dynamic snapshot when editing another joint', () => {
+it('allows editing coupled/dynamic axes using configured_joint_limits without snapshotting other dynamic axes', () => {
   const s = state();
   const runtime = s.transmissionStatus.data as any;
   const wrist = {name: 'wrist', type: 'revolute', lower: -1, upper: 1};
   s.modelJoints.push(wrist);
   runtime.joint_names.push('wrist');
   runtime.joint_limits.wrist = {lower: -.05, upper: .05};
+  runtime.configured_joint_limits = {elbow: {lower: -.1, upper: .4}, wrist: {lower: -.8, upper: .8}};
   runtime.dynamic_joint_names = ['wrist'];
-  expect(() => api.jointLimitsParameter(s, 'arm', {name: 'wrist', side: 'lower', value: -.5})).toThrow(/动态/);
-  const parameter = api.jointLimitsParameter(s, 'arm', {name: 'elbow', side: 'upper', value: .5});
-  expect(JSON.parse(parameter.value.string_value)).toEqual({
-    model: 'arm', joint_limits: {elbow: {lower: -.1, upper: .5}},
+  runtime.custom_joint_limit_names = ['wrist'];
+
+  expect(api.isJointLimitCustomized(s, 'arm', 'wrist')).toBe(true);
+  expect(api.isJointLimitCustomized(s, 'arm', 'elbow')).toBe(false);
+  expect(api.hasAnyCustomJointLimits(s, 'arm')).toBe(true);
+
+  const wristParam = api.jointLimitsParameter(s, 'arm', {name: 'wrist', side: 'lower', value: -.5});
+  expect(JSON.parse(wristParam.value.string_value)).toEqual({
+    model: 'arm',
+    joint_limits: {elbow: {lower: -.1, upper: .4}, wrist: {lower: -.5, upper: .8}},
+  });
+
+  const resetWrist = api.resetJointLimitParameter(s, 'arm', 'wrist');
+  expect(JSON.parse(resetWrist.value.string_value)).toEqual({
+    model: 'arm',
+    joint_limits: {elbow: {lower: -.1, upper: .4}},
+  });
+
+  const resetAll = api.resetAllJointLimitsParameter(s, 'arm');
+  expect(JSON.parse(resetAll.value.string_value)).toEqual({
+    model: 'arm',
+    joint_limits: {},
   });
 });
 

@@ -7,13 +7,22 @@ from motor_hardware_interface.control_subset import materialize_control_subset
 
 def test_spatial_subset_preserves_parameters_and_rejects_split_group(tmp_path):
     from ament_index_python.packages import get_package_share_directory
-    driver = Path(get_package_share_directory('robot_description')) / 'models/trial_arm_7dof/config/motor_driver.yaml'
-    original = Model.load(str(driver)).groups[0]
-    for ids in ('1', '2'):
+    driver = Path(get_package_share_directory('robot_description')) / 'models/robot2/config/motor_driver.yaml'
+    original = next(g for g in Model.load(str(driver)).groups if g.actuators == ['motor_04', 'motor_05'])
+    for ids in ('4', '5'):
         with pytest.raises(ValueError):
             materialize_control_subset(str(driver), ids, tmp_path)
-    subset = Model.load(materialize_control_subset(str(driver), '1,2', tmp_path))
-    assert subset.actuator_ids == {'arm_joint1': 1, 'arm_joint2': 2}
+    disabled_doc = yaml.safe_load(driver.read_text())
+    disabled_doc['motor_hardware']['disabled_groups'] = ['waist']
+    for rel_key in ('motor_specs_file', 'transmissions_file', 'coupled_limits_file'):
+        if disabled_doc['motor_hardware'].get(rel_key):
+            disabled_doc['motor_hardware'][rel_key] = str((driver.parent / disabled_doc['motor_hardware'][rel_key]).resolve())
+    disabled_driver = tmp_path / 'disabled_driver.yaml'
+    disabled_driver.write_text(yaml.safe_dump(disabled_doc))
+    with pytest.raises(ValueError, match='关闭'):
+        materialize_control_subset(str(disabled_driver), '2,3', tmp_path / 'disabled_out')
+    subset = Model.load(materialize_control_subset(str(driver), '4,5', tmp_path))
+    assert subset.actuator_ids == {'motor_04': 4, 'motor_05': 5}
     group = subset.groups[0]
     assert group.position_dependent
     assert group.parameters == original.parameters
@@ -84,16 +93,88 @@ def test_hil_partial_group_requires_explicit_input_mapping(tmp_path):
         materialize_control_subset(str(driver), '8', tmp_path)
 
 
-def test_half_body_motor_2_requires_only_its_own_joint_feedback(tmp_path):
+def test_full_body_motor_1_requires_only_its_own_joint_feedback(tmp_path):
     from ament_index_python.packages import get_package_share_directory
     from motor_hardware_interface.workbench_control import WorkbenchModel
     from sensor_msgs.msg import JointState
-    model=Path(get_package_share_directory('robot_description'))/'models/half_body_robot'
-    config=materialize_control_subset(str(model/'config/motor_driver.yaml'),'2',tmp_path)
-    mapping=WorkbenchModel(config,str(model/'urdf/half_body_robot.urdf'))
-    assert list(mapping.ids.values())==[2]
-    assert mapping.joint_names==['joint_link2']
-    frame=JointState(name=['joint_link2'],position=[0.],velocity=[0.],effort=[0.])
+    model=Path(get_package_share_directory('robot_description'))/'models/robot2'
+    config=materialize_control_subset(str(model/'config/motor_driver.yaml'),'1',tmp_path)
+    mapping=WorkbenchModel(config,str(model/'urdf/robot2.urdf'))
+    assert list(mapping.ids.values())==[1]
+    assert mapping.joint_names==['waist_yaw']
+    frame=JointState(name=['waist_yaw'],position=[0.],velocity=[0.],effort=[0.])
     frame.header.stamp.sec=10
-    assert list(mapping.feedback(frame,10_000_000_000))==['joint_link2']
+    assert list(mapping.feedback(frame,10_000_000_000))==['waist_yaw']
+    assert mapping.gravity_eligible_joints == []
+    assert mapping.gravity_skipped_joints == ['waist_yaw']
+    assert mapping.gravity_excluded_motor_ids == {1}
+
+
+def test_disabled_groups_metadata_is_preserved_and_selection_is_rejected(tmp_path):
+    driver = source(tmp_path)
+    document = yaml.safe_load(driver.read_text())
+    document['motor_hardware']['disabled_groups'] = ['wrist']
+    document['motor_hardware']['gravity_excluded_motor_ids'] = [2]
+    driver.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match='关闭'):
+        materialize_control_subset(str(driver), '8,9', tmp_path)
+    subset_path = materialize_control_subset(str(driver), '2', tmp_path)
+    subset_doc = yaml.safe_load(Path(subset_path).read_text())['motor_hardware']
+    assert subset_doc['disabled_groups'] == ['wrist']
+    assert subset_doc['disabled_joints'] == ['pitch', 'yaw']
+    assert subset_doc['disabled_motor_ids'] == [8, 9]
+    assert subset_doc['gravity_excluded_motor_ids'] == [2]
+
+
+def test_full_body_gravity_excluded_motors_keep_default_high_stiffness():
+    from types import SimpleNamespace
+    from ament_index_python.packages import get_package_share_directory
+    from motor_hardware_interface import workbench_control as wc
+
+    model_dir = Path(get_package_share_directory('robot_description')) / 'models/robot2'
+    mapping = wc.WorkbenchModel(
+        str(model_dir / 'config/motor_driver.yaml'),
+        str(model_dir / 'urdf/robot2.urdf'),
+    )
+    expected_excluded = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23, 38, 39, 40, 41, 42, 43, 44, 45}
+    assert mapping.gravity_excluded_motor_ids == expected_excluded
+    assert 8 not in mapping.gravity_excluded_motor_ids
+    assert 8 in mapping.gravity_eligible_motor_ids
+    assert expected_excluded.isdisjoint(mapping.gravity_eligible_motor_ids)
+
+    gateway = SimpleNamespace(
+        mapping=mapping,
+        _motor_session_id=1,
+        _motor_state_stamp=None,
+        _policy_enabled_ids={1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 22, 23},
+        _policy_mode='default',
+        _return_mode={
+            'enabled': True, 'max_error_deg': 5.0, 'max_return_torque_nm': 2.0,
+            'kd_scale': 0.1, 'locked_groups': [], 'standard_angles_rad': {},
+        },
+    )
+    grav_by_id = {t.motor_id: t for t in wc.WorkbenchControl._build_policy_request(gateway, 'gravity').targets}
+    ret_by_id = {t.motor_id: t for t in wc.WorkbenchControl._build_policy_request(gateway, 'return').targets}
+    for mid in (1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23):
+        kp_def = mapping.policy_defaults[mid]['kp']
+        kd_def = mapping.policy_defaults[mid]['kd']
+        assert (grav_by_id[mid].kp, grav_by_id[mid].kd) == pytest.approx((kp_def, kd_def))
+        assert (ret_by_id[mid].kp, ret_by_id[mid].kd) == pytest.approx((kp_def, kd_def))
+    assert grav_by_id[8].kp == 0.0
+    assert grav_by_id[8].kd == pytest.approx(mapping.policy_defaults[8]['kd'] * wc.GRAVITY_KD_SCALE)
+
+
+def test_full_body_subset_filters_default_gravity_joint_effort_gains(tmp_path):
+    from ament_index_python.packages import get_package_share_directory
+    model_dir = Path(get_package_share_directory('robot_description')) / 'models/robot2'
+    driver = str(model_dir / 'config/motor_driver.yaml')
+
+    mixed = yaml.safe_load(Path(materialize_control_subset(driver, '8,24', tmp_path)).read_text())['motor_hardware']
+    assert mixed['gravity_joint_effort_gains'] == {
+        'left_shoulder_pitch': 0.4,
+        'left_hip_pitch': 0.5,
+    }
+
+    only_m1 = yaml.safe_load(Path(materialize_control_subset(driver, '1', tmp_path)).read_text())['motor_hardware']
+    assert 'gravity_joint_effort_gains' not in only_m1
 

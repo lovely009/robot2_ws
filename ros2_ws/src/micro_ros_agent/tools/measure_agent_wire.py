@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """生成最大合法实例，测量真实 CDR；需 source 本工作区 Agent install。"""
 import json
+from pathlib import Path
+import re
 
 from rclpy.serialization import serialize_message
 from rosidl_parser.definition import (
@@ -39,13 +41,24 @@ def _value(slot):
     raise ValueError(f'不支持的类型: {slot}')
 
 
+def wire_budget():
+    root = Path(__file__).resolve().parents[4]
+    library = root / 'micro_ros_firmware/.pio/libdeps/stm32h723vgt6/micro_ros_platformio'
+    config = (library / 'libmicroros/include/uxr/client/config.h').read_text()
+    mtu = int(re.search(r'#define\s+UXR_CONFIG_CUSTOM_TRANSPORT_MTU\s+(\d+)', config)[1])
+    meta = json.loads((root / 'micro_ros_firmware/microros_user.meta').read_text())
+    args = meta['names']['rmw_microxrcedds']['cmake-args']
+    history = int(next(a.split('=')[-1] for a in args
+                       if a.startswith('-DRMW_UXRCE_STREAM_HISTORY=')))
+    # 可靠通道按每片扣 12 B 保守预算，不把全部历史当净 CDR 载荷。
+    return mtu - 12, (mtu - 12) * history
 
 
 def measurements():
-    types = ('AgentCommand', 'AgentMotion', 'AgentTrajectoryRequest',
-             'AgentConfigRequest', 'AgentStatus', 'AgentInfo')
+    types = ('MotorCommandArray', 'MotorMotionStateArray', 'MotorSystemState',
+             'MotorDeviceInfo', 'MotorEvent', 'ConfigRequest')
     values = {name: len(serialize_message(maximum_message(
-        get_message('can_bridge_msgs/msg/' + name)))) for name in types}
+        get_message('firmware_msgs/msg/' + name)))) for name in types}
     for name in ('Imu', 'Temperature'):
         values[name] = len(serialize_message(maximum_message(
             get_message('sensor_msgs/msg/' + name))))
@@ -53,4 +66,6 @@ def measurements():
 
 
 if __name__ == '__main__':
-    print(json.dumps({'cdr_bytes': measurements()}, indent=2))
+    print(json.dumps({'cdr_bytes': measurements(),
+                      'budgets': dict(zip(('best_effort', 'reliable'), wire_budget()))},
+                     indent=2))

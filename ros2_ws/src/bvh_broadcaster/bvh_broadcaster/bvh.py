@@ -1,7 +1,6 @@
 """BVH parsing and local transforms, independent of ROS."""
 
 from dataclasses import dataclass
-from io import StringIO
 from pathlib import Path
 import math
 import re
@@ -108,8 +107,14 @@ class BvhClip:
         count, dt = int(frame_match[1]), float(time_match[1])
         if count < 1 or not math.isfinite(dt) or dt <= 0 or channel_count == 0:
             raise ValueError('Frame count, frame time and channels must be positive')
-        frames = np.loadtxt(StringIO('\n'.join(motion[2:])), ndmin=2)
-        if frames.shape != (count, channel_count) or not np.isfinite(frames).all():
+        frame_lines = motion[2:]
+        if len(frame_lines) != count or any(len(line.split()) != channel_count for line in frame_lines):
+            raise ValueError('Frame/channel count mismatch or non-finite motion data')
+        raw_values = np.fromstring(' '.join(frame_lines), sep=' ', dtype=np.float64)
+        if raw_values.size != count * channel_count:
+            raise ValueError('Frame/channel count mismatch or non-finite motion data')
+        frames = raw_values.reshape((count, channel_count))
+        if not np.isfinite(frames).all():
             raise ValueError('Frame/channel count mismatch or non-finite motion data')
         return cls(joints, frames, dt)
 

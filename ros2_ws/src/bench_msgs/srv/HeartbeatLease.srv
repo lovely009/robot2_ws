@@ -1,0 +1,8 @@
+# 租约续期与凭证校验（/control/lease/heartbeat）。
+string client_id
+string token
+---
+bool ok
+string error_code          # "" | "lease_required" | "expired"
+string error_message
+LeaseState lease

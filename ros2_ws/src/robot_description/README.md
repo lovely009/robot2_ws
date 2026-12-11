@@ -1,11 +1,17 @@
-# 机器人公共机械模型
+# 机器人公共模型
 
-`models/<model>/` 提供 URDF、显示与碰撞网格、惯量、关节命名及主机传动配置。本包不提供仿真器、假电机、HIL 模型、仿真控制器或离线 CAD 构建工具。
+`models/<model>/` 是机械模型和传动配置的唯一来源。MCU 整机启动、TF、网页和仿真都从本包读取；模型包不启动硬件、Agent、控制器或仿真器。
 
-- `urdf/`：机械关节、惯量及几何。
-- `meshes/`：URDF 的 `package://robot_description/models/...` 网格。
-- `config/`：执行器映射、传动、驱动配置、坐标约定与装配记录。
+- `urdf/<model>.urdf`：机械关节、惯量、限位和碰撞几何。
+- `meshes/`：URDF 使用 `package://robot_description/models/...` 引用的网格。
+- `config/`：该模型的执行器映射、传动及仿真配置。
+- `tools/`：模型派生与几何检查脚本。
+- `cad/`：原始 CAD 导出参考，不作为独立 ROS 包构建。
 
-`config/motor.yaml` 是执行器型号库来源；主机映射使用包内相对路径，源码与隔离安装均可解析。
+`config/motor.yaml` 是执行器型号库的权威源。模型配置通过包内相对路径引用它，源码树与隔离安装树都可直接解析，不依赖兄弟包的目录布局。
 
-`models/` 仅保留 `full_body_robot`（含 `config/motor_driver.yaml` 与 `meshes/visual/native/`）。离线 CAD 源文件（`cad/`）及生成脚本（`tools/`）仅保留在 `dev` 分支。
+`robot_sim` 负责仿真启动与桥接；模型资产统一由本包提供。网页兼容 URL `/robot_sim` 也指向本包。
+
+这些模型和默认参数不是装配验收记录。修改模型或传动后需重新核验实机映射、方向和限位。`dist/` 与可选 MJCF 是由工具生成的派生产物，未生成时不构成已验证的仿真后端。
+
+`robot2` 是当前工程唯一的整机模型（40 自由度：37 轴全身 CAN 电机 `motor_01..motor_37` + 3 自由度颈部 8 轴 HLS3640M 舵机），包含完全独立的视觉/碰撞网格、运行 URDF、电机映射与传动配置、机械限位块限位及 MuJoCo 仿真资产，详见 [robot2 README](models/robot2/README.md)。

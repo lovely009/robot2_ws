@@ -6,7 +6,13 @@ import "./styles/tokens.css";
 import "./styles/panels.css";
 import "./style.css";
 
-installTestHooks();
+if (
+  import.meta.env.DEV
+  || globalThis.navigator?.webdriver
+  || new URLSearchParams(location.search).has("test_modules")
+) {
+  installTestHooks();
+}
 if (!new URLSearchParams(location.search).has("test_modules")) {
   createApp(App).use(pinia).mount("#app");
 }

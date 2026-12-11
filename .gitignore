@@ -67,8 +67,14 @@ desktop.ini
 # ROS 2 运行时日志目录（在包源码目录内就地运行 launch 会生成）
 /ros2_ws/src/**/log/
 
+# 本地临时测试与运行日志目录
+/work/
+/ros2_ws/work/
+
 # Web 工作台前端开发产物（main 分支跟踪 web/workbench 供板端直接部署，免装 Node.js）
 node_modules/
+*.tsbuildinfo
+/ros2_ws/src/web_host/frontend/.vitest/
 /ros2_ws/src/web_host/frontend/test-results/
 /ros2_ws/src/web_host/frontend/playwright-report/
 

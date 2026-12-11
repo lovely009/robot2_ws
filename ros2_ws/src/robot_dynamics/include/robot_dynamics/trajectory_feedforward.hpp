@@ -12,7 +12,7 @@ namespace robot_dynamics {
 // motor_id → 关节名。字符串解析（joint_map 参数）在节点侧，算法层只收成品。
 using MotorJointMap = std::unordered_map<std::uint16_t, std::string>;
 
-// 轨迹路点的最小视图：把 can_bridge_msgs::MotorTrajectoryPoint 压成这个结构，
+// 轨迹路点的最小视图：把固件/主机轨迹点压成这个结构，
 // 算法层因此不依赖 ROS 消息类型。
 struct TrajectoryPoint {
   std::uint32_t time_from_start_ms{0};

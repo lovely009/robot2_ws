@@ -15,7 +15,7 @@ def _web_data_files():
     followlinks=True 是必需的：colcon 在 build/web_host/ 里跑本文件，那里的
     web/ 是逐项指回 src 的符号链接，os.walk 默认不下钻目录符号链接，vendor/
     会被整个跳过（构建"成功"但页面 404，踩过）。代价是 web/ 里不能再放目录
-    符号链接——臂视图的几何因此走 static_server 的挂载，而不是符号链接。
+    符号链接——臂视图的几何因此走 bff_server 的挂载，而不是符号链接。
     """
     if os.path.isdir('frontend') and not os.path.isfile('web/workbench/index.html'):
         raise RuntimeError(
@@ -30,7 +30,7 @@ def _web_data_files():
 
 
 def _action_library_files():
-    """内置动作库 JSON（动作屏经 /api/actions 读写；导入的新文件落在安装树）。"""
+    """内置动作库文件（BVH / JSON；动作屏经 /api/actions 读写，导入的新文件落在安装树）。"""
     if not os.path.isdir('action_library'):
         return []
     return [(os.path.join('share', package_name, 'action_library'),
@@ -51,17 +51,16 @@ setup(
         *_web_data_files(),
         *_action_library_files(),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'fastapi', 'uvicorn', 'pydantic'],
     zip_safe=True,
     maintainer='ly',
     maintainer_email='ly@todo.todo',
-    description='Humanoid robot web station: rosbridge websocket + static web UI.',
+    description='Humanoid robot web station: FastAPI BFF + Vue workbench.',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'static_server = web_host.static_server:main',
-            'rosbridge_shim = web_host.rosbridge_shim:main',
+            'record_vdmocap = web_host.vdmocap_record:main',
             'bff_server = web_host.bff.main:main',
         ],
     },

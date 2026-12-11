@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<robot name="robot2">
+  <disable_collisions link1="Base_link" link2="left_hip_roll" reason="Adjacent" />
+  <disable_collisions link1="Base_link" link2="pelvis_pitch" reason="Adjacent" />
+  <disable_collisions link1="Base_link" link2="right_hip_roll" reason="Adjacent" />
+  <disable_collisions link1="Base_link" link2="waist_yaw" reason="Adjacent" />
+  <disable_collisions link1="left_ankle_roll" link2="left_shank_yaw" reason="Adjacent" />
+  <disable_collisions link1="left_forearm_yaw" link2="left_shoulder_yaw" reason="Adjacent" />
+  <disable_collisions link1="left_forearm_yaw" link2="left_wrist_roll" reason="Adjacent" />
+  <disable_collisions link1="left_hip_roll" link2="left_hip_yaw" reason="Adjacent" />
+  <disable_collisions link1="left_hip_roll" link2="pelvis_pitch" reason="Adjacent" />
+  <disable_collisions link1="left_hip_yaw" link2="left_shank_yaw" reason="Adjacent" />
+  <disable_collisions link1="left_shoulder_yaw" link2="waist_roll" reason="Adjacent" />
+  <disable_collisions link1="neck_head_link" link2="waist_roll" reason="Adjacent" />
+  <disable_collisions link1="pelvis_pitch" link2="right_hip_roll" reason="Adjacent" />
+  <disable_collisions link1="pelvis_pitch" link2="waist_yaw" reason="Adjacent" />
+  <disable_collisions link1="right_ankle_roll" link2="right_shank_yaw" reason="Adjacent" />
+  <disable_collisions link1="right_forearm_yaw" link2="right_shoulder_yaw" reason="Adjacent" />
+  <disable_collisions link1="right_forearm_yaw" link2="right_wrist_roll" reason="Adjacent" />
+  <disable_collisions link1="right_hip_roll" link2="right_hip_yaw" reason="Adjacent" />
+  <disable_collisions link1="right_hip_yaw" link2="right_shank_yaw" reason="Adjacent" />
+  <disable_collisions link1="right_shoulder_yaw" link2="waist_roll" reason="Adjacent" />
+  <disable_collisions link1="waist_roll" link2="waist_yaw" reason="Adjacent" />
+</robot>

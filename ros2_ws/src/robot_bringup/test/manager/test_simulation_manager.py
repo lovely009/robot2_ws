@@ -275,14 +275,52 @@ def test_start_rejects_bad_model_parameters(key: str, value: Any) -> None:
     assert _creations(systemd) == []
 
 
-def test_start_rejects_model_parameters_for_mujoco() -> None:
+def test_start_forwards_model_parameters_for_mujoco() -> None:
     systemd = _systemd()
     manager = _manager(systemd)
 
-    with pytest.raises(ValueError, match='mujoco'):
-        manager.start(_request(backend='mujoco', gravity=False))
+    status = manager.start(
+        _request(backend='mujoco', gravity=False, fixed_base=False, spawn_z=0.25)
+    )
 
-    assert _creations(systemd) == []
+    command = _exec_start(systemd)
+    assert 'gravity:=false' in command
+    assert 'fixed_base:=false' in command
+    assert 'spawn_z:=0.25' in command
+    assert status['config']['gravity'] is False
+    assert status['config']['fixed_base'] is False
+    assert status['config']['spawn_z'] == 0.25
+
+
+def test_start_forwards_model_parameters_for_standalone_mujoco_viewer() -> None:
+    systemd = _systemd()
+    manager = _manager(
+        systemd,
+        models=('robot2',),
+        mujoco_models=('robot2',),
+        viewer_models=('robot2',),
+    )
+
+    status = manager.start(
+        _request(
+            backend='mujoco',
+            controller_mode='external',
+            model='robot2',
+            gravity=False,
+            fixed_base=False,
+            spawn_z=0.1,
+        )
+    )
+
+    command = _exec_start(systemd)
+    assert 'mujoco.launch.py' in command
+    assert 'model:=robot2' in command
+    assert 'gravity:=false' in command
+    assert 'fixed_base:=false' in command
+    assert 'spawn_z:=0.1' in command
+    assert status['config']['fixed_base'] is False
+    assert status['config']['gravity'] is False
+    assert status['config']['spawn_z'] == 0.1
 
 
 def test_stop_stops_the_simulation_unit() -> None:

@@ -154,9 +154,11 @@ const modelEntries = computed(() => {
 });
 
 const modelPlaceholder = computed(() =>
-  backend.value === 'mujoco'
-    ? '该后端没有可用模型（需要模型自带 MJCF）'
-    : '选择仿真模型',
+  modelEntries.value.length
+    ? '选择仿真模型'
+    : backend.value === 'mujoco'
+      ? '该后端没有可用模型（需要模型自带 MJCF）'
+      : '没有可用仿真模型',
 );
 
 function pickValue(current: string, entries: { value: string; disabled?: boolean }[], preferred = ''): string {
@@ -295,18 +297,24 @@ watch(
 
 const gazebo = computed(() => backend.value === 'gazebo');
 const isHost = computed(() => mode.value === 'host');
-const modelSummary = computed(() =>
-  model.value ? `${model.value}${gazebo.value ? ` · z ${spawnZ.value || '0'}` : ''}` : '--',
-);
+const modelSummary = computed(() => {
+  if (!model.value) return '--';
+  const parts = [model.value];
+  if (!fixedBase.value) parts.push('浮动基座');
+  if (!gravity.value) parts.push('无重力');
+  const z = spawnZ.value.trim();
+  if (z && Number(z) !== 0) parts.push(`z ${z}`);
+  return parts.join(' · ');
+});
 const modelHint = computed(() =>
   gazebo.value
     ? '生成高度按模型几何的底面定，换模型要核对'
-    : 'MuJoCo 的世界参数在 MJCF 生成期固定：生成高度/重力/固定基座不可调',
+    : '可调重力、固定/浮动基座与生成高度；取消「固定基座」将加载自由根落地场景（支持质心/Perturb/足底接触）',
 );
 
 function describeConfig(config: any) {
   if (!config) return '';
-  const modeText = ({ host: '主机驱动', external: '外部控制器', firmware: 'STM32 HIL' } as Record<string, string>)[config.controller_mode] || config.controller_mode;
+  const modeText = ({ host: '主机驱动', external: '软件回环', firmware: 'STM32 HIL' } as Record<string, string>)[config.controller_mode] || config.controller_mode;
   const backendText = backendLabels[config.backend] || config.backend || '';
   const endpoint = config.vcan_interface || config.sim_interface || config.sim_tty || '';
   const params: string[] = [];
@@ -357,23 +365,31 @@ const backendStateText = computed(() => {
   return `电机后端${label}`;
 });
 
+let logsInFlight = false;
+
 async function refreshLogs() {
-  await Promise.all([
-    (async () => {
-      try {
-        simLog.value = (await bench.getUnitLog(bench.UNIT_SIMULATION, LOG_LINES)) || '暂无输出';
-      } catch (error: any) {
-        simLog.value = `日志不可用：${error.message}`;
-      }
-    })(),
-    (async () => {
-      try {
-        backendLog.value = (await bench.getUnitLog(bench.UNIT_MOTOR_BACKEND, LOG_LINES)) || '暂无输出';
-      } catch (error: any) {
-        backendLog.value = `日志不可用：${error.message}`;
-      }
-    })(),
-  ]);
+  if (logsInFlight) return;
+  logsInFlight = true;
+  try {
+    await Promise.all([
+      (async () => {
+        try {
+          simLog.value = (await bench.getUnitLog(bench.UNIT_SIMULATION, LOG_LINES)) || '暂无输出';
+        } catch (error: any) {
+          simLog.value = `日志不可用：${error.message}`;
+        }
+      })(),
+      (async () => {
+        try {
+          backendLog.value = (await bench.getUnitLog(bench.UNIT_MOTOR_BACKEND, LOG_LINES)) || '暂无输出';
+        } catch (error: any) {
+          backendLog.value = `日志不可用：${error.message}`;
+        }
+      })(),
+    ]);
+  } finally {
+    logsInFlight = false;
+  }
 }
 
 async function refreshMotorSim() {
@@ -431,11 +447,9 @@ async function startSimulation() {
     driver_tty: driverTty.value,
     physical_bus_isolated: busIsolated.value,
   };
-  if (request.backend === 'gazebo') {
-    request.gravity = gravity.value ? 'true' : 'false';
-    request.fixed_base = fixedBase.value ? 'true' : 'false';
-    request.spawn_z = spawnZ.value.trim();
-  }
+  request.gravity = gravity.value ? 'true' : 'false';
+  request.fixed_base = fixedBase.value ? 'true' : 'false';
+  request.spawn_z = spawnZ.value.trim() || '0';
   if (!request.model) {
     simResult.value = {
       text: request.backend === 'mujoco'
@@ -449,12 +463,10 @@ async function startSimulation() {
     simResult.value = { text: '请先确认物理总线上没有真机电机。', kind: 'err' };
     return;
   }
-  if (request.backend === 'gazebo') {
-    const z = Number(request.spawn_z);
-    if (!Number.isFinite(z) || Math.abs(z) > 10) {
-      simResult.value = { text: '生成高度必须是 -10 ~ 10 m 之间的数字。', kind: 'err' };
-      return;
-    }
+  const z = Number(request.spawn_z);
+  if (!Number.isFinite(z) || Math.abs(z) > 10) {
+    simResult.value = { text: '生成高度必须是 -10 ~ 10 m 之间的数字。', kind: 'err' };
+    return;
   }
   startingSim.value = true;
   simResult.value = { text: '正在启动仿真 launch…', kind: '' };
@@ -620,7 +632,7 @@ function stopPoll() {
 }
 
 watch(
-  () => [props.active, snapshot.value.connected] as const,
+  [() => props.active, () => snapshot.value.connected] as const,
   ([active, connected]) => {
     if (!connected) optionsReady.value = false;
     stopPoll();
@@ -653,7 +665,7 @@ onBeforeUnmount(() => {
           </label>
           <label class="sim-field">控制端
             <select id="simMode" v-model="mode" :disabled="simActive" @change="syncFields(true)">
-              <option value="external">外部控制器</option>
+              <option value="external">软件回环</option>
               <option value="firmware">STM32 固件 HIL</option>
             </select>
           </label>
@@ -722,21 +734,21 @@ onBeforeUnmount(() => {
         <div class="sim-grid">
           <label class="sim-field">加载模型
             <select id="simModel" v-model="model" :disabled="simActive" @change="syncFields(false)">
-              <option value="">{{ optionsLoaded ? modelPlaceholder : '读取模型中…' }}</option>
+              <option v-if="!optionsLoaded || !modelEntries.length" value="">{{ optionsLoaded ? modelPlaceholder : '读取模型中…' }}</option>
               <option v-for="entry in modelEntries" :key="entry.value" :value="entry.value">{{ entry.label }}</option>
             </select>
           </label>
-          <label class="sim-field" title="Gazebo 模型生成高度（m），按模型几何底面定：默认模型底面在 z = 0，故为 0">
+          <label class="sim-field" title="模型根节点生成高度偏移（m），默认 0 表示脚底贴地">
             生成高度 z (m)
-            <input id="simSpawnZ" v-model="spawnZ" type="number" step="0.001" inputmode="decimal" :disabled="simActive || !gazebo" @input="saveOptions" />
+            <input id="simSpawnZ" v-model="spawnZ" type="number" step="0.001" inputmode="decimal" :disabled="simActive" @input="saveOptions" />
           </label>
         </div>
         <div class="ctrl-row wrap">
-          <label class="check tiny" title="第一链连杆是否受 Gazebo 重力（第二链恒关）；位置轨迹验收可关">
-            <input id="simGravity" v-model="gravity" type="checkbox" :disabled="simActive || !gazebo" @change="saveOptions" /> 重力
+          <label class="check tiny" title="是否开启仿真重力（-9.81 m/s²）；位置轨迹验收可关">
+            <input id="simGravity" v-model="gravity" type="checkbox" :disabled="simActive" @change="saveOptions" /> 重力
           </label>
-          <label class="check tiny" title="把基座焊到世界原点；关闭 = 自由浮动基座">
-            <input id="simFixedBase" v-model="fixedBase" type="checkbox" :disabled="simActive || !gazebo" @change="saveOptions" /> 固定基座
+          <label class="check tiny" title="把基座焊到世界空间；关闭 = 自由浮动基座（MuJoCo 加载 .floating.xml 落地场景）">
+            <input id="simFixedBase" v-model="fixedBase" type="checkbox" :disabled="simActive" @change="saveOptions" /> 固定基座
           </label>
           <span class="spacer" />
           <span id="simModelHint" class="tiny muted">{{ modelHint }}</span>

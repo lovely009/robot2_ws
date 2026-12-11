@@ -44,6 +44,60 @@ export function isNeckAnyEnabled(state: any, model: string, now = Date.now()): b
   return (Number(data.enabled_mask ?? 0) & 0xff) !== 0;
 }
 
+export function neckJointNames(state: any, model: string): string[] {
+  const neckIds = neckMotorIds(state, model);
+  const groups = controlGroups(state)
+    ?? (state?.modelTransmissions?.model === model ? state.modelTransmissions.groups : undefined);
+  if (!Array.isArray(groups)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    const isNeckGroup = group?.plugin === 'robot_transmission/NeckRbfTransmission'
+      || (Array.isArray(group?.motors) && group.motors.some((m: any) => neckIds.has(Number(m?.id))));
+    if (!isNeckGroup) continue;
+    for (const name of group?.joints || []) {
+      if (typeof name === 'string' && name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+export function neckMotorsReadyError(
+  state: any,
+  model: string,
+  motorIds: readonly number[],
+  now = Date.now(),
+): string {
+  if (!motorIds.length) return '';
+  const ns = state?.neckState;
+  const age = now - Number(ns?.at ?? 0);
+  const data = ns?.data;
+  if (!data || !Number.isFinite(age) || age < 0 || age > 1500) {
+    return '颈部舵机状态未收到或已过期';
+  }
+  if (Number(data.startup_state) !== 1) {
+    return '颈部舵机尚未完成上电自检与就绪';
+  }
+  if (data.fault_latched) {
+    return `颈部舵机存在锁存故障（axis=${data.fault_axis}, code=${data.fault_code}），请先清错`;
+  }
+  for (const memberId of motorIds) {
+    const servoId = neckServoIdForMotor(state, model, Number(memberId));
+    if (servoId === null) continue;
+    const bit = 1 << (servoId - 1);
+    if ((Number(data.online_mask ?? 0) & bit) === 0) {
+      return `颈部舵机 ID ${servoId} 离线`;
+    }
+    if ((Number(data.enabled_mask ?? 0) & bit) === 0) {
+      return `颈部舵机 ID ${servoId} 未使能，请先在颈部面板使能`;
+    }
+  }
+  return '';
+}
+
 export interface LatestTargetSenderOptions<T> {
   send: (value: number) => void;
   isCurrent: (context: T) => boolean;
@@ -168,31 +222,11 @@ export function jointControlError(state: any, model: string, joint: string, now 
         || now - sample.at < 0 || now - sample.at > 500) return `同组关节 ${name} 缺少新鲜反馈`;
   }
   const neckIds = neckMotorIds(state, model);
+  const groupNeckIds: number[] = [];
   for (const member of group.motors) {
     const memberId = Number(member.id);
     if (neckIds.has(memberId)) {
-      const ns = state.neckState;
-      const age = now - Number(ns?.at ?? 0);
-      const data = ns?.data;
-      if (!data || !Number.isFinite(age) || age < 0 || age > 1500) {
-        return '颈部舵机状态未收到或已过期';
-      }
-      if (Number(data.startup_state) !== 1) {
-        return '颈部舵机尚未完成上电自检与就绪';
-      }
-      if (data.fault_latched) {
-        return `颈部舵机存在锁存故障（axis=${data.fault_axis}, code=${data.fault_code}），请先清错`;
-      }
-      const servoId = neckServoIdForMotor(state, model, memberId);
-      if (servoId !== null) {
-        const bit = 1 << (servoId - 1);
-        if ((Number(data.online_mask ?? 0) & bit) === 0) {
-          return `颈部舵机 ID ${servoId} 离线`;
-        }
-        if ((Number(data.enabled_mask ?? 0) & bit) === 0) {
-          return `颈部舵机 ID ${servoId} 未使能，请先在颈部面板使能`;
-        }
-      }
+      groupNeckIds.push(memberId);
       continue;
     }
     const policy = state.policy?.get(memberId);
@@ -212,6 +246,8 @@ export function jointControlError(state: any, model: string, joint: string, now 
       return `请先下发 m${memberId} 的使能策略，再提交首个关节目标`;
     }
   }
+  const neckError = neckMotorsReadyError(state, model, groupNeckIds, now);
+  if (neckError) return neckError;
   return '';
 }
 

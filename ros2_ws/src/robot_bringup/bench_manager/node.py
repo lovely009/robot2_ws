@@ -147,7 +147,7 @@ class BenchManager(LifecycleNode):
         self._feedback_inventory_sub = None
         self._neck_inventory_sub = None
         self._feedback_stop_pub = None
-        self._services = []
+        self._bench_services = []
         self._feedback_error = ''
         self._last_inventory_warn_at = 0.0
         self.add_on_set_parameters_callback(self._validate_feedback_parameters)
@@ -194,7 +194,7 @@ class BenchManager(LifecycleNode):
             qos_profile_sensor_data)
         self._control_status_sub = self.create_subscription(
             String, '/control/status', self._on_control_status, 10)
-        self._services = [
+        self._bench_services = [
             self.create_service(srv_type, name, callback)
             for srv_type, name, callback in (
                 (GetBenchOptions, '/bench/options', self._on_options),
@@ -283,9 +283,9 @@ class BenchManager(LifecycleNode):
 
     def on_cleanup(self, _state):
         # 只释放句柄：会话不回收（见模块 docstring）。
-        for srv in getattr(self, '_services', ()):
+        for srv in getattr(self, '_bench_services', ()):
             self.destroy_service(srv)
-        self._services = []
+        self._bench_services = []
         self.destroy_timer(self._timer)
         self.destroy_publisher(self._status_pub)
         self.feedforward.close()

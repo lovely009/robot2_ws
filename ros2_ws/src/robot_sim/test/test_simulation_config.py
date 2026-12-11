@@ -12,7 +12,7 @@ import yaml
 
 HERE = Path(__file__).parent
 LAUNCH_FILE = HERE.parent / "launch" / "simulation.launch.py"
-MODEL_DIR = HERE.parent.parent / "robot_description" / "models" / "full_body_robot"
+MODEL_DIR = HERE.parent.parent / "robot_description" / "models" / "robot2"
 
 
 def _launch_module():
@@ -198,7 +198,7 @@ def test_multichannel_backend_launch_passes_routes_without_plant_dependency(tmp_
     monkeypatch.setattr(module.tempfile, 'mkdtemp', lambda **kwargs: str(runtime))
     rows = [{'bus': 0, 'transport': 'usbcanfd', 'device': 0, 'channel': 0, 'ids': '*'}]
     context = LaunchContext()
-    context.launch_configurations.update(dict(model='full_body_robot', backend='gazebo',
+    context.launch_configurations.update(dict(model='robot2', backend='gazebo',
         controller_mode='firmware', simulator_only='true', transport='multi',
         sim_channels_json=json.dumps(rows), start_web_host='false',
         start_micro_ros_agent='false', start_host_control='false'))
@@ -225,7 +225,7 @@ def test_motor_backend_can_attach_to_a_separate_plant(tmp_path, monkeypatch, bri
     runtime = tmp_path / 'runtime'; runtime.mkdir()
     monkeypatch.setattr(module.tempfile, 'mkdtemp', lambda **kwargs: str(runtime))
     context = LaunchContext()
-    context.launch_configurations.update(dict(model='full_body_robot', backend='gazebo',
+    context.launch_configurations.update(dict(model='robot2', backend='gazebo',
         controller_mode='firmware', simulator_only='true', transport='multi',
         bridge_plant=str(bridge_plant).lower(),
         sim_channels_json='[{"bus":0,"transport":"usbcanfd","device":0,"channel":0,"ids":"*"}]',
@@ -251,7 +251,7 @@ def test_full_body_hil_launch_uses_position_inputs_and_cad_types(tmp_path, monke
     runtime = tmp_path / 'runtime'; runtime.mkdir()
     monkeypatch.setattr(module.tempfile, 'mkdtemp', lambda **kwargs: str(runtime))
     context = LaunchContext()
-    context.launch_configurations.update(dict(model='full_body_robot', backend='mujoco',
+    context.launch_configurations.update(dict(model='robot2', backend='mujoco',
         controller_mode='firmware', transport='multi',
         sim_channels_json='[{"bus":0,"transport":"usbcanfd","device":0,"channel":0,"ids":"*"}]',
         start_web_host='false', start_micro_ros_agent='false', start_host_control='false'))
@@ -260,7 +260,7 @@ def test_full_body_hil_launch_uses_position_inputs_and_cad_types(tmp_path, monke
     actions = module.launch_simulation(context)
     plant = next(a for a in actions if isinstance(a, IncludeLaunchDescription))
     arguments = dict(plant.launch_arguments)
-    assert arguments['mujoco_model'] == str(description / 'models/full_body_robot/mujoco/full_body_robot.torque.xml')
+    assert arguments['mujoco_model'] == str(description / 'models/robot2/mujoco/robot2.torque.xml')
     assert arguments['position_input'] == 'false'
     assert len(arguments['joint_names'].split(',')) == 37
     commands = [[perform_substitutions(context, part) for part in a.cmd]

@@ -76,8 +76,8 @@ base = "http://127.0.0.1:8080"
 for attempt in range(8):
     try:
         models = json.loads(urllib.request.urlopen(f"{base}/api/models", timeout=3).read())
-        trans = json.loads(urllib.request.urlopen(f"{base}/api/model-transmissions?model=full_body_robot", timeout=3).read())
-        assert "full_body_robot" in models.get("models", [])
+        trans = json.loads(urllib.request.urlopen(f"{base}/api/model-transmissions?model=robot2", timeout=3).read())
+        assert "robot2" in models.get("models", [])
         assert trans.get("hardware_ready", True) is True
         print(f"OK {base}: models={models['models']}, hardware_ready=True, groups={len(trans['groups'])}")
         break

@@ -89,7 +89,7 @@ async def execute_motor_config(
         and int(cfg_res.get('status', -1)) == 1
         and int(cfg_res.get('failed_targets', -1)) == 0
     ):
-        target_model = (body.model or ctx.robot_model or 'full_body_robot').strip()
+        target_model = (body.model or ctx.robot_model or 'robot2').strip()
         try:
             await asyncio.to_thread(
                 sync_motor_params_yaml,

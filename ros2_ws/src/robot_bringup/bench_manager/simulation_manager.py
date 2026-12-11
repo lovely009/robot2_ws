@@ -90,8 +90,7 @@ def enumerate_can_interfaces():
 def _model_parameters(request, backend):
     """模型级仿真参数：重力 / 生成高度 / 固定基座。
 
-    只透传给 Gazebo——MuJoCo 的世界参数在 MJCF 生成期固定（launch 侧同样拒绝），
-    给了就显式报错而不是静默忽略。键**缺省** = 用 launch 默认值，不进命令行。
+    同时支持 Gazebo 与 MuJoCo。键**缺省** = 用 launch 默认值，不进命令行。
     """
     params = {}
     for key in ("gravity", "fixed_base"):
@@ -107,11 +106,6 @@ def _model_parameters(request, backend):
         if not math.isfinite(value) or not -10.0 <= value <= 10.0:
             raise ValueError("spawn_z must be a finite number within [-10, 10]")
         params["spawn_z"] = float(value)
-    if params and backend == "mujoco":
-        raise ValueError(
-            "mujoco fixes gravity, spawn height and base welding in the MJCF at "
-            "build time; model parameters apply to the gazebo backend only"
-        )
     return params
 
 
@@ -178,14 +172,21 @@ class SimulationProcessManager:
             and model in self._mujoco_model_provider()
         )
         if standalone_mujoco:
+            model_params = _model_parameters(request, backend)
             config = {
                 "backend": backend,
                 "transport": transport,
                 "controller_mode": mode,
                 "model": model,
+                **model_params,
             }
-            _model_parameters(request, backend)
-            return config, [f"model:={model}"], "mujoco.launch.py"
+            launch_args = [f"model:={model}"]
+            for key, value in model_params.items():
+                if isinstance(value, bool):
+                    launch_args.append(f"{key}:={'true' if value else 'false'}")
+                else:
+                    launch_args.append(f"{key}:={value}")
+            return config, launch_args, "mujoco.launch.py"
 
         if not isinstance(model, str) or model not in self._model_provider():
             raise ValueError("model has no installed full-simulation topology")

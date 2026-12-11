@@ -131,10 +131,9 @@ def test_existing_hil_sessions_resolve_dedicated_urdf_without_changing_physical_
 
 
 
-def test_full_body_hil_missing_control_urdf_is_explicit_error(tmp_path):
-    with pytest.raises(ValueError, match='HIL 控制 URDF'):
-        module().control_urdf_file('motor_driver.simulation.yaml',
-                                   str(tmp_path / 'full_body_robot.standalone.urdf'))
+def test_robot2_standalone_urdf_used_when_no_hil_urdf(tmp_path):
+    standalone = tmp_path / 'robot2.standalone.urdf'
+    assert module().control_urdf_file('motor_driver.simulation.yaml', str(standalone)) == str(standalone)
 
 
 def test_gravity_urdf_uses_sibling_physical_urdf_for_hil_outputs(tmp_path):

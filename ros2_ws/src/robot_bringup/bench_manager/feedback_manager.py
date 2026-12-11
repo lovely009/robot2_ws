@@ -176,8 +176,6 @@ class FirmwareFeedbackManager:
         if simulation and simulation_driver.is_file():
             driver = simulation_driver
             control_urdf = base / 'urdf' / f'{model}.hil.urdf'
-            if model == 'full_body_robot' and not control_urdf.is_file():
-                raise ValueError(f'模型 {model} 缺少 HIL 控制 URDF，请运行 build_hil_config.py')
             urdf = control_urdf if control_urdf.is_file() else base / 'urdf' / f'{model}.standalone.urdf'
             if not urdf.is_file():
                 raise ValueError(f'模型 {model} 的仿真 mapping 缺少 standalone URDF：{urdf}')
@@ -419,11 +417,18 @@ class FirmwareFeedbackManager:
             self._attempt_at = now
             self._healthy_since = None
             self._unhealthy_since = None
+            col_enabled_arg = 'false'
+            if hil:
+                from motor_hardware_interface.self_collision_pusher import resolve_collision_assets
+                col_u, _ = resolve_collision_assets(urdf)
+                if col_u:
+                    col_enabled_arg = 'true'
             self._systemd.start(UNIT_FEEDBACK, [
                 'ros2', 'launch', 'motor_hardware_interface', 'host_trajectory.launch.py',
                 f'model:={model}', f'motor_ids:={ids}',
                 f'motor_config_file:={driver}', f'urdf_file:={urdf}',
                 'start_controllers:=false',
+                f'collision_enabled:={col_enabled_arg}',
                 f'publish_joint_states:={str(publish_states).lower()}',
                 f'publish_robot_state:={str(publish_states).lower()}',
             ], auto=True, session_env={MODEL_ENV: model, CONTROL_ENV: 'ros2_control',

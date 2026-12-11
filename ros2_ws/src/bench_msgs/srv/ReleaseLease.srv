@@ -1,0 +1,9 @@
+# 释放单控租约（/control/lease/release）；释放后 /client_count 归 0 触发安全停机。
+string client_id
+string token
+string reason
+---
+bool ok
+string error_code          # "" | "lease_required"
+string error_message
+LeaseState lease

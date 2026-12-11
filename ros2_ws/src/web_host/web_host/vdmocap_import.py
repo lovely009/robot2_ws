@@ -84,7 +84,7 @@ def import_capture(jobs, request):
         raise ValueError('动作名称须为单层、可显示的 .bvh 文件名')
     if jobs.actions_dir is None or jobs.cache is None or jobs.profiles_dir is None:
         raise OSError('动作库、映射或结果目录未配置')
-    model = request.get('model', 'full_body_robot')
+    model = request.get('model', 'robot2')
     root = jobs.models_root or _models_root()
     if root is None or model not in enumerate_arm_models(root):
         raise ValueError(f'模型库中找不到目标模型 {model!r}')

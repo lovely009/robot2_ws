@@ -265,6 +265,11 @@ async function start() {
           }
           notice.value = detail.message;
         },
+        onMotionLibrary: (payload) => {
+          if (payload && typeof payload === 'object') {
+            useWorkbenchStore(pinia).setMotionLibrary(payload as any);
+          }
+        },
       });
       const runtimeConfig = await bffClient.getRuntime();
       if (disposed) return;

@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { bffClient } from "../api/bff_client";
 import type { NeckServiceRequest } from "../api/bff";
-import { DIRTY, markDirty, store } from "../core/store";
+import { neckJointNames } from "../core/joint_control";
+import { playbackSnapshot, returnToZero, stopPlayback } from "../core/playback";
+import { DIRTY, MODEL, markDirty, store } from "../core/store";
 import { useLeaseStore } from "../stores/lease";
 import { useWorkbenchStore } from "../stores/workbench";
 
@@ -18,14 +20,10 @@ const NECK_OP = {
   CLEAR_FAULT: 4,
   OFFSET_GET: 5,
   OFFSET_SET: 6,
-  OFFSET_CALIBRATE: 8,
   STATUS_SINGLE: 9,
   PING: 10,
 } as const;
 
-const CAL_MODE_UNLOAD_0X0B = 0;
-const CAL_MODE_HOLD_0X28_128 = 1;
-const FLAG_CONFIRM_HOLD_CAL = 2;
 const FLAG_ASYNC = 4;
 
 const FAULT_LABELS: Record<number, string> = {
@@ -62,8 +60,8 @@ const SRV_STATUS_LABELS: Record<number, string> = {
 
 const selectedServoId = ref<number>(1);
 const offsetDraft = ref<number>(0);
-const confirmHoldCal = ref(false);
 const busy = ref(false);
+const centering = ref(false);
 const statusNotice = ref<{ text: string; warn: boolean } | null>(null);
 const lastServiceResult = ref<Record<string, any> | null>(null);
 const nowMs = ref(Date.now());
@@ -100,6 +98,11 @@ const isFresh = computed(() => ageMs.value !== null && ageMs.value <= 1500);
 const data = computed<Record<string, any> | null>(() => neckSnapshot.value?.data ?? null);
 const canMutate = computed(() => connected.value && leaseStore.isOwner && !busy.value);
 const canRead = computed(() => connected.value && !busy.value);
+const playbackRunning = computed(() => {
+  void workbenchStore.trajRevision;
+  return playbackSnapshot().phase === "running";
+});
+const canCenter = computed(() => canMutate.value && !centering.value && !playbackRunning.value);
 
 const startupBadge = computed(() => {
   if (!connected.value) return { text: "未连接", cls: "warn" };
@@ -215,11 +218,36 @@ async function runService(label: string, req: NeckServiceRequest) {
 }
 
 function enableAll(enable: boolean) {
+  if (!enable && centering.value) {
+    stopPlayback();
+  }
   void runService(enable ? "8 轴使能" : "8 轴卸力", {
     op: enable ? NECK_OP.ENABLE : NECK_OP.DISABLE,
     servo_id: 0,
     axis_mask: 0xff,
   });
+}
+
+async function centerNeck() {
+  if (!canCenter.value) return;
+  const joints = neckJointNames(store, MODEL);
+  if (!joints.length) {
+    statusNotice.value = { text: "当前模型未配置颈部传动关节，无法回中", warn: true };
+    return;
+  }
+  centering.value = true;
+  statusNotice.value = { text: "颈部 8 轴回中：正在平滑归零…", warn: false };
+  try {
+    await returnToZero({ jointNames: joints, label: "颈部回中" });
+    const snap = playbackSnapshot();
+    if (snap.phase === "done") {
+      statusNotice.value = { text: snap.detail || "已颈部回中并保持", warn: false };
+    } else if (snap.phase === "error") {
+      statusNotice.value = { text: `颈部回中失败：${snap.error}`, warn: true };
+    }
+  } finally {
+    centering.value = false;
+  }
 }
 
 function enableSingle(enable: boolean) {
@@ -282,28 +310,6 @@ function writeOffsetSelected() {
     value: val,
   });
 }
-
-function calibrateMidSelected() {
-  const id = selectedServoId.value;
-  if (confirmHoldCal.value) {
-    if (!window.confirm(`确认对舵机 ID ${id} 执行「持力中位校准 (0x28=128)」？仅应在结构支撑到位后使用。`)) {
-      return;
-    }
-    void runService(`舵机 ${id} 持力中位校准`, {
-      op: NECK_OP.OFFSET_CALIBRATE,
-      servo_id: id,
-      mode: CAL_MODE_HOLD_0X28_128,
-      flags: FLAG_CONFIRM_HOLD_CAL,
-    });
-    return;
-  }
-  void runService(`舵机 ${id} 卸力中位校准 (0x0B)`, {
-    op: NECK_OP.OFFSET_CALIBRATE,
-    servo_id: id,
-    mode: CAL_MODE_UNLOAD_0X0B,
-    flags: 0,
-  });
-}
 </script>
 
 <template>
@@ -333,16 +339,25 @@ function calibrateMidSelected() {
       </div>
 
       <div class="ctrl-row neck-actions">
-        <button type="button" class="compact" :disabled="!canMutate" @click="enableAll(true)">
+        <button type="button" class="compact" :disabled="!canMutate || centering" @click="enableAll(true)">
           8 轴使能
         </button>
         <button type="button" class="secondary compact" :disabled="!canMutate" @click="enableAll(false)">
           8 轴卸力
         </button>
-        <button type="button" class="secondary compact" :disabled="!canMutate" @click="rescanBus">
+        <button
+          type="button"
+          class="secondary compact"
+          :disabled="!canCenter"
+          title="经 ros2_control 轨迹将颈部关节 (neck_yaw/pitch/roll) 平滑归零并保持"
+          @click="centerNeck"
+        >
+          {{ centering ? "回中中…" : "8 轴回中" }}
+        </button>
+        <button type="button" class="secondary compact" :disabled="!canMutate || centering" @click="rescanBus">
           重扫
         </button>
-        <button type="button" class="secondary compact" :disabled="!canMutate" @click="clearFault">
+        <button type="button" class="secondary compact" :disabled="!canMutate || centering" @click="clearFault">
           清错
         </button>
         <button type="button" class="secondary compact" :disabled="!canRead" @click="refreshSnapshot">
@@ -435,18 +450,8 @@ function calibrateMidSelected() {
         <button type="button" class="secondary compact" :disabled="!canRead" @click="readOffsetSelected">
           读偏移
         </button>
-        <button type="button" class="secondary compact" :disabled="!canMutate" @click="writeOffsetSelected">
+        <button type="button" class="secondary compact" :disabled="!canMutate || centering" @click="writeOffsetSelected">
           写偏移
-        </button>
-      </div>
-
-      <div class="ctrl-row">
-        <label class="check">
-          <input v-model="confirmHoldCal" type="checkbox" />
-          <span>持力校准 (0x28=128，需确认；默认卸力 0x0B)</span>
-        </label>
-        <button type="button" class="secondary compact" :disabled="!canMutate" @click="calibrateMidSelected">
-          中位校准
         </button>
       </div>
 

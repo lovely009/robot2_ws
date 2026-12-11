@@ -1,15 +1,21 @@
 import type {
+  ActionDeleteResponse,
   ActionListResponse,
   ActionSaveRequest,
   ActionSaveResponse,
   DiagnosticsSnapshot,
   LeaseAcquireResponse,
+  LeaseHeartbeatResponse,
   LeaseState,
   ModelsResponse,
   ModelTransmissionsResponse,
+  MotionBvhUploadRequest,
+  MotionBvhUploadResponse,
   MotionJobConvertRequest,
   MotionJobCreateRequest,
   MotionJobResponse,
+  MotionLibraryResponse,
+  MotionLibraryRetryRequest,
   MotionSourcesResponse,
   MotionSourcesStatusRequest,
   MotionSourcesStatusResponse,
@@ -17,6 +23,12 @@ import type {
   MotorSpecsResponse,
   NeckServiceRequest,
   NeckStateResponse,
+  PlaybackActionsResponse,
+  PlaybackCancelResponse,
+  PlaybackReturnToZeroRequest,
+  PlaybackStartRequest,
+  PlaybackStartResponse,
+  PlaybackStatusResponse,
   PublishAck,
   RuntimeConfig,
   ServiceCallResponse,
@@ -260,8 +272,58 @@ export class BffClient {
     });
   }
 
+  deleteAction(name: string, signal?: AbortSignal): Promise<ActionDeleteResponse> {
+    return this.requestJson<ActionDeleteResponse>(
+      `/api/actions/${encodeURIComponent(name)}`,
+      { method: "DELETE", cache: "no-store", signal },
+    );
+  }
+
   getMotionSources(signal?: AbortSignal): Promise<MotionSourcesResponse> {
     return this.requestJson<MotionSourcesResponse>("/api/motion/sources", { cache: "no-store", signal });
+  }
+
+  getMotionLibrary(model = "", signal?: AbortSignal, timeoutMs = 15000): Promise<MotionLibraryResponse> {
+    const query = model ? `?model=${encodeURIComponent(model)}` : "";
+    return this.requestJson<MotionLibraryResponse>(
+      `/api/motion/library${query}`,
+      { cache: "no-store", signal },
+      timeoutMs,
+    );
+  }
+
+  uploadBvhAction(
+    payload: MotionBvhUploadRequest,
+    signal?: AbortSignal,
+    timeoutMs = 30000,
+  ): Promise<MotionBvhUploadResponse> {
+    return this.requestJson<MotionBvhUploadResponse>(
+      "/api/motion/library/upload",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
+  }
+
+  retryMotionLibrary(
+    payload: MotionLibraryRetryRequest = {},
+    signal?: AbortSignal,
+    timeoutMs = 15000,
+  ): Promise<MotionLibraryResponse> {
+    return this.requestJson<MotionLibraryResponse>(
+      "/api/motion/library/retry",
+      {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal,
+      },
+      timeoutMs,
+    );
   }
 
   getMotionSourcesStatus(
@@ -430,6 +492,83 @@ export class BffClient {
     });
     this.token = null;
     return res;
+  }
+
+  heartbeatLease(): Promise<LeaseHeartbeatResponse> {
+    if (!this.token) {
+      return Promise.reject(new Error("未持有控制权，无法续约"));
+    }
+    return this.requestJson<LeaseHeartbeatResponse>("/api/control/lease/heartbeat", {
+      method: "POST",
+      body: JSON.stringify({
+        client_id: this.clientId,
+        token: this.token,
+      }),
+    });
+  }
+
+  startPlayback(
+    body: PlaybackStartRequest,
+    signal?: AbortSignal,
+  ): Promise<PlaybackStartResponse> {
+    return this.requestJson<PlaybackStartResponse>(
+      "/api/playback/start",
+      { method: "POST", body: JSON.stringify(body), signal },
+      12000,
+    );
+  }
+
+  returnToZeroPlayback(
+    body: PlaybackReturnToZeroRequest,
+    signal?: AbortSignal,
+  ): Promise<PlaybackStartResponse> {
+    return this.requestJson<PlaybackStartResponse>(
+      "/api/playback/return-to-zero",
+      { method: "POST", body: JSON.stringify(body), signal },
+      12000,
+    );
+  }
+
+  returnToStandardPlayback(
+    body: PlaybackReturnToZeroRequest,
+    signal?: AbortSignal,
+  ): Promise<PlaybackStartResponse> {
+    return this.requestJson<PlaybackStartResponse>(
+      "/api/playback/return-to-standard",
+      { method: "POST", body: JSON.stringify(body), signal },
+      12000,
+    );
+  }
+
+  cancelPlayback(
+    body: { run_id?: string; reason?: string } = {},
+  ): Promise<PlaybackCancelResponse> {
+    return this.requestJson<PlaybackCancelResponse>(
+      "/api/playback/cancel",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          run_id: body.run_id ?? "",
+          reason: body.reason ?? "operator_cancel",
+        }),
+      },
+      5000,
+    );
+  }
+
+  getPlaybackStatus(signal?: AbortSignal): Promise<PlaybackStatusResponse> {
+    return this.requestJson<PlaybackStatusResponse>("/api/playback/status", {
+      cache: "no-store",
+      signal,
+    });
+  }
+
+  listPlaybackActions(model = "", signal?: AbortSignal): Promise<PlaybackActionsResponse> {
+    const query = model ? `?model=${encodeURIComponent(model)}` : "";
+    return this.requestJson<PlaybackActionsResponse>(`/api/playback/actions${query}`, {
+      cache: "no-store",
+      signal,
+    });
   }
 
   triggerStop(reason = "operator_stop"): Promise<StopResponse> {

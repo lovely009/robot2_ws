@@ -31,6 +31,8 @@
 static constexpr size_t kMotorCapacity = FIRMWARE_MAX_MOTORS;
 static constexpr size_t kDiagnosticBusCount =
     firmware_msgs__msg__MotorDiagnostics__ring_drop__MAX_SIZE;
+static_assert(kDiagnosticBusCount == MOTOR_CONTROL_MAX_BUSES,
+    "MotorDiagnostics 总线数组必须覆盖 CAN1..4");
 static constexpr uint32_t kLeaseTimeoutMs = 250U;   // <= CONTROL_LEASE_MAX_MS (300ms)
 static constexpr uint32_t kCommandTimeoutMs = AGENT_COMMAND_SOFT_STOP_MS;
 static constexpr uint32_t kStatusMinIntervalMs = 50U;
@@ -67,7 +69,7 @@ static motor_control_motion_state_t g_motion_snapshot[kMotorCapacity];
 static firmware_msgs__msg__MotorSystemState g_state_msg;
 static firmware_msgs__msg__MotorState g_motors[kMotorCapacity];
 static uint32_t g_ring_drop[kDiagnosticBusCount], g_rx_lost[kDiagnosticBusCount],
-    g_tx_count[kDiagnosticBusCount];
+    g_tx_count[kDiagnosticBusCount], g_bus_off[kDiagnosticBusCount];
 static motor_control_status_t g_status_snapshot[kMotorCapacity];
 
 static firmware_msgs__msg__MotorEvent g_event_msg;
@@ -337,6 +339,7 @@ static void fill_state(void) {
   d.event_dropped = diagnostics.kernel.event_dropped;
   d.tx_dropped = diagnostics.kernel.tx_dropped;
   d.p0_retry = diagnostics.kernel.p0_retry;
+  d.p0_rearm = diagnostics.kernel.p0_rearm;
   d.policy_accepted = diagnostics.kernel.policy_accepted;
   d.policy_rejected = diagnostics.kernel.policy_rejected;
   d.mailbox_rejected_command = diagnostics.mailbox_rejected_command;
@@ -345,12 +348,22 @@ static void fill_state(void) {
   d.publish_fail = g_publish_fail + imu_bridge_publish_fail_count();
   d.imu_publish_fail = imu_bridge_publish_fail_count();
   d.motor_rt_overrun_count = diagnostics.rt_overrun_count;
-  d.ring_drop.size = d.rx_hw_lost.size = d.tx_frame_count.size = kDiagnosticBusCount;
+  d.ring_drop.size = d.rx_hw_lost.size = d.tx_frame_count.size =
+      d.bus_off_count.size = kDiagnosticBusCount;
   for (size_t i = 0U; i < kDiagnosticBusCount; ++i) {
     g_ring_drop[i] = diagnostics.ring_drop[i];
     g_rx_lost[i] = diagnostics.rx_hw_lost[i];
     g_tx_count[i] = diagnostics.tx_frame_count[i];
+    g_bus_off[i] = diagnostics.bus_off_count[i];
   }
+  d.can4_stage = static_cast<uint8_t>(diagnostics.can4.stage);
+  d.can4_trec = diagnostics.can4.trec;
+  d.can4_spi_errors = diagnostics.can4.spi_errors;
+  d.can4_crc_errors = diagnostics.can4.crc_errors;
+  d.can4_reinit_attempts = diagnostics.can4.reinit_attempts;
+  d.can4_power_cycles = diagnostics.can4.power_cycles;
+  d.can4_tx_stalls = diagnostics.can4.tx_stalls;
+  d.can4_tx_flushes = diagnostics.can4.tx_flushes;
 }
 
 static void fingerprint_add(uint32_t &hash, uint64_t value) {
@@ -400,6 +413,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
   bind_sequence(g_state_msg.diagnostics.ring_drop, g_ring_drop);
   bind_sequence(g_state_msg.diagnostics.rx_hw_lost, g_rx_lost);
   bind_sequence(g_state_msg.diagnostics.tx_frame_count, g_tx_count);
+  bind_sequence(g_state_msg.diagnostics.bus_off_count, g_bus_off);
 
   rcl_subscription_options_t sub_opts = rcl_subscription_get_default_options();
   sub_opts.qos = qos_stream();

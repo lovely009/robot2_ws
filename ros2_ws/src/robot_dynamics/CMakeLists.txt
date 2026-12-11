@@ -16,6 +16,7 @@ find_package(sensor_msgs REQUIRED)
 # 不碰 ROS 消息类型），单测因此不需要起节点。
 add_library(${PROJECT_NAME}
   src/arm_model.cpp
+  src/self_collision_field.cpp
   src/trajectory_feedforward.cpp)
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
@@ -102,6 +103,15 @@ if(BUILD_TESTING)
   target_compile_definitions(test_trajectory_feedforward PRIVATE
     TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(test_trajectory_feedforward ${PROJECT_NAME})
+
+  ament_add_gtest(test_self_collision_field
+    test/test_self_collision_field.cpp)
+  target_compile_features(test_self_collision_field PRIVATE cxx_std_17)
+  target_compile_options(test_self_collision_field PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_definitions(test_self_collision_field PRIVATE
+    TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    REPO_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
+  target_link_libraries(test_self_collision_field ${PROJECT_NAME} ${PROJECT_NAME}_controller)
 endif()
 
 ament_package()

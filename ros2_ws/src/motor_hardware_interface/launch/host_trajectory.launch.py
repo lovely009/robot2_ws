@@ -18,6 +18,7 @@ from motor_hardware_interface.helpers import (
     default_gravity_joint_effort_gains, disabled_gravity_joints, gravity_excluded_joints,
     gravity_ignored_joints, resolve_gravity_urdf,
 )
+from motor_hardware_interface.self_collision_pusher import resolve_collision_assets
 from motor_hardware_interface.topic_bridge import BridgeError
 from motor_hardware_interface.transmission_bridge import (
     default_joint_limits_file, load_persisted_joint_limits,
@@ -127,12 +128,20 @@ def gravity_urdf_file(urdf_file, joints):
 
 
 def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_urdf=None,
-                          ignored_gravity_joints=None, assumed_zero_gravity_joints=None):
+                          ignored_gravity_joints=None, assumed_zero_gravity_joints=None,
+                          collision_urdf='', collision_srdf='', collision_enabled=False,
+                          collision_margin_m=0.01):
     nodes = {joint.get('name'): joint for joint in ET.parse(urdf_file).getroot().findall('joint')}
     gravity_parameters = {
         'joints': list(joints), 'urdf_file': gravity_urdf or urdf_file,
         'enabled': False, 'effort_gain': 1.0,
+        'collision_enabled': bool(collision_enabled and collision_urdf),
+        'collision_margin_m': float(collision_margin_m),
     }
+    if collision_urdf:
+        gravity_parameters['collision_urdf_file'] = str(collision_urdf)
+    if collision_srdf:
+        gravity_parameters['collision_srdf_file'] = str(collision_srdf)
     if ignored_gravity_joints:
         gravity_parameters['ignored_joints'] = list(ignored_gravity_joints)
     if assumed_zero_gravity_joints:
@@ -176,8 +185,6 @@ def control_urdf_file(config_file, urdf_file):
         dedicated = source.with_name(source.name.replace('.standalone.urdf', '.hil.urdf'))
         if dedicated.is_file():
             return str(dedicated)
-        if source.name == 'full_body_robot.standalone.urdf':
-            raise ValueError('full_body_robot 缺少 HIL 控制 URDF，请运行 build_hil_config.py')
     return urdf_file
 
 
@@ -205,7 +212,8 @@ def _big_core_prefix():
 
 
 def launch_control_stack(context):
-    config_file = LaunchConfiguration('motor_config_file').perform(context)
+    original_config_file = LaunchConfiguration('motor_config_file').perform(context)
+    config_file = original_config_file
     urdf_file = control_urdf_file(config_file, LaunchConfiguration('urdf_file').perform(context))
     temporary = tempfile.TemporaryDirectory(prefix='host-trajectory-')
     motor_ids = LaunchConfiguration('motor_ids').perform(context)
@@ -239,12 +247,28 @@ def launch_control_stack(context):
         + gravity_excluded_joints(config_file)
     ))
     assumed_zero_gravity = disabled_gravity_joints(config_file)
+    collision_urdf, collision_srdf = resolve_collision_assets(resolved_gravity_urdf)
+    raw_col_enabled = LaunchConfiguration('collision_enabled').perform(context).lower()
+    if raw_col_enabled == 'auto':
+        # Fail-safe rollout: auto-enable L1 elastic collision in simulation, keep false on real hardware until HIL sign-off.
+        collision_enabled = bool(collision_urdf) and (
+            hardware_plugin != 'motor_hardware_interface/MicroRosSystem'
+        )
+    else:
+        collision_enabled = raw_col_enabled == 'true'
+        if collision_enabled and not collision_urdf:
+            raise ValueError(
+                f'已显式启用 collision_enabled=true，但未找到 {resolved_gravity_urdf} 对应的碰撞 URDF/SRDF 资产'
+            )
     with open(parameters_file, 'w', encoding='utf-8') as handle:
         yaml.safe_dump(controller_parameters(joints, resolved_urdf,
                                              joint_effort_gains=joint_effort_gains,
                                              gravity_urdf=resolved_gravity_urdf,
                                              ignored_gravity_joints=ignored_gravity,
-                                             assumed_zero_gravity_joints=assumed_zero_gravity),
+                                             assumed_zero_gravity_joints=assumed_zero_gravity,
+                                             collision_urdf=collision_urdf,
+                                             collision_srdf=collision_srdf,
+                                             collision_enabled=collision_enabled),
                        handle, sort_keys=False)
     def cleanup(context):
         temporary.cleanup()
@@ -265,7 +289,9 @@ def launch_control_stack(context):
                              '--controller-manager', '/host_control/controller_manager', '--inactive'])
     client = Node(package='motor_hardware_interface', executable='workbench_control.py',
                   name='workbench_control', output='screen', parameters=[{
-                      'config_file': config_file, 'urdf_file': urdf_file,
+                      'config_file': config_file,
+                      'full_config_file': original_config_file,
+                      'urdf_file': urdf_file,
                       'model_name': model_name,
                       'joint_limits_file': limits_file,
                       'publish_joint_states': LaunchConfiguration(
@@ -299,6 +325,8 @@ def generate_launch_description():
                               description='ros2_control 硬件插件（实机 MicroRosSystem / 仿真 MotorSimSystem）'),
         DeclareLaunchArgument('gravity_config_file', default_value='',
                               description='可选重力补偿分关节增益 YAML（joint_effort_gains: {joint: gain}）'),
+        DeclareLaunchArgument('collision_enabled', default_value='auto', choices=['auto', 'true', 'false'],
+                              description='是否启用 200Hz 自碰撞 1cm 弹性排斥力场（auto: 仿真默认开启、实机默认关闭）'),
         DeclareLaunchArgument('joint_limits_file', default_value='',
                               description='持久化关节软限位 JSON 路径；留空时按 model 自动使用 XDG 数据目录'),
         OpaqueFunction(function=launch_control_stack),

@@ -1894,8 +1894,8 @@ def test_gravity_subset_error_validates_full_body_limbs_and_incomplete_subtrees(
         analyze_gravity_subset, gravity_ignored_joints, gravity_subset_error, resolve_gravity_urdf,
     )
 
-    urdf = Path(__file__).parents[2] / 'robot_description/models/full_body_robot/urdf/full_body_robot.urdf'
-    hil_urdf = Path(__file__).parents[2] / 'robot_description/models/full_body_robot/urdf/full_body_robot.hil.urdf'
+    urdf = Path(__file__).parents[2] / 'robot_description/models/robot2/urdf/robot2.urdf'
+    hil_urdf = Path(__file__).parents[2] / 'robot_description/models/robot2/urdf/robot2.standalone.urdf'
     assert urdf.is_file()
     left_arm = [
         'left_scapula_yaw', 'left_scapula_roll', 'left_shoulder_pitch',
@@ -2246,12 +2246,21 @@ def test_ros_empty_trajectory_cancel_in_enable_hold_and_follow_preserves_motors_
     assert gateway._mode == 'follow'
     assert peer.states['follow_controller'] == 'active'
 
-    # Subsequent trajectory playback proceeds without motors being disabled.
+    # Subsequent trajectory playback proceeds without motors being disabled,
+    # and holds final position on completion when gravity compensation is off
+    # so /motor/command continues renewing the MCU lease.
     send_trajectory(peer, trajectory_id=41)
     assert wait_for(lambda: len(peer.goals) == 1 and gateway._mode == 'trajectory')
     assert len(peer.hardware_stops) == stops_before
     peer.outcome = 'succeeded'
-    assert wait_for(lambda: not gateway._runs and gateway._mode == 'stopped')
+    assert wait_for(
+        lambda: not gateway._runs
+        and gateway._last_trajectory_state is not None
+        and gateway._last_trajectory_state.completed
+        and not gateway._last_trajectory_state.active
+    )
+    assert gateway._mode == 'trajectory'
+    assert peer.states['trajectory_controller'] == 'active'
     peer.outcome = None
 
     # Manual follow mode also ignores empty JointTrajectory() without broadcasting /control/stop.
@@ -2267,7 +2276,15 @@ def test_ros_empty_trajectory_cancel_in_enable_hold_and_follow_preserves_motors_
 
     # Cancelling while a trajectory goal is pending acceptance must not broadcast /control/stop either.
     peer.outcome = 'succeeded'
-    assert wait_for(lambda: not gateway._runs and gateway._mode == 'stopped')
+    assert wait_for(
+        lambda: not gateway._runs
+        and gateway._last_trajectory_state is not None
+        and gateway._last_trajectory_state.trajectory_id == 42
+        and gateway._last_trajectory_state.completed
+        and not gateway._last_trajectory_state.active
+    )
+    assert gateway._mode == 'trajectory'
+    assert peer.states['trajectory_controller'] == 'active'
     peer.outcome = None
     peer.goal_gate.clear()
     send_trajectory(peer, trajectory_id=43)
@@ -2539,6 +2556,135 @@ def test_workbench_control_main_uses_single_threaded_executor(monkeypatch):
     wc.main([])
     assert ('spin',) in events
     assert not hasattr(wc, 'MultiThreadedExecutor')
+
+
+def test_joint_trajectory_accepts_and_scales_quintic_accelerations(files):
+    model = wc.WorkbenchModel(*files)
+    measured = model.feedback(feedback(), NOW)
+
+    # Valid C2 quintic trajectory (P + V + A) passes through intact
+    ok_msg = JointTrajectory(joint_names=['yaw'], points=[
+        JointTrajectoryPoint(
+            positions=[0.3], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1)),
+        JointTrajectoryPoint(
+            positions=[0.6], velocities=[0.4], accelerations=[0.2],
+            time_from_start=wc.Duration(sec=2)),
+        JointTrajectoryPoint(
+            positions=[0.8], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=3)),
+    ])
+    res = model.joint_trajectory(ok_msg, measured, NOW, linear=False)
+    assert all(len(pt.accelerations) == 3 for pt in res.points)
+    assert res.points[1].velocities[0] == pytest.approx(0.4)
+    assert res.points[1].accelerations[0] == pytest.approx(0.2)
+    assert res.points[1].accelerations[1:] == pytest.approx([0.0, 0.0])
+
+    # Overspeed quintic trajectory (well within position bounds) scales time by s, V by 1/s, A by 1/s^2
+    fast_msg = JointTrajectory(joint_names=['yaw'], points=[
+        JointTrajectoryPoint(
+            positions=[0.0], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1)),
+        JointTrajectoryPoint(
+            positions=[0.35], velocities=[1.8], accelerations=[0.5],
+            time_from_start=wc.Duration(sec=1, nanosec=100_000_000)),
+        JointTrajectoryPoint(
+            positions=[0.7], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1, nanosec=200_000_000)),
+    ])
+    scaled = model.joint_trajectory(fast_msg, measured, NOW, linear=False)
+    dt_orig = 0.1
+    dt_scaled = (wc.stamp_ns(scaled.points[1].time_from_start)
+                 - wc.stamp_ns(scaled.points[0].time_from_start)) / 1e9
+    ratio = dt_scaled / dt_orig
+    assert ratio > 1.5
+    assert scaled.points[1].velocities[0] == pytest.approx(1.8 / ratio, rel=1e-2)
+    assert scaled.points[1].accelerations[0] == pytest.approx(0.5 / (ratio * ratio), rel=1e-2)
+    assert '轨迹已按速度限位降至' in model.last_clamp_notice
+
+
+def test_joint_trajectory_rejects_invalid_quintic_inputs(files):
+    model = wc.WorkbenchModel(*files)
+    measured = model.feedback(feedback(), NOW)
+
+    # Linear trajectory must reject accelerations
+    lin_msg = JointTrajectory(joint_names=['yaw'], points=[
+        JointTrajectoryPoint(
+            positions=[0.4], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1)),
+    ])
+    with pytest.raises(ValueError, match='线性轨迹不支持 acceleration'):
+        model.joint_trajectory(lin_msg, measured, NOW, linear=True)
+
+    # Partial accelerations across waypoints must be rejected
+    partial_msg = JointTrajectory(joint_names=['yaw'], points=[
+        JointTrajectoryPoint(
+            positions=[0.4], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1)),
+        JointTrajectoryPoint(
+            positions=[0.6], velocities=[0.0],
+            time_from_start=wc.Duration(sec=2)),
+    ])
+    with pytest.raises(ValueError, match='同时提供或省略 acceleration'):
+        model.joint_trajectory(partial_msg, measured, NOW, linear=False)
+
+    # Non-finite acceleration must be rejected
+    nan_msg = JointTrajectory(joint_names=['yaw'], points=[
+        JointTrajectoryPoint(
+            positions=[0.4], velocities=[0.0], accelerations=[math.nan],
+            time_from_start=wc.Duration(sec=1)),
+    ])
+    with pytest.raises(ValueError):
+        model.joint_trajectory(nan_msg, measured, NOW, linear=False)
+
+
+def test_joint_trajectory_quintic_overshoot_damping_and_local_coupled_preservation(coupled_files):
+    model = wc.WorkbenchModel(*coupled_files)
+    state = feedback()
+    state.position = [-0.4, -0.4, 0.0]
+    state.velocity = [0.0, 0.0, 0.0]
+    measured = model.feedback(state, NOW)
+
+    # 1) Huge acceleration near soft upper limit (+1.0) causes quintic overshoot -> safely damped
+    overshoot_msg = JointTrajectory(joint_names=['elbow'], points=[
+        JointTrajectoryPoint(
+            positions=[0.95], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=1)),
+        JointTrajectoryPoint(
+            positions=[0.98], velocities=[0.0], accelerations=[50.0],
+            time_from_start=wc.Duration(sec=2)),
+        JointTrajectoryPoint(
+            positions=[0.95], velocities=[0.0], accelerations=[0.0],
+            time_from_start=wc.Duration(sec=3)),
+    ])
+    safe_res = model.joint_trajectory(overshoot_msg, measured, NOW, linear=False)
+    assert safe_res.points[1].accelerations[2] == pytest.approx(0.0)
+
+    # 2) Coupled CAD overshoot on segment 2->3 only damps segment 2->3 endpoints,
+    #    preserving smooth non-zero velocity & acceleration on earlier segment 0->1.
+    # Invalid corner is around (yaw > 0.5, pitch > 0.5) in coupled_files fixture.
+    coupled_msg = JointTrajectory(joint_names=['yaw', 'pitch'], points=[
+        JointTrajectoryPoint(
+            positions=[-0.2, -0.2], velocities=[0.2, 0.2], accelerations=[0.1, 0.1],
+            time_from_start=wc.Duration(sec=1)),
+        JointTrajectoryPoint(
+            positions=[0.0, 0.0], velocities=[0.2, 0.2], accelerations=[0.05, 0.05],
+            time_from_start=wc.Duration(sec=2)),
+        JointTrajectoryPoint(
+            positions=[0.5, 0.5], velocities=[0.5, 0.5], accelerations=[0.0, 0.0],
+            time_from_start=wc.Duration(sec=3)),
+        JointTrajectoryPoint(
+            positions=[0.5, 0.5], velocities=[-0.5, -0.5], accelerations=[0.0, 0.0],
+            time_from_start=wc.Duration(sec=4)),
+    ])
+    coupled_res = model.joint_trajectory(coupled_msg, measured, NOW, linear=False)
+    # Earlier smooth waypoint (index 0) retains its non-zero velocity & acceleration!
+    assert coupled_res.points[0].velocities[0] == pytest.approx(0.2)
+    assert coupled_res.points[0].accelerations[0] == pytest.approx(0.1)
+    # Offending boundary endpoints (index 2 & 3) were locally damped so the bulge stays valid
+    assert abs(coupled_res.points[2].velocities[0]) < 0.5
+    assert abs(coupled_res.points[3].velocities[0]) < 0.5
+    assert '耦合关节已投影至可行域' in model.last_clamp_notice
 
 
 

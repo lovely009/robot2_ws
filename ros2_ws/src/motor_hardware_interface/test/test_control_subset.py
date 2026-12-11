@@ -7,7 +7,7 @@ from motor_hardware_interface.control_subset import materialize_control_subset
 
 def test_spatial_subset_preserves_parameters_and_rejects_split_group(tmp_path):
     from ament_index_python.packages import get_package_share_directory
-    driver = Path(get_package_share_directory('robot_description')) / 'models/full_body_robot/config/motor_driver.yaml'
+    driver = Path(get_package_share_directory('robot_description')) / 'models/robot2/config/motor_driver.yaml'
     original = next(g for g in Model.load(str(driver)).groups if g.actuators == ['motor_04', 'motor_05'])
     for ids in ('4', '5'):
         with pytest.raises(ValueError):
@@ -97,9 +97,9 @@ def test_full_body_motor_1_requires_only_its_own_joint_feedback(tmp_path):
     from ament_index_python.packages import get_package_share_directory
     from motor_hardware_interface.workbench_control import WorkbenchModel
     from sensor_msgs.msg import JointState
-    model=Path(get_package_share_directory('robot_description'))/'models/full_body_robot'
+    model=Path(get_package_share_directory('robot_description'))/'models/robot2'
     config=materialize_control_subset(str(model/'config/motor_driver.yaml'),'1',tmp_path)
-    mapping=WorkbenchModel(config,str(model/'urdf/full_body_robot.urdf'))
+    mapping=WorkbenchModel(config,str(model/'urdf/robot2.urdf'))
     assert list(mapping.ids.values())==[1]
     assert mapping.joint_names==['waist_yaw']
     frame=JointState(name=['waist_yaw'],position=[0.],velocity=[0.],effort=[0.])
@@ -131,12 +131,12 @@ def test_full_body_gravity_excluded_motors_keep_default_high_stiffness():
     from ament_index_python.packages import get_package_share_directory
     from motor_hardware_interface import workbench_control as wc
 
-    model_dir = Path(get_package_share_directory('robot_description')) / 'models/full_body_robot'
+    model_dir = Path(get_package_share_directory('robot_description')) / 'models/robot2'
     mapping = wc.WorkbenchModel(
         str(model_dir / 'config/motor_driver.yaml'),
-        str(model_dir / 'urdf/full_body_robot.urdf'),
+        str(model_dir / 'urdf/robot2.urdf'),
     )
-    expected_excluded = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23}
+    expected_excluded = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23, 38, 39, 40, 41, 42, 43, 44, 45}
     assert mapping.gravity_excluded_motor_ids == expected_excluded
     assert 8 not in mapping.gravity_excluded_motor_ids
     assert 8 in mapping.gravity_eligible_motor_ids
@@ -166,7 +166,7 @@ def test_full_body_gravity_excluded_motors_keep_default_high_stiffness():
 
 def test_full_body_subset_filters_default_gravity_joint_effort_gains(tmp_path):
     from ament_index_python.packages import get_package_share_directory
-    model_dir = Path(get_package_share_directory('robot_description')) / 'models/full_body_robot'
+    model_dir = Path(get_package_share_directory('robot_description')) / 'models/robot2'
     driver = str(model_dir / 'config/motor_driver.yaml')
 
     mixed = yaml.safe_load(Path(materialize_control_subset(driver, '8,24', tmp_path)).read_text())['motor_hardware']

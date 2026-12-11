@@ -39,14 +39,14 @@ source install/setup.bash
 ros2 launch robot_bringup robot.launch.py
 ```
 
-打开 `http://localhost:8080/workbench/`。默认模型为 `full_body_robot`，模型、Agent 和控制会话在页面中选择。启动时电机保持失能。单端口 FastAPI BFF 同时提供页面与 WebSocket 遥测/控制接口，并校验同源来源。启动参数见 [robot_bringup](ros2_ws/src/robot_bringup/README.md)。
+打开 `http://localhost:8080/workbench/`。默认模型为 `robot2`，模型、Agent 和控制会话在页面中选择。启动时电机保持失能。单端口 FastAPI BFF 同时提供页面与 WebSocket 遥测/控制接口，并校验同源来源。启动参数见 [robot_bringup](ros2_ws/src/robot_bringup/README.md)。
 
 ## 控制与设备维护
 
 - 滑块目标通过 `/control/joint_target` 交给连续跟随控制器，动作通过 `/control/trajectory` 交给 JTC。
 - `/motor/submit_policy` 提交使能或失能策略，`/control/stop` 停止运动。状态通过关节反馈、TF、IMU 和 `/control/status` 回传。
-- 模型切换、停止或断连后，重新操作需要显式使能并提交新目标。会话恢复流程见 [主机控制](docs/architecture/host-synchronized-control.md)。
-- 设备页提供只读查询、清错、失能态设零，以及 CERB 方向设置和驱动板参数保存。写入条件和保存范围见 [设备参数](docs/architecture/motor-device-parameter-settings.md)。
+- 模型切换、停止或断连后，重新操作需要显式使能并提交新目标。
+- 设备页提供只读查询、清错、失能态设零，以及 CERB 方向设置和驱动板参数保存。
 - MCU 容量和频率在 `micro_ros_firmware/include/firmware_config.h` 配置。W25 电机记录在启动时读取。
 
 控制器、轨迹插值和限位参数见 [motor_hardware_interface](ros2_ws/src/motor_hardware_interface/README.md)。模拟电机和 HIL 用法见 [robot_sim](ros2_ws/src/robot_sim/README.md)。
@@ -66,6 +66,6 @@ colcon test-result --verbose
 
 ## 资料
 
-[文档索引](docs/README.md)汇总架构、测量报告与硬件资料。[模型说明](ros2_ws/src/robot_description/README.md)介绍模型目录和标定来源。
+[文档索引](docs/README.md)汇总各包说明与硬件资料。[模型说明](ros2_ws/src/robot_description/README.md)介绍模型目录和标定来源。
 
 `build/`、`install/`、`log/`、`.pio/`、`node_modules/` 和网页构建输出均为本地产物。

@@ -260,8 +260,18 @@ static uint8_t g_bus_off_recover_pending[NATIVE_BUS_COUNT] = {0U};
 static const uint32_t kBusOffMinRecoverIntervalMs = 20U;
 
 uint32_t can_bsp_bus_off_count(uint8_t bus_index) {
+  if (bus_index == FIRMWARE_CAN4_INDEX) {
+    return mcp2518fd_bus_off_count();
+  }
   return bus_index < NATIVE_BUS_COUNT
       ? __atomic_load_n(&g_bus_off_count[bus_index], __ATOMIC_RELAXED) : 0U;
+}
+
+uint32_t can_bsp_tx_loss_count(uint8_t bus_index) {
+  if (bus_index == FIRMWARE_CAN4_INDEX) {
+    return mcp2518fd_bus_off_count() + mcp2518fd_tx_flush_count();
+  }
+  return can_bsp_bus_off_count(bus_index);
 }
 
 void can_bsp_service_bus_off(uint32_t now_ms) {

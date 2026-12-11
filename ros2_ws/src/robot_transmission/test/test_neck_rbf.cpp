@@ -194,4 +194,77 @@ TEST_F(NeckRbfTest, RejectsInconsistentManifoldAndBounds) {
     std::invalid_argument);
 }
 
+TEST_F(NeckRbfTest, SupportsDynamicCenterCountAndRejectsShapeMismatch) {
+  // 15-pose PlasticNeck calibration model (sigma=25.0)
+  std::ofstream(root_ / "transmissions.yaml") <<
+    "transmissions:\n"
+    "  neck_rbf:\n"
+    "    plugin: robot_transmission/NeckRbfTransmission\n"
+    "    actuators: [neck_servo_1, neck_servo_2, neck_servo_3, neck_servo_4, neck_servo_5, neck_servo_6, neck_servo_7, neck_servo_8]\n"
+    "    joints: [neck_yaw, neck_pitch, neck_roll]\n"
+    "    parameters:\n"
+    "      sigma: \"25.000000\"\n"
+    "      centers: \"0.000000 0.000000 0.000000 25.000000 0.000000 0.000000 -25.000000 0.000000 0.000000 0.000000 33.000000 0.000000 0.000000 -31.000000 0.000000 0.000000 0.000000 31.000000 0.000000 0.000000 -30.000000 -12.500000 -15.500000 -15.000000 -12.500000 -15.500000 15.500000 -12.500000 16.500000 -15.000000 -12.500000 16.500000 15.500000 12.500000 -15.500000 -15.000000 12.500000 -15.500000 15.500000 12.500000 16.500000 -15.000000 12.500000 16.500000 15.500000\"\n"
+    "      weights: \"-143.351061 -196.254199 -706.134907 -907.411956 12.484565 -44.094597 174.100080 272.561367 341.412586 -182.900996 -234.119967 -478.623479 -881.627722 185.227632 129.969619 -45.113115 -1008.952391 -1046.324607 199.082745 -280.483866 -64.353330 -515.884752 222.556147 221.140320 29.625072 -146.608116 -401.196217 -730.022945 -403.140304 -175.399299 325.130378 228.769886 -189.698761 -499.823208 -239.406097 -560.680824 -219.592763 136.930913 204.350018 199.693027 -219.518918 -413.003407 -550.640063 -665.603988 -396.242267 104.935786 444.702285 477.004750 -150.117736 -103.742405 -379.634517 -645.660008 -148.503181 63.551716 -40.022061 137.922957 651.119587 628.033533 136.834188 316.567076 -195.901818 48.602446 47.524254 0.636508 627.955008 680.479415 49.854133 501.416335 34.903598 130.027159 -366.947240 -519.633687 207.894446 335.360813 239.952912 713.927417 105.782841 214.407906 -214.206758 -294.944509 533.696540 513.878318 296.180566 404.193091 288.428488 430.441173 -289.350018 -198.301342 -155.686150 161.550350 282.758519 649.516275 427.440034 -222.995464 -156.173024 -190.242873 -217.819417 197.727048 540.894495 523.762343 613.865470 -142.976244 -140.295389 -17.595394 -97.499543 -127.129973 329.174165 447.780253 473.718212 128.503577 71.847083 75.494515 -209.059263 198.757433 436.400045 711.324276 352.738177 -341.277953 -413.185375 -347.392410\"\n"
+    "      linear: \"2043.259448 1976.074737 2117.669227 2058.416291 1886.022785 2081.321890 2109.347870 2079.934391 -18.495295 -19.319746 6.812426 5.478092 -3.252388 -4.285000 -0.002087 -0.695175 -0.177554 1.177803 -7.425246 8.046570 -6.352681 4.500546 -19.707739 -19.302886 0.604131 0.050939 6.973536 7.124102 5.429309 5.860457 1.599524 1.914589\"\n"
+    "      joint_to_rbf_index: \"2 1 0\"\n"
+    "      joint_signs: \"1 1 1\"\n"
+    "      rot_min_deg: \"-25.000000 -31.000000 -30.000000\"\n"
+    "      rot_max_deg: \"25.000000 33.000000 31.000000\"\n"
+    "      rot_margin_deg: \"5.0\"\n"
+    "      max_inverse_residual_raw: \"250.0\"\n";
+
+  auto model = rt::Model::load((root_ / "driver.yaml").string());
+  const std::vector<std::array<double, 3>> poses{
+    {0.0, 0.0, 0.0},
+    {25.0, 0.0, 0.0},
+    {-25.0, 0.0, 0.0},
+    {0.0, 33.0, 0.0},
+    {0.0, -31.0, 0.0},
+    {0.0, 0.0, 31.0},
+    {0.0, 0.0, -30.0},
+    {12.5, -15.5, 15.5},
+  };
+  for (const auto &rot : poses) {
+    const rt::AxisMap q_in{
+      {"neck_yaw", rt::Axis(rot[2] * kRadPerDeg)},
+      {"neck_pitch", rt::Axis(rot[1] * kRadPerDeg)},
+      {"neck_roll", rt::Axis(rot[0] * kRadPerDeg)},
+    };
+    const auto a = model.joint_to_actuator(q_in);
+    const auto q_back = model.actuator_to_joint(a);
+    EXPECT_NEAR(q_back.at("neck_yaw").position, rot[2] * kRadPerDeg, 1e-6);
+    EXPECT_NEAR(q_back.at("neck_pitch").position, rot[1] * kRadPerDeg, 1e-6);
+    EXPECT_NEAR(q_back.at("neck_roll").position, rot[0] * kRadPerDeg, 1e-6);
+  }
+
+  // Neutral pose (0,0,0) maps exactly to 180 deg (raw 2048 -> actuator 0 rad)
+  const auto a_zero = model.joint_to_actuator({
+    {"neck_yaw", rt::Axis(0.0)},
+    {"neck_pitch", rt::Axis(0.0)},
+    {"neck_roll", rt::Axis(0.0)},
+  });
+  for (std::size_t s = 0; s < 8; ++s) {
+    EXPECT_NEAR(a_zero.at("neck_servo_" + std::to_string(s + 1)).position, 0.0, 1e-5);
+  }
+
+  // Reject mismatched centers / weights counts
+  std::ofstream(root_ / "transmissions.yaml") <<
+    "transmissions:\n"
+    "  neck_rbf:\n"
+    "    plugin: robot_transmission/NeckRbfTransmission\n"
+    "    actuators: [neck_servo_1, neck_servo_2, neck_servo_3, neck_servo_4, neck_servo_5, neck_servo_6, neck_servo_7, neck_servo_8]\n"
+    "    joints: [neck_yaw, neck_pitch, neck_roll]\n"
+    "    parameters:\n"
+    "      sigma: \"25.0\"\n"
+    "      centers: \"0 0 0 10 0 0\"\n"
+    "      weights: \"1 2 3 4 5 6 7 8\"\n"
+    "      linear: \"2048 2048 2048 2048 2048 2048 2048 2048 1 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0 0 0 0 0\"\n"
+    "      joint_to_rbf_index: \"2 1 0\"\n"
+    "      joint_signs: \"1 1 1\"\n"
+    "      rot_min_deg: \"-25 -31 -30\"\n"
+    "      rot_max_deg: \"25 33 31\"\n";
+  EXPECT_THROW(rt::Model::load((root_ / "driver.yaml").string()), std::invalid_argument);
+}
+
 }  // namespace

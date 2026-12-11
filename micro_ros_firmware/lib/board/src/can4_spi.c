@@ -9,7 +9,7 @@ static bool spi3_initialized = false;
 static bool adc1_vbat_ready = false;
 static uint32_t g_cached_ext_power_mv = 0U;
 static uint8_t g_cached_ext_power_valid = 0U;
-enum { TRANSFER_TIMEOUT_US = 100 };
+enum { TRANSFER_TIMEOUT_US = 400 };
 
 // DMA1 不能访问 DTCM，调用方的栈也可能在可缓存内存。D2 暂存区由 MPU 设为非缓存。
 static uint8_t dma_tx[CAN4_SPI_MAX_BYTES] __attribute__((section(".dma_noinit"), aligned(32)));
@@ -98,28 +98,49 @@ bool can4_spi_init(void) {
 }
 
 static bool transfer_polled(const uint8_t *tx, uint8_t *rx, uint16_t length) {
-  // 短寄存器访问；最多预装 8 字节，给 RX FIFO 保留余量。
-  const uint32_t start_us = getCurrentMicros();
+  // 短事务轮询：H723 SPI3 拥有 16 字节硬件 FIFO，在途字节严格 <16 从根源杜绝 RX OVR；
+  // 每次有收发进展即刷新截止起点，防止 500Hz 下高优先级 FDCAN/USB ISR 抢占造成伪超时。
+  uint32_t progress_us = getCurrentMicros();
   uint16_t sent = 0, received = 0;
   MODIFY_REG(SPI3->CR2, SPI_CR2_TSIZE, length);
   SPI3->IFCR = SPI_CLEAR;
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+  GPIOB->BSRR = (uint32_t)GPIO_PIN_9 << 16U;
   SET_BIT(SPI3->CR1, SPI_CR1_SPE);
   SET_BIT(SPI3->CR1, SPI_CR1_CSTART);
   bool complete = false;
-  do {
-    uint32_t status = SPI3->SR;
-    if (status & SPI_ERRORS) break;
-    if ((status & SPI_SR_RXP) && received < length)
+  for (;;) {
+    if (SPI3->SR & SPI_ERRORS) break;
+    bool progressed = false;
+    while ((SPI3->SR & SPI_SR_RXP) != 0U && received < length) {
       rx[received++] = *(volatile uint8_t *)&SPI3->RXDR;
-    if ((status & SPI_SR_TXP) && sent < length && sent - received < 8)
+      progressed = true;
+    }
+    while ((SPI3->SR & SPI_SR_TXP) != 0U && sent < length &&
+           (uint16_t)(sent - received) < 15U) {
       *(volatile uint8_t *)&SPI3->TXDR = tx[sent++];
-    if (received == length && (status & SPI_SR_EOT)) {
+      progressed = true;
+    }
+    if (received == length && (SPI3->SR & SPI_SR_EOT) != 0U) {
       complete = true;
       break;
     }
-  } while ((uint32_t)(getCurrentMicros() - start_us) < TRANSFER_TIMEOUT_US);
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+    const uint32_t now_us = getCurrentMicros();
+    if (progressed) {
+      progress_us = now_us;
+      continue;
+    }
+    if ((uint32_t)(now_us - progress_us) >= TRANSFER_TIMEOUT_US) {
+      while ((SPI3->SR & SPI_SR_RXP) != 0U && received < length) {
+        rx[received++] = *(volatile uint8_t *)&SPI3->RXDR;
+      }
+      if ((SPI3->SR & SPI_ERRORS) == 0U && received == length &&
+          (SPI3->SR & SPI_SR_EOT) != 0U) {
+        complete = true;
+      }
+      break;
+    }
+  }
+  GPIOB->BSRR = GPIO_PIN_9;
   CLEAR_BIT(SPI3->CR1, SPI_CR1_SPE);
   SPI3->IFCR = SPI_CLEAR;
   return complete;
@@ -142,11 +163,13 @@ static void finish_dma_from_isr(void) {
   uint32_t status = SPI3->SR;
   uint32_t flags = DMA1->LISR;
   uint32_t elapsed = TIM23->CNT;
-  // 先观察 EOT 和两路 TC，最后查 UIF；二者同时挂起时按超时处理。
+  // 若无错 EOT 与双路 DMA TC 均已完成，即使优先级 6 的 IRQ 晚于 TIM23 UIF 响应，传输本身仍成功。
   bool expired = (TIM23->SR & TIM_SR_UIF) != 0U;
-  bool valid_eot = !expired && (status & (SPI_SR_EOT | SPI_ERRORS)) == SPI_SR_EOT &&
+  bool clean_eot = (status & (SPI_SR_EOT | SPI_ERRORS)) == SPI_SR_EOT &&
                    !(flags & DMA_ERRORS);
-  bool wait_tail = valid_eot && (flags & DMA_DONE) != DMA_DONE;
+  bool dma_done = (flags & DMA_DONE) == DMA_DONE;
+  bool valid_eot = clean_eot && (dma_done || !expired);
+  bool wait_tail = valid_eot && !dma_done;
   SPI3->IER = 0U;
   TIM23->DIER = 0U;
   if (!wait_tail) {
@@ -156,7 +179,7 @@ static void finish_dma_from_isr(void) {
   if (!valid_eot) {
     if (expired) ++g_can4_dma_diag.timeouts;
     CLEAR_BIT(SPI3->CR1, SPI_CR1_SPE);
-  } else if (elapsed > g_can4_dma_diag.max_eot_us) {
+  } else if (!expired && elapsed > g_can4_dma_diag.max_eot_us) {
     g_can4_dma_diag.max_eot_us = elapsed;
   }
   GPIOB->BSRR = GPIO_PIN_9; // EOT 或超时，均及时释放 nCS
@@ -222,16 +245,34 @@ static bool transfer_dma(const uint8_t *tx, uint8_t *rx, uint16_t length, bool m
     const uint32_t wait_start = HAL_GetTick();
     while (dma_state == WAIT_TASK) {
       const uint32_t elapsed = HAL_GetTick() - wait_start;
-      if (elapsed >= 2U) {
+      if (elapsed >= 1U) {
         break;
       }
-      (void)can4_spi_wait_dma(2U - elapsed);
+      (void)can4_spi_wait_dma(1U - elapsed);
     }
   } else {
     // TX 从调度器出队到 UINC|TXREQ 之间不让低优先级任务插入（~40 us 短等，不进 C-Sleep）。
-    while (dma_state == WAIT_EVENT) __NOP();
+    const uint32_t spin_start_us = getCurrentMicros();
+    while (dma_state == WAIT_EVENT) {
+      if ((uint32_t)(getCurrentMicros() - spin_start_us) >= (TRANSFER_TIMEOUT_US + 100U)) {
+        break;
+      }
+      __NOP();
+    }
   }
   bool ok = dma_state == COMPLETE;
+  if (!ok && dma_state == COMPLETE) {
+    ok = true;
+  } else if (!ok && (dma_state == WAIT_TASK || dma_state == WAIT_EVENT)) {
+    const uint32_t status = SPI3->SR;
+    const uint32_t flags = DMA1->LISR;
+    if ((status & (SPI_SR_EOT | SPI_ERRORS)) == SPI_SR_EOT &&
+        !(flags & DMA_ERRORS) && (flags & DMA_DONE) == DMA_DONE) {
+      ok = true;
+    } else {
+      ++g_can4_dma_diag.timeouts;
+    }
+  }
   while (dma_state == WAIT_DMA_TAIL) {
     // EOT 按时到达但末拍 RX DMA 晚观察到 TC：先判错误与双 TC，最后才判 UIF 超时。
     uint32_t flags = DMA1->LISR;

@@ -369,7 +369,7 @@ def test_unit_log_accepts_contract_units(unit: str) -> None:
     response = BenchManager._on_get_unit_log(node, _Request(), _Response())
 
     assert response.ok
-    assert ['journalctl', '--user', '-u', unit, '-n', '40',
+    assert ['journalctl', '--user', '-b', '-u', unit, '-n', '40',
             '--output=cat', '--no-pager'] in systemd.commands()
 
 

@@ -6,9 +6,10 @@ import json
 import threading
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 
+from ...actions import save_bvh_action
 from ...models import enumerate_arm_models
 from ...motion_catalog import source_statuses
 from ...motion_playback import _load_trajectory
@@ -16,9 +17,13 @@ from ...vdmocap_import import ImportConflict, import_capture
 from ...vdmocap_live import parse_live_endpoint
 from ..context import BffContext, get_ctx, json_object_guard
 from ..schemas import (
+    MotionBvhUploadRequest,
+    MotionBvhUploadResponse,
     MotionJobConvertRequest,
     MotionJobCreateRequest,
     MotionJobResponse,
+    MotionLibraryResponse,
+    MotionLibraryRetryRequest,
     MotionSourcesResponse,
     MotionSourcesStatusRequest,
     MotionSourcesStatusResponse,
@@ -36,6 +41,59 @@ router = APIRouter()
 @router.get('/api/motion/sources', response_model=MotionSourcesResponse)
 async def get_motion_sources(ctx: BffContext = Depends(get_ctx)) -> MotionSourcesResponse:
     return MotionSourcesResponse(sources=await asyncio.to_thread(ctx.motion_jobs.sources))
+
+
+@router.get('/api/motion/library', response_model=MotionLibraryResponse)
+async def get_motion_library(
+    model: str = Query(default=''),
+    ctx: BffContext = Depends(get_ctx),
+) -> MotionLibraryResponse:
+    snap = await asyncio.to_thread(ctx.motion_autoparser.snapshot, model or None)
+    return MotionLibraryResponse(**snap)
+
+
+@router.post(
+    '/api/motion/library/upload',
+    response_model=MotionBvhUploadResponse,
+    dependencies=[json_object_guard(max_bytes=_MAX_IMPORT_BYTES, require_owner=True)],
+)
+async def upload_motion_bvh(
+    body: MotionBvhUploadRequest,
+    ctx: BffContext = Depends(get_ctx),
+) -> MotionBvhUploadResponse:
+    try:
+        entry = await asyncio.to_thread(
+            save_bvh_action,
+            str(ctx.resolved_web_root),
+            body.name,
+            body.text,
+            overwrite=body.overwrite,
+        )
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={'error': '同名 BVH 动作已存在；确认覆盖后重试', 'exists': True},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail={'error': f'BVH 写入失败：{exc}'}) from exc
+    ctx.motion_autoparser.enqueue_now(entry['name'])
+    return MotionBvhUploadResponse(ok=True, action=entry)
+
+
+@router.post(
+    '/api/motion/library/retry',
+    response_model=MotionLibraryResponse,
+    dependencies=[json_object_guard(max_bytes=4096, require_owner=True)],
+)
+async def retry_motion_library(
+    body: MotionLibraryRetryRequest,
+    ctx: BffContext = Depends(get_ctx),
+) -> MotionLibraryResponse:
+    ctx.motion_autoparser.retry(body.name)
+    snap = await asyncio.to_thread(ctx.motion_autoparser.snapshot)
+    return MotionLibraryResponse(**snap)
 
 
 @router.post(
@@ -103,6 +161,8 @@ async def convert_motion_job(
             body.mapping,
             remember=bool(body.remember_mapping),
         )
+        if body.remember_mapping:
+            ctx.motion_autoparser.notify_template_saved()
         return MotionJobResponse(**res)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={'error': str(exc)}) from exc
@@ -171,7 +231,9 @@ async def import_vdmocap(
 ) -> VdmocapImportResponse:
     payload = body.model_dump(exclude_none=True)
     try:
-        return VdmocapImportResponse(**await asyncio.to_thread(import_capture, ctx.motion_jobs, payload))
+        res = await asyncio.to_thread(import_capture, ctx.motion_jobs, payload)
+        ctx.motion_autoparser.notify_library_changed()
+        return VdmocapImportResponse(**res)
     except (FileExistsError, ImportConflict) as exc:
         raise HTTPException(status_code=409, detail={'error': str(exc)}) from exc
     except (ValueError, TypeError) as exc:

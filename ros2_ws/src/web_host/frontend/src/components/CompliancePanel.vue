@@ -145,9 +145,13 @@ const equivalentKp = computed(() => {
 function loadStoredAngles(model: string, joints: string[]) {
   const next: Record<string, number> = {};
   let stored: Record<string, number> = {};
+  let hasStored = false;
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${model}`);
-    if (raw) stored = JSON.parse(raw) || {};
+    if (raw) {
+      stored = JSON.parse(raw) || {};
+      hasStored = Object.keys(stored).length > 0;
+    }
   } catch {
     stored = {};
   }
@@ -156,6 +160,9 @@ function loadStoredAngles(model: string, joints: string[]) {
     next[name] = Number.isFinite(v) ? v : 0;
   }
   anglesDeg.value = next;
+  if (!hasStored && joints.length) {
+    void loadStandingPose(true);
+  }
 }
 
 function saveStoredAngles() {
@@ -258,11 +265,11 @@ function zeroAllAngles() {
   for (const j of modelJoints.value) next[j.name] = 0;
   anglesDeg.value = next;
   saveStoredAngles();
-  returnStatus.value = "已归零全部标准姿态角度";
+  returnStatus.value = "已填入标定零位（全轴 0°）";
 }
 
-async function loadStandingPose() {
-  returnStatus.value = "";
+async function loadStandingPose(silent = false) {
+  if (!silent) returnStatus.value = "";
   try {
     const resp = await fetch(`/robot_sim/models/${encodeURIComponent(MODEL)}/config/standing.json`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -273,10 +280,14 @@ async function loadStandingPose() {
       if (Number.isFinite(rad)) next[j.name] = Number(((rad * 180) / Math.PI).toFixed(2));
     }
     anglesDeg.value = next;
-    saveStoredAngles();
-    returnStatus.value = "已加载 standing.json 标准站姿";
+    if (!silent) {
+      saveStoredAngles();
+      returnStatus.value = "已加载标准姿态（standing.json）";
+    }
   } catch (e) {
-    returnStatus.value = `加载站姿失败：${e instanceof Error ? e.message : String(e)}`;
+    if (!silent) {
+      returnStatus.value = `加载标准姿态失败：${e instanceof Error ? e.message : String(e)}`;
+    }
   }
 }
 
@@ -456,8 +467,8 @@ async function submitReturnMode(enabled: boolean) {
         <div class="compliance-box">
           <div class="compliance-row">
             <button type="button" class="tiny-btn secondary" :disabled="returnBusy || !modelJoints.length" @click="captureCurrentPose">采集当前姿态</button>
-            <button type="button" class="tiny-btn secondary" :disabled="returnBusy || !modelJoints.length" @click="loadStandingPose">加载站姿</button>
-            <button type="button" class="tiny-btn secondary" :disabled="returnBusy || !modelJoints.length" @click="zeroAllAngles">全部归零</button>
+            <button type="button" class="tiny-btn secondary" :disabled="returnBusy || !modelJoints.length" @click="() => loadStandingPose()">标准姿态</button>
+            <button type="button" class="tiny-btn secondary" :disabled="returnBusy || !modelJoints.length" @click="zeroAllAngles">标定零位</button>
           </div>
           <input v-model="jointSearch" type="search" class="joint-filter" placeholder="筛选标准姿态关节…" aria-label="筛选标准姿态关节" />
           <div class="angle-table">

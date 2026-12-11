@@ -26,7 +26,28 @@ def _bound_pair(bound):
     return float(bound[0]), float(bound[1])
 
 
-def _constraints_sha256(limits: dict, velocity_limit: float) -> str:
+def _load_reference_pose(directory: Path) -> dict[str, float] | None:
+    """Load config/standing.json (standard starting pose) when present for the model."""
+    path = directory / 'config' / 'standing.json'
+    if not path.is_file():
+        return None
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict):
+        raise ValueError('standing.json 格式错误（须为关节角度映射对象）')
+    pose: dict[str, float] = {}
+    for k, v in raw.items():
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f'standing.json 关节 {k} 角度非法')
+        pose[str(k)] = fv
+    return pose
+
+
+def _constraints_sha256(
+    limits: dict,
+    velocity_limit: float,
+    reference_pose: dict[str, float] | None = None,
+) -> str:
     """Hash only semantic retargeting constraints (ignore flange_limits & YAML formatting)."""
     canonical = {
         'joint_limits': {
@@ -36,13 +57,17 @@ def _constraints_sha256(limits: dict, velocity_limit: float) -> str:
         'coupled_limits': limits.get('coupled_limits', {}),
         'velocity_limit_rad_s': float(velocity_limit),
     }
+    if reference_pose:
+        canonical['reference_pose'] = {
+            name: float(val) for name, val in sorted(reference_pose.items())
+        }
     return hashlib.sha256(
         json.dumps(canonical, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
 
 
 def _limits_config_path(directory):
-    for filename in ('simulation_limits.yaml', 'motion_preview_limits.yaml'):
+    for filename in ('coupled_limits.yaml', 'simulation_limits.yaml', 'motion_preview_limits.yaml'):
         path = directory / 'config' / filename
         if path.is_file():
             return path
@@ -68,16 +93,20 @@ def registered_simulation(request, models_root):
     if request['urdf_text'].replace('\r\n', '\n') != source:
         raise ValueError('模型已更新或与模型库不一致，请重新导入')
     config_bytes = config_path.read_bytes()
+    standing_path = directory / 'config' / 'standing.json'
+    standing_bytes = standing_path.read_bytes() if standing_path.is_file() else b''
     cache_key = (
         str(directory),
         config_path.name,
         hashlib.sha256(config_bytes).digest(),
+        hashlib.sha256(standing_bytes).digest(),
         hashlib.sha256(source.encode('utf-8')).digest(),
     )
     cached = _SIMULATION_CACHE.get(cache_key)
     if cached is not None:
         return copy.deepcopy(cached)
     limits = yaml.load(config_bytes, Loader=_YAML_LOADER)
+    reference_pose = _load_reference_pose(directory)
     robot = ET.fromstring(source)
     joints = [joint for joint in robot.findall('joint') if joint.get('type') != 'fixed']
     if set(limits['joint_limits']) != {joint.get('name') for joint in joints}:
@@ -93,7 +122,8 @@ def registered_simulation(request, models_root):
         # This rate is an offline preview cap, not a calibrated motor specification.
         element.attrib.update(lower=str(lower), upper=str(upper), velocity=str(math.pi), effort='0')
     result = {'directory': directory, 'limits': limits,
-              'config_sha256': _constraints_sha256(limits, math.pi),
+              'reference_pose': reference_pose,
+              'config_sha256': _constraints_sha256(limits, math.pi, reference_pose),
               'urdf_text': ET.tostring(robot, encoding='unicode'), 'velocity_limit_rad_s': math.pi}
     _SIMULATION_CACHE[cache_key] = copy.deepcopy(result)
     while len(_SIMULATION_CACHE) > _SIMULATION_CACHE_LIMIT:
@@ -106,6 +136,9 @@ def position_filter(simulation, names):
               for name, bound in simulation['limits']['joint_limits'].items()}
     workspace = CoupledLimits(simulation['limits'].get('coupled_limits', {}), names)
     workspace.validate(dict.fromkeys(names, 0.))
+    ref_pose = simulation.get('reference_pose')
+    if isinstance(ref_pose, dict):
+        workspace.validate({name: float(ref_pose.get(name, 0.0)) for name in names})
 
     def project(previous, requested, max_step):
         result = workspace.project_step(limits, dict(zip(names, previous)),
@@ -137,9 +170,10 @@ def cad_preview(simulation, names, positions):
     config_path = _limits_config_path(directory)
     if config_path is None:
         raise ValueError('仿真限位已更新，请重新导入动作')
-    current = yaml.safe_load(config_path.read_bytes())
-    if _constraints_sha256(current, simulation['velocity_limit_rad_s']) != simulation['config_sha256']:
-        raise ValueError('仿真限位已更新，请重新导入动作')
+    current = yaml.load(config_path.read_bytes(), Loader=_YAML_LOADER)
+    current_ref = _load_reference_pose(directory)
+    if _constraints_sha256(current, simulation['velocity_limit_rad_s'], current_ref) != simulation['config_sha256']:
+        raise ValueError('仿真限位或标准姿态已更新，请重新导入动作')
     model_path = directory / 'mujoco' / f'{directory.name}.xml'
     if not model_path.is_file():
         return None

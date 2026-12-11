@@ -63,6 +63,37 @@ def viewer_position_mode(model) -> bool:
     return True
 
 
+def apply_world_parameters(model, *, gravity: bool = True, spawn_z: float = 0.0) -> None:
+    """Apply runtime MuJoCo world parameters (gravity toggle and root spawn height offset)."""
+    if not gravity:
+        model.opt.gravity[:] = 0.0
+    if spawn_z != 0.0:
+        free_joints = [
+            i for i in range(model.njnt)
+            if model.jnt_type[i] == mujoco.mjtJoint.mjJNT_FREE
+        ]
+        if free_joints:
+            for jid in free_joints:
+                qadr = int(model.jnt_qposadr[jid])
+                model.qpos0[qadr + 2] += spawn_z
+                if model.nkey > 0:
+                    model.key_qpos[:, qadr + 2] += spawn_z
+        elif model.nbody > 1:
+            model.body_pos[1, 2] += spawn_z
+
+
+def _scalar_joint_tables(model):
+    """Return (names, qpos_adr, dof_adr) for 1-DOF scalar joints (excluding free/ball roots)."""
+    scalar = [
+        i for i in range(model.njnt)
+        if model.jnt_type[i] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+    ]
+    names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i) for i in scalar]
+    qpos_adr = np.array([model.jnt_qposadr[i] for i in scalar], dtype=int)
+    dof_adr = np.array([model.jnt_dofadr[i] for i in scalar], dtype=int)
+    return names, qpos_adr, dof_adr
+
+
 def initialize_data(model):
     data = mujoco.MjData(model)
     standing = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, 'Standing')
@@ -90,6 +121,8 @@ class MujocoEffortBridge(Node):
         self._last_viewer_sync = 0.0
         command_timeout_s = float(self.declare_parameter("command_timeout_s", 0.5).value)
         headless = bool(self.declare_parameter("headless", False).value)
+        self._gravity_enabled = bool(self.declare_parameter("gravity", True).value)
+        self._spawn_z = float(self.declare_parameter("spawn_z", 0.0).value)
         self.position_input = bool(self.declare_parameter('position_input', False).value)
         self.registered_topic = str(
             self.declare_parameter(
@@ -112,22 +145,14 @@ class MujocoEffortBridge(Node):
         else:
             self._spec = None
             self.model = mujoco.MjModel.from_xml_path(model_path)
+        apply_world_parameters(self.model, gravity=self._gravity_enabled, spawn_z=self._spawn_z)
         self.data = initialize_data(self.model)
         self.viewer_position = viewer_position_mode(self.model)
         if self.position_input and not self.viewer_position:
             raise RuntimeError('position_input 要求模型使用位置执行器')
         self.position_targets = None
-        # MJCF 关节顺序：用于 /joint_states 的名字与 qpos/qvel/qfrc 的取址
-        self.joint_names = [
-            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
-            for index in range(self.model.njnt)
-        ]
-        self.qpos_address = np.array(
-            [self.model.jnt_qposadr[i] for i in range(self.model.njnt)]
-        )
-        self.dof_address = np.array(
-            [self.model.jnt_dofadr[i] for i in range(self.model.njnt)]
-        )
+        # MJCF 标量关节顺序：用于 /joint_states 的名字与 qpos/qvel/qfrc 的取址（自动排除 7-DOF freejoint）
+        self.joint_names, self.qpos_address, self.dof_address = _scalar_joint_tables(self.model)
         self.steps_per_tick = max(
             1, int(round(speed / (control_hz * self.model.opt.timestep)))
         )
@@ -249,6 +274,7 @@ class MujocoEffortBridge(Node):
         self.hold = UnregisteredInputHold(self._spec, input_names, self.hold_groups)
         # 加等式后重新编译：关节/执行器顺序不变，命令下标仍然有效。
         self.model = self.hold.model
+        apply_world_parameters(self.model, gravity=self._gravity_enabled, spawn_z=self._spawn_z)
         self.model.opt.gravity[:] = base_gravity
         self.model.opt.timestep = base_timestep
         self.steps_per_tick = max(
@@ -256,16 +282,7 @@ class MujocoEffortBridge(Node):
         self.data = initialize_data(self.model)
         for command_index, actuator in self.command_pairs:
             self.command[command_index] = self.data.ctrl[actuator]
-        self.joint_names = [
-            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
-            for index in range(self.model.njnt)
-        ]
-        self.qpos_address = np.array(
-            [self.model.jnt_qposadr[i] for i in range(self.model.njnt)]
-        )
-        self.dof_address = np.array(
-            [self.model.jnt_dofadr[i] for i in range(self.model.njnt)]
-        )
+        self.joint_names, self.qpos_address, self.dof_address = _scalar_joint_tables(self.model)
         self.hold.attach(self.data)
         self._declare_position_gains()
         # 注册表到达前，把所有输入轴固定在模型启动姿态。

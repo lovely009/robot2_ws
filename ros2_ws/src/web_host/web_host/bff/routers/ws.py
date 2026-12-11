@@ -1,6 +1,7 @@
 """Unified WebSocket (/ws) telemetry and control endpoint."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -65,6 +66,14 @@ async def ws_endpoint(
                 await ws.send_text(json.dumps({'op': 'subscribed', 'channels': active}))
                 now_mono = time.monotonic()
                 for ch in requested:
+                    if ch == 'motion:library':
+                        snap_lib = await asyncio.to_thread(ctx.motion_autoparser.snapshot)
+                        await ws.send_text(dumps_strict({
+                            'channel': 'motion:library',
+                            'server_ts_ms': int(time.time() * 1000),
+                            'data': snap_lib,
+                        }))
+                        continue
                     if ch in CHANNEL_TOPICS and ch != 'telemetry:events':
                         snap, _cnt, rx_hz = ctx.gateway.latest_channel(ch)
                         if snap is not None:
@@ -83,7 +92,7 @@ async def ws_endpoint(
                 active = ctx.hub.unsubscribe(cid, list(msg.get('channels') or []))
                 await ws.send_text(json.dumps({'op': 'subscribed', 'channels': active}))
             elif op == 'heartbeat':
-                ok = ctx.lease.heartbeat(cid, msg.get('token'))
+                ok = await asyncio.to_thread(ctx.lease.heartbeat, cid, msg.get('token'))
                 await ws.send_text(json.dumps({
                     'op': 'pong',
                     'client_ts_ms': msg.get('client_ts_ms'),
@@ -102,6 +111,13 @@ async def ws_endpoint(
                         'op': 'error',
                         'code': 'lease_required',
                         'detail': '未持有控制权或页面只读',
+                    }))
+                    continue
+                if op == 'control:joint_target' and ctx.is_playback_active():
+                    await ws.send_text(json.dumps({
+                        'op': 'error',
+                        'code': 'playback_active',
+                        'detail': '动作正在播放中，请先取消播放再发送关节目标',
                     }))
                     continue
                 topic = (
@@ -132,6 +148,18 @@ async def ws_endpoint(
     except WebSocketDisconnect:
         pass
     finally:
-        if ctx.hub.remove(cid, ws):
-            ctx.lease.on_client_disconnected(cid)
+        removed = ctx.hub.remove(cid, ws)
         ctx.lease.set_connected_clients(ctx.hub.client_count)
+        if removed:
+            keep_finite = ctx.is_finite_playback_for_owner(cid)
+            if not keep_finite and ctx.lease.cached_token_for(cid):
+                try:
+                    await asyncio.shield(
+                        asyncio.to_thread(
+                            ctx.lease.on_client_disconnected,
+                            cid,
+                            keep_for_finite_playback=False,
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    pass

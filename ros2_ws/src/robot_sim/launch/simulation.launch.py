@@ -777,24 +777,7 @@ def launch_simulation(context):
         )
     if transport == "multi" and controller_mode != "firmware":
         raise RuntimeError("multi-channel transport requires firmware mode")
-    if backend == "mujoco" and not _bool(
-        LaunchConfiguration("gravity").perform(context)
-    ):
-        # Gazebo 的 gravity 走 xacro 参数；MJCF 的重力在生成期就固定了，运行期没有开关。
-        # 静默忽略会让人以为"已关重力"，所以直接拒绝。
-        raise RuntimeError(
-            "backend:=mujoco 不支持 gravity:=false：MJCF 的重力在生成期固定"
-            "（models/<模型>/tools/build_mujoco_model.py），运行期没有对应开关"
-        )
-    if backend == "mujoco" and (
-        not _bool(LaunchConfiguration("fixed_base").perform(context))
-        or spawn_z != 0.0
-    ):
-        # 同理：生成高度与基座焊接都写进 MJCF，gazebo.launch.py 的这两个参数到不了 MuJoCo。
-        raise RuntimeError(
-            "backend:=mujoco 不支持 spawn_z/fixed_base：MJCF 的生成高度与基座"
-            "在生成期固定（models/<模型>/tools/build_mujoco_model.py）"
-        )
+    fixed_base = _bool(LaunchConfiguration("fixed_base").perform(context))
 
     share = Path(get_package_share_directory("robot_description"))
     model = LaunchConfiguration("model").perform(context)
@@ -878,10 +861,12 @@ def launch_simulation(context):
         if not isinstance(model_file, str) or Path(model_file).name != model_file:
             raise RuntimeError('simulation.mujoco_model must be an MJCF filename')
         mujoco_model = share / "models" / model / "mujoco" / model_file
+        if not fixed_base and not mujoco_model.name.endswith(".floating.xml"):
+            mujoco_model = mujoco_model.with_name(f"{mujoco_model.stem}.floating.xml")
         if not mujoco_model.is_file():
             raise RuntimeError(
                 f"model '{model}' has no MuJoCo model; expected {mujoco_model} "
-                f"(生成：python3 models/{model}/tools/build_mujoco_model.py)"
+                f"(生成：python3 models/{model}/tools/sync_robot2_assets.py)"
             )
         # mujoco.launch.py 的 robot_state_publisher 用 standalone URDF 渲染
         # robot_description；缺它 rsp 会「起来了但模型是空的」，所以一并 fail fast。
@@ -1099,6 +1084,9 @@ def launch_simulation(context):
                 "joint_names": ",".join(joint_order),
                 "mujoco_model": str(mujoco_model),
                 "headless": LaunchConfiguration("headless"),
+                "gravity": LaunchConfiguration("gravity"),
+                "fixed_base": LaunchConfiguration("fixed_base"),
+                "spawn_z": LaunchConfiguration("spawn_z"),
                 "position_input": str(control_mode == 'position').lower(),
                 "hold_groups": json.dumps(hold_groups, ensure_ascii=False),
             }.items(),
@@ -1186,7 +1174,7 @@ def launch_simulation(context):
         # Reply to every 20 ms CERB SYNC on the USB-CAN FD position HIL path.
         # Allow 5 ms of SYNC jitter before the wall-clock fallback, and fit
         # even all 37 full-body IDs in one window.
-        position_usb_hil = (model in ("full_body_robot", "full_body_with_neck") and control_mode == "position"
+        position_usb_hil = (model == "robot2" and control_mode == "position"
                             and (bridge_plant or not simulator_only) and transport == "multi"
                             and all(isinstance(route, dict) and route.get("transport") == "usbcanfd"
                                     for route in routes))
@@ -1282,6 +1270,12 @@ def launch_simulation(context):
                 control_urdf = model_dir / "urdf" / f"{model}.urdf"
             if not control_urdf.is_file():
                 raise RuntimeError(f"host control URDF does not exist: {control_urdf}")
+            sim_col_enabled = (
+                "true"
+                if (model_dir / "urdf" / f"{model}.rl.urdf").is_file()
+                and (model_dir / "urdf" / f"{model}.srdf").is_file()
+                else "false"
+            )
             actions.append(IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(
                     hardware_share / "launch" / "host_trajectory.launch.py")),
@@ -1289,6 +1283,7 @@ def launch_simulation(context):
                     "motor_config_file": str(host_driver_config), "urdf_file": str(control_urdf),
                     "model": model, "start_controllers": "false",
                     "publish_joint_states": "false", "publish_robot_state": "false",
+                    "collision_enabled": sim_col_enabled,
                 }.items()))
         if start_web_host:
             actions.append(
@@ -1402,7 +1397,7 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "model",
-                default_value="full_body_robot",
+                default_value="robot2",
                 description="models/ 下含 simulation_topology.yaml 的模型目录",
             ),
             DeclareLaunchArgument(

@@ -16,6 +16,7 @@
 #include "time_utils.h"
 #include "can4_spi.h"
 #include "can_bsp.h"
+#include "mcp2518fd.h"
 #include "fdcan.h"
 #include "micro_ros_task.h"
 #include "motor_config_contract.hpp"
@@ -352,18 +353,18 @@ void motor_rt_copy_diagnostics(motor_rt_diagnostics_t *out) {
       g_control_mailbox.command.invalid_snapshot_count;
   out->mailbox_rejected_policy = g_control_mailbox.policy_rejected_count +
       g_control_mailbox.policy.invalid_policy_count;
-  taskEXIT_CRITICAL();
-  // ring 溢出在 lib/board 侧，堆余量只有本任务能问（内核不感知堆）。
+  // CAN4 多字段诊断快照与每总线计数纳入同一临界区，防止高优先级 motor_rt 抢占撕裂。
   static_assert(MOTOR_CONTROL_MAX_BUSES == CAN_RX_BUS_COUNT,
       "总线数契约：内核与 fdcan 必须一致");
   for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     can_rx_ring_t *ring = can_bsp_rx_ring(bus);
     out->ring_drop[bus] = ring != nullptr ? can_rx_ring_overflow_count(ring) : 0U;
-  }
-  for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     out->rx_hw_lost[bus] = can_bsp_rx_hw_lost(bus);
     out->tx_frame_count[bus] = can_bsp_tx_frame_count(bus);
+    out->bus_off_count[bus] = can_bsp_bus_off_count(bus);
   }
+  mcp2518fd_copy_diag(&out->can4);
+  taskEXIT_CRITICAL();
   out->heap_free = (uint32_t)xPortGetFreeHeapSize();
   out->rt_overrun_count = g_rt_overrun_count.load(std::memory_order_relaxed);
 }
@@ -546,7 +547,7 @@ static void pump_tx_schedulers(void) {
       }
     }
     const uint32_t physical_budget =
-        bus == FIRMWARE_CAN4_INDEX ? 4U : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
+        bus == FIRMWARE_CAN4_INDEX ? MCP2518FD_TX_SLOTS : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
     (void)motor_tx_router_pump_budget(&g_tx_router, scheduler, bus,
         physical_budget, submit_routed_tx, nullptr);
   }
@@ -868,6 +869,10 @@ static void motor_rt_task_fn(void *pv_parameters) {
     // Consume an already queued, fresh replacement at this same boundary
     // before judging the previous snapshot's absolute deadline. Ownership
     // revocation above still wins. No cached target or deadline is extended.
+    for (uint8_t bus = 0U; bus < CAN_TX_BUS_COUNT; ++bus) {
+      motor_control_note_tx_loss(g_motor_control, bus,
+          can_bsp_tx_loss_count(bus), now_ms);
+    }
     motor_control_service(g_motor_control, now_ms);
     sustain_discovery_sync(now_ms);
 

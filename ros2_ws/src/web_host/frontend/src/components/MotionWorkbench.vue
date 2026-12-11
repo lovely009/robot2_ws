@@ -4,6 +4,7 @@ import { Upload, Play, Pause, RotateCcw, Download, Check, ArrowRight, Radio } fr
 import LiveMotionPreview from './LiveMotionPreview.vue';
 import { createMotionPreview } from '../renderers/motionPreview';
 import { bffClient } from '../api/bff_client';
+import { useWorkbenchStore } from '../stores/workbench';
 
 type Mapping = { mode?: undefined; torso: string; source_to_robot: number[][];
   arms: Record<string, { source: string[]; robot: string[] }> };
@@ -22,6 +23,7 @@ type Job = { id: string; state: 'mapping' | 'running' | 'done' | 'failed'; progr
     orientation_max_deg?: number; direction_max_deg?: number }; error?: string };
 type Preview = { times: number[]; duration: number };
 const props = defineProps<{ currentModel: string }>();
+const workbenchStore = useWorkbenchStore();
 const bvh = ref<File>();
 const urdf = ref<File>();
 const sources = ref<string[]>([]);
@@ -30,8 +32,10 @@ const checkingSaved = ref(false);
 const savedStatusError = ref('');
 const models = ref<string[]>([]);
 const bvhSource = ref('');
+const savedModel = localStorage.getItem('web_host.model');
+const LEGACY_MODELS = new Set(['full_body_with_neck', 'full_body_robot']);
 const robotModel = ref(props.currentModel || new URLSearchParams(location.search).get('model')
-  || localStorage.getItem('web_host.model') || 'full_body_robot');
+  || (savedModel && !LEGACY_MODELS.has(savedModel) ? savedModel : '') || 'robot2');
 const catalogLoading = ref(true);
 const modelChosen = ref(false);
 const upAxis = ref('auto');
@@ -87,6 +91,23 @@ watch(() => props.currentModel, name => {
 });
 watch([robotModel, urdf, upAxis, scale, catalogLoading], () => {
   void refreshSavedSources();
+});
+watch(() => workbenchStore.motionLibraryRevision, () => {
+  const snap = workbenchStore.motionLibrary;
+  if (!snap || !Array.isArray(snap.items)) return;
+  const nextNames = snap.items.map(item => item.name);
+  if (JSON.stringify(nextNames) !== JSON.stringify(sources.value)) {
+    sources.value = nextNames;
+    if (bvhSource.value && !nextNames.includes(bvhSource.value)) {
+      bvhSource.value = nextNames[0] || '';
+    } else if (!bvhSource.value && !bvh.value && nextNames.length) {
+      bvhSource.value = nextNames[0] || '';
+    }
+  }
+  if (!urdf.value && (!snap.model || snap.model === robotModel.value)
+      && upAxis.value === 'auto' && scale.value === .01) {
+    savedSources.value = Object.fromEntries(snap.items.map(item => [item.name, item.state === 'ready']));
+  }
 });
 
 async function modelText(modelName: string, file?: File) {

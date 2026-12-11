@@ -1,0 +1,31 @@
+# 统一动作播放与平滑回初始位 Action（/playback/play_action）。
+# Goal
+string kind                # "action"（默认/空串） | "return_to_zero"
+string action_name         # kind=="action" 时必填；kind=="return_to_zero" 忽略
+string model               # 空串自动读取当前活跃模型
+float32 speed              # <= 0 默认 1.0
+bool loop                  # kind=="return_to_zero" 强制 false
+bool return_to_zero
+string[] regions           # 空表示全部可控部位（若同时传 joint_names 则以 joint_names 为准）
+string[] joint_names       # 精确关节列表（局部回零用，防部位映射扩大范围；耦合组必须完整）
+bool preempt               # true 时打断同 owner 当前动作并平滑切换
+bool confirm_unprotected   # true 时放行设备侧限位保护关闭的电机
+string source              # "web" | "http" | "ros"（空默认 "ros"；BFF 强制写死）
+string client_id           # HTTP/Web 必填；ROS 直调留空时复用固定托管身份 "ros:action_player"
+string token               # HTTP/Web 必填；ROS 传自有租约时填写
+bool force_lease           # true 时允许抢占当前持锁者（跨 owner 抢占触发 /control/stop，需重新使能）
+string pin
+bool release_lease_on_finish  # 仅对 ROS 自动托管租约生效（默认 false：播完保留正常 TTL）
+---
+# Result
+bool ok
+string run_id
+string final_phase         # "done" | "canceled" | "error"
+string error_code
+string error_message
+uint16[] unprotected_motor_ids
+uint32 rounds_completed
+uint32 elapsed_ms
+---
+# Feedback
+PlaybackStatus status

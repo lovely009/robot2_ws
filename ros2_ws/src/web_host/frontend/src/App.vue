@@ -164,16 +164,17 @@ function activeChannels(): string[] {
     "telemetry:transmission",
     "telemetry:bench",
     "telemetry:motor_state",
+    "telemetry:playback",
   ];
   if (screen.value === "run") {
-    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:events", "telemetry:neck_state");
+    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:events", "telemetry:neck_state", "motion:library");
     if (observe.value && observation.value === "imu") ch.push("telemetry:imu", "telemetry:imu_temp");
   } else if (screen.value === "sim") {
     ch.push("telemetry:joints", "telemetry:sim_position");
   } else if (screen.value === "teach") {
     ch.push("telemetry:motor_motion", "telemetry:events", "telemetry:neck_state");
   } else if (screen.value === "motion") {
-    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion");
+    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "motion:library");
   }
   return ch;
 }

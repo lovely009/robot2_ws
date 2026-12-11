@@ -7060,6 +7060,148 @@ static void test_phase1_p0_safety_invariants() {
   }
 }
 
+static void test_tx_loss_p0_rearm() {
+  // 1) bus 3 上电机发 DISABLE 且已出队，纪元推进后重新挂起 DISABLE 并计入 p0_rearm；
+  //    同纪元及初始 epoch=0 为空操作；不误伤其他总线与 ENABLE 电机。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    motor_control_set_agent_connected(&ctx, true, 100U);
+    assert(motor_control_set_authorization(&ctx, true, 100U));
+
+    // bus 3 轴 1（将走 DISABLE）、bus 3 轴 2（将保持 ENABLE）、bus 0 轴 3（将走 DISABLE）
+    motor_protocol_raw_frame_t f1 = vaxor_reply(1, 0.0, 0.0, 0.0, 100U);
+    f1.bus_index = 3U;
+    motor_protocol_raw_frame_t f2 = vaxor_reply(2, 0.0, 0.0, 0.0, 100U);
+    f2.bus_index = 3U;
+    motor_protocol_raw_frame_t f3 = vaxor_reply(3, 0.0, 0.0, 0.0, 100U);
+    f3.bus_index = 0U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    motor_control_on_raw_frame(&ctx, &f2);
+    motor_control_on_raw_frame(&ctx, &f3);
+    assert(motor_control_bind_profile(&ctx, 1, 0, 100U));
+    assert(motor_control_bind_profile(&ctx, 2, 0, 100U));
+    assert(motor_control_bind_profile(&ctx, 3, 0, 100U));
+    // 绑定后补一帧真实反馈建立运动新鲜度（首帧在绑定前解码为 NaN）
+    f1.rx_tick_ms = f2.rx_tick_ms = f3.rx_tick_ms = 102U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    motor_control_on_raw_frame(&ctx, &f2);
+    motor_control_on_raw_frame(&ctx, &f3);
+    enable_test_motor(&ctx, 1, 101U);
+    enable_test_motor(&ctx, 2, 101U);
+    enable_test_motor(&ctx, 3, 101U);
+
+    motor_control_command_snapshot_t snap = make_snapshot(1, 105U);
+    snapshot_add(&snap, 1, 0.1f, 0.0f, 0.0f);
+    snapshot_add(&snap, 2, 0.2f, 0.0f, 0.0f);
+    snapshot_add(&snap, 3, 0.3f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 105U));
+    // 跳过 500ms 错峰使能，让 bus 0 与 bus 3 都完成使能
+    f1.rx_tick_ms = f2.rx_tick_ms = f3.rx_tick_ms = 610U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    motor_control_on_raw_frame(&ctx, &f2);
+    motor_control_on_raw_frame(&ctx, &f3);
+    snap = make_snapshot(2, 610U);
+    snapshot_add(&snap, 1, 0.1f, 0.0f, 0.0f);
+    snapshot_add(&snap, 2, 0.2f, 0.0f, 0.0f);
+    snapshot_add(&snap, 3, 0.3f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 610U));
+    motor_protocol_tx_frame_t tx_buf[MOTOR_CONTROL_MAX_TX_PENDING];
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+    assert(entry_of(&ctx, 1)->last_p0_kind == MOTOR_CONTROL_P0_ENABLE);
+    assert(entry_of(&ctx, 2)->last_p0_kind == MOTOR_CONTROL_P0_ENABLE);
+    assert(entry_of(&ctx, 3)->last_p0_kind == MOTOR_CONTROL_P0_ENABLE);
+
+    // 仅失能轴 1（bus 3）与轴 3（bus 0）；轴 2（bus 3）保持 ENABLE
+    motor_control_disable_mask(&ctx, (1ULL << 0U) | (1ULL << 2U), 620U);
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+    assert(entry_of(&ctx, 1)->last_p0_kind == MOTOR_CONTROL_P0_DISABLE);
+    assert(!entry_of(&ctx, 1)->p0_pending);
+    assert(entry_of(&ctx, 2)->last_p0_kind == MOTOR_CONTROL_P0_ENABLE);
+    assert(entry_of(&ctx, 3)->last_p0_kind == MOTOR_CONTROL_P0_DISABLE);
+
+    // epoch=0 首次调用为空操作
+    motor_control_note_tx_loss(&ctx, 3U, 0U, 621U);
+    assert(!entry_of(&ctx, 1)->p0_pending);
+    assert(ctx.p0_rearm_count == 0U);
+
+    // bus 3 纪元推进到 1：仅轴 1 重新挂起，轴 2（ENABLE）与轴 3（bus 0）不受影响
+    motor_control_note_tx_loss(&ctx, 3U, 1U, 622U);
+    assert(entry_of(&ctx, 1)->p0_pending && entry_of(&ctx, 1)->p0_kind == MOTOR_CONTROL_P0_DISABLE);
+    assert(!entry_of(&ctx, 2)->p0_pending);
+    assert(!entry_of(&ctx, 3)->p0_pending);
+    assert(ctx.p0_rearm_count == 1U);
+    assert((motor_control_take_tx_cancellations(&ctx) & (1ULL << 0U)) != 0U);
+
+    // 已 pending 的轴不重复计数（推进 epoch=2 时轴 1 仍未出队）
+    motor_control_note_tx_loss(&ctx, 3U, 2U, 623U);
+    assert(ctx.p0_rearm_count == 1U);
+
+    // 相同纪元重复调用为空操作；service 后产出 bus 3 轴 1 的 P0 DISABLE 帧
+    motor_control_note_tx_loss(&ctx, 3U, 2U, 624U);
+    motor_control_service(&ctx, 625U);
+    const size_t n = flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING);
+    bool found_disable = false;
+    for (size_t i = 0U; i < n; ++i) {
+      if (tx_buf[i].bus_index == 3U && tx_buf[i].tx_class == MOTOR_PROTOCOL_TX_CLASS_P0 &&
+          tx_buf[i].tx_slot == 0U) {
+        found_disable = true;
+      }
+    }
+    assert(found_disable);
+    motor_control_diagnostics_t diag = {};
+    motor_control_copy_diagnostics(&ctx, &diag);
+    assert(diag.p0_rearm == 1U);
+  }
+
+  // 2) SOFT_STOP 受 may_move 门控，且重新挂起的 P0 在送出前阻止运动帧。
+  {
+    motor_control_context_t ctx;
+    motor_control_init(&ctx, g_adapters, 2);
+    motor_control_set_agent_connected(&ctx, true, 100U);
+    assert(motor_control_set_authorization(&ctx, true, 100U));
+    motor_protocol_raw_frame_t f1 = vaxor_reply(1, 0.0, 0.0, 0.0, 100U);
+    f1.bus_index = 3U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    assert(motor_control_bind_profile(&ctx, 1, 0, 100U));
+    f1.rx_tick_ms = 102U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    enable_test_motor(&ctx, 1, 101U);
+    motor_control_command_snapshot_t snap = make_snapshot(1, 105U);
+    snapshot_add(&snap, 1, 0.1f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 105U));
+    motor_protocol_tx_frame_t tx_buf[MOTOR_CONTROL_MAX_TX_PENDING];
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+
+    // 处于 SAFE_STOP 态时即使授权与反馈仍新鲜，tx_loss 也必须立即重挂 SOFT_STOP（不得等到 100ms 后才失能），
+    // 且重挂期间阻塞运动帧，直到 P0 出队。
+    motor_control_soft_stop_all(&ctx, 110U);
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+    assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_SAFE_STOP);
+    assert(entry_of(&ctx, 1)->last_p0_kind == MOTOR_CONTROL_P0_SOFT_STOP);
+    motor_control_note_tx_loss(&ctx, 3U, 1U, 115U);
+    assert(entry_of(&ctx, 1)->p0_pending && entry_of(&ctx, 1)->p0_kind == MOTOR_CONTROL_P0_SOFT_STOP);
+    assert(ctx.p0_rearm_count == 1U);
+    assert(!motor_control_target_valid(&ctx, 0U, 115U));
+    motor_control_hold_step(&ctx, 115U);
+    assert(count_tx_class(&ctx, MOTOR_PROTOCOL_TX_CLASS_P1) == 0U);
+
+    // service 重发 SOFT_STOP 出队后，再经新快照恢复 ACTIVE（may_move=true 且 lifecycle=ACTIVE）：
+    // 此时 tx_loss 不得误重放已过时的 SOFT_STOP。
+    motor_control_service(&ctx, 116U);
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+    f1.rx_tick_ms = 120U;
+    motor_control_on_raw_frame(&ctx, &f1);
+    snap = make_snapshot(2, 120U);
+    snapshot_add(&snap, 1, 0.2f, 0.0f, 0.0f);
+    assert(motor_control_apply_command_snapshot(&ctx, &snap, 120U));
+    while (flush_tx(&ctx, tx_buf, MOTOR_CONTROL_MAX_TX_PENDING) > 0U) {}
+    assert(entry_of(&ctx, 1)->lifecycle == MOTOR_CONTROL_LIFECYCLE_ACTIVE);
+    motor_control_note_tx_loss(&ctx, 3U, 2U, 122U);
+    assert(!entry_of(&ctx, 1)->p0_pending && ctx.p0_rearm_count == 1U);
+  }
+}
+
 int main() {
   bind_real_adapters();
   test_cerb_spring_torque_uses_wire_clamped_kp_and_torque_limit();
@@ -7133,6 +7275,7 @@ int main() {
   test_batch1_4_regressions();
   test_cerb_over_temperature_protection();
   test_phase1_p0_safety_invariants();
+  test_tx_loss_p0_rearm();
   printf("test_motor_control: all passed\n");
   return 0;
 }

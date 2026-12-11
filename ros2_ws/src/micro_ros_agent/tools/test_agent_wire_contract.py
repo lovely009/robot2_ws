@@ -23,8 +23,21 @@ class AgentWireContractTest(unittest.TestCase):
         self.assertTrue(hasattr(state_cls, 'imu_gyro_calibrated'))
         self.assertTrue(hasattr(state_cls, 'imu_gyro_bias'))
         diag_cls = self.require_msg('MotorDiagnostics')
-        self.assertTrue(hasattr(diag_cls, 'imu_publish_fail'))
-        self.assertTrue(hasattr(diag_cls, 'motor_rt_overrun_count'))
+        for field in (
+            'imu_publish_fail',
+            'motor_rt_overrun_count',
+            'bus_off_count',
+            'p0_rearm',
+            'can4_stage',
+            'can4_trec',
+            'can4_spi_errors',
+            'can4_crc_errors',
+            'can4_reinit_attempts',
+            'can4_power_cycles',
+            'can4_tx_stalls',
+            'can4_tx_flushes',
+        ):
+            self.assertTrue(hasattr(diag_cls, field), f"MotorDiagnostics 缺少字段 {field}")
         self.assertEqual(self.require_msg('MotorDeviceInfo').SCHEMA_VERSION, 8)
         self.assertEqual(self.require_msg('ConfigRequest').COMMAND_SYNC_W25, 6)
         for removed in ('SystemCommand', 'SystemStatus', 'MotorControlState', 'MotorStatusTarget'):
@@ -63,6 +76,19 @@ class AgentWireContractTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             cfg.targets = [param_target() for _ in range(17)]
 
+    def test_diagnostics_cover_four_buses(self):
+        diag_cls = self.require_msg('MotorDiagnostics')
+        fields = list(diag_cls.get_fields_and_field_types().keys())
+        for name in ('ring_drop', 'rx_hw_lost', 'tx_frame_count', 'bus_off_count'):
+            slot = diag_cls.SLOT_TYPES[fields.index(name)]
+            self.assertEqual(slot.maximum_size, 4, f"{name} 应覆盖 CAN1..4")
+            diag = diag_cls()
+            setattr(diag, name, [1, 2, 3, 4])
+            recovered = deserialize_message(serialize_message(diag), diag_cls)
+            self.assertEqual(list(getattr(recovered, name)), [1, 2, 3, 4])
+            with self.assertRaises(AssertionError):
+                setattr(diag, name, [1, 2, 3, 4, 5])
+
     def test_max_cdr(self):
         from measure_agent_wire import maximum_message, wire_budget
         best_effort, reliable = wire_budget()
@@ -74,6 +100,8 @@ class AgentWireContractTest(unittest.TestCase):
             limit = best_effort if name in ('MotorCommandArray', 'MotorMotionStateArray', 'MotorSystemState') else reliable
             with self.subTest(message=name, size=len(data), limit=limit):
                 self.assertLessEqual(len(data), limit)
+                if name == 'MotorSystemState':
+                    self.assertLessEqual(len(data), 3200)
                 recovered = deserialize_message(data, cls)
                 self.assertEqual(recovered, value)
                 self.assertEqual(len(serialize_message(recovered)), len(data))

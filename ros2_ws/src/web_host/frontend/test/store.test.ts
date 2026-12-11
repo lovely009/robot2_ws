@@ -13,7 +13,7 @@ afterEach(() => {
 
 it("保留拓扑只读状态及差动组，不生成旧版一对一映射", async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true,json:async()=>({
-    model:'full_body_robot', mapping_kind:'topology', hardware_ready:false,
+    model:'robot2', mapping_kind:'topology', hardware_ready:false,
     hardware_block_reason:'传动参数待标定', driver_file:'', direct_joints:{},
     groups:[{name:'waist',motors:[{id:2},{id:3}],joints:['pitch','roll'],direct_mapping:false}],
   })}));
@@ -70,7 +70,7 @@ it("模型无映射时清除上一模型映射，不将上一模型设备配给�
     .fn()
     .mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ model: "full_body_robot", direct_joints: { 1: "joint_a" }, groups: [] }),
+      json: async () => ({ model: "robot2", direct_joints: { 1: "joint_a" }, groups: [] }),
     })
     .mockResolvedValueOnce({ ok: false, status: 404 });
   vi.stubGlobal("fetch", fetcher);
@@ -98,7 +98,7 @@ it("晚到的旧模型响应不覆盖当前模型映射", async () => {
   await vi.waitFor(() =>
     expect(store.JOINT_OF_MOTOR).toEqual({ 9: "new_joint" }),
   );
-  first({ ok: true, json: async () => ({ model: "full_body_robot", direct_joints: { 1: "old_joint" }, groups: [] }) });
+  first({ ok: true, json: async () => ({ model: "robot2", direct_joints: { 1: "old_joint" }, groups: [] }) });
   await pending;
   expect(store.JOINT_OF_MOTOR).toEqual({ 9: "new_joint" });
 });
@@ -121,7 +121,7 @@ it("传动组 metadata 保留耦合关系，选择不被压平成 motor 对 join
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
     ok: true,
     json: async () => ({
-      model: "full_body_robot",
+      model: "robot2",
       driver_file: "/tmp/motor_driver.yaml",
       groups,
       direct_joints: { 2: "elbow_joint" },
@@ -131,7 +131,7 @@ it("传动组 metadata 保留耦合关系，选择不被压平成 motor 对 join
   await store.loadModelJoints();
   expect(store.JOINT_OF_MOTOR).toEqual({ 2: "elbow_joint" });
   expect(store.store.modelTransmissions).toMatchObject({
-    model: "full_body_robot",
+    model: "robot2",
     driver_file: "/tmp/motor_driver.yaml",
     direct_mapping: { 2: "elbow_joint" },
     error: "",
@@ -145,7 +145,7 @@ it("传动组 metadata 保留耦合关系，选择不被压平成 motor 对 join
   expect(store.store.selectedJoint).toBe("");
 });
 
-const commandFrame = () => ({model:'full_body_robot',joint_names:['elbow'],mode:'stopped',
+const commandFrame = () => ({model:'robot2',joint_names:['elbow'],mode:'stopped',
   output_topic:'/motor/command',
   trajectory_output_topic:'/host_control/trajectory_controller/follow_joint_trajectory',
   gravity_enabled:null,effort_gain:null,feedback_fresh:false,controllers_ready:false,active_controllers:[]});
@@ -270,9 +270,9 @@ it("collectModelJoints 填充 modelJoints 并同时触发 TF、MODEL 与 STATUS 
 it("loadModelTransmissions 完整保留 neck_motor_ids 与 neck_servo_map", async () => {
   const { bffClient } = await import("../src/api/bff_client.ts");
   const { store, setModel, loadModelTransmissions } = await import("../src/core/store.ts");
-  setModel("full_body_with_neck");
+  setModel("robot2");
   const spy = vi.spyOn(bffClient, "getModelTransmissions").mockResolvedValue({
-    model: "full_body_with_neck",
+    model: "robot2",
     driver_file: "motor_driver.yaml",
     groups: [],
     direct_joints: {},
@@ -288,7 +288,7 @@ it("loadModelTransmissions 完整保留 neck_motor_ids 与 neck_servo_map", asyn
     neck_servo_map: { "38": 1, "39": 2 },
   } as any);
   try {
-    const result = await loadModelTransmissions("full_body_with_neck");
+    const result = await loadModelTransmissions("robot2");
     expect(result.neck_motor_ids).toEqual([38, 39]);
     expect(result.neck_servo_map).toEqual({ "38": 1, "39": 2 });
     expect(store.modelTransmissions.neck_motor_ids).toEqual([38, 39]);

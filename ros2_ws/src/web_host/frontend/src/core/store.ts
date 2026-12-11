@@ -484,10 +484,13 @@ export async function loadModelJoints() {
   return jointMapSource;
 }
 
-const DEFAULT_MODEL = 'full_body_robot';
+const DEFAULT_MODEL = 'robot2';
 const MODEL_STORAGE_KEY = 'web_host.model';
 function readSavedModel(): string {
-  try { return localStorage.getItem(MODEL_STORAGE_KEY) || ''; } catch (_e) { return ''; }
+  try {
+    const saved = localStorage.getItem(MODEL_STORAGE_KEY) || '';
+    return (saved === 'full_body_with_neck' || saved === 'full_body_robot') ? DEFAULT_MODEL : saved;
+  } catch (_e) { return ''; }
 }
 export let MODEL = URLQ.get('model') || readSavedModel() || DEFAULT_MODEL;
 

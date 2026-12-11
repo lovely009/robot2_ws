@@ -223,6 +223,8 @@ struct motor_control_context {
   uint64_t zero_tx_cancel_pending; // 只取消设零 P2，不能吞掉尚未送达的安全 P0。
   uint32_t tx_dropped_count;
   uint32_t p0_retry_count; // P0 帧因缓冲全满而挂起重试的次数（诊断可见）
+  uint32_t tx_loss_epoch[MOTOR_CONTROL_MAX_BUSES];
+  uint32_t p0_rearm_count; // 总线发送丢失后重新挂起停机类 P0 的次数
 
   // 事件环。
   motor_control_event_t events[MOTOR_CONTROL_MAX_EVENTS];

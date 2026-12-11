@@ -6,6 +6,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from '/vendor/URDFLoader.js';
 import { store } from '../core/store';
 import { collectModelJoints } from '../core/tf';
+import { syncHipsLinkage } from './hipsLinkage';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
@@ -120,10 +121,8 @@ export function init(canvas: HTMLCanvasElement, opts: {
   const load = (initialPositions: Record<string, number> | null) => loader.load(urdfUrl, (r) => {
     if (gen !== loadGen || !root) { return; }
     robot = r;
-    if (!initialPositions && robot.robotName === 'full_body_robot' && robot.joints.BN_Spine_yaw) {
-      robot.quaternion.copy(robot.joints.BN_Spine_yaw.quaternion).invert();
-    }
     applyValues(robot, initialPositions);
+    syncHipsLinkage(robot);
     robot.traverse((o: any) => { if (o.isMesh) { o.frustumCulled = false; } });
     root.add(robot);
 
@@ -260,14 +259,17 @@ function onPointerDown(ev: PointerEvent) {
 
 export function applyValues(target: any, angles: Record<string, number> | null) {
   if (!target || !angles) return;
+  let hipsChanged = false;
   for (const [name, v] of Object.entries(angles)) {
     const joint = target.joints[name];
     if (joint && Number.isFinite(v) && joint.angle !== v) {
       joint.ignoreLimits = true;
       target.setJointValue(name, v);
       renderRequested = true;
+      if (name === 'pelvis_roll' || name === 'pelvis_pitch') hipsChanged = true;
     }
   }
+  if (hipsChanged) syncHipsLinkage(target);
 }
 
 export function setJoints(angles: Record<string, number>) { applyValues(robot, angles); }

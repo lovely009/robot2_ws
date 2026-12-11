@@ -248,6 +248,8 @@ it('validates neck_rbf joints against /neck/state without CAN motor entries', ()
   expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('未使能');
 
   s.neckState.data = {startup_state: 1, fault_latched: false, online_mask: 0xff, enabled_mask: 0xff};
+  expect(api.neckJointNames(s, 'arm')).toEqual(['neck_yaw', 'neck_pitch', 'neck_roll']);
+  expect(api.neckMotorsReadyError(s, 'arm', neckMotors.map(m => m.id), 1100)).toBe('');
   expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toBe('');
   expect(api.buildJointTarget(s, 'arm', {name: 'neck_yaw'}, 0.25, 1100).position).toEqual([0.25]);
   s.transmissionStatus.last = 2500;

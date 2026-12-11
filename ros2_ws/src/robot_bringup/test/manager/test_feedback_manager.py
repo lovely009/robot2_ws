@@ -603,14 +603,14 @@ def test_hil_prefers_dedicated_control_urdf_with_motor_limits(setup_feedback, cl
 
 
 
-def test_full_body_simulation_requires_dedicated_hil_control_file(setup_feedback):
+def test_robot2_simulation_falls_back_to_standalone_urdf(setup_feedback):
     import shutil
     manager, _ = setup_feedback
-    full = manager.models_root / 'full_body_robot'
+    full = manager.models_root / 'robot2'
     shutil.copytree(manager.models_root / 'arm_a', full)
     _add_simulation_files(full)
-    with pytest.raises(ValueError, match='HIL 控制 URDF'):
-        manager._model_files('full_body_robot', simulation=True)
+    _driver, urdf = manager._model_files('robot2', simulation=True)
+    assert urdf == full / 'urdf/robot2.standalone.urdf'
 
 
 def test_backoff_recovery_after_three_failures_and_health_reset(setup_feedback, monkeypatch):
@@ -764,3 +764,42 @@ def test_inventory_merges_neck_state_and_allows_45_actuators(tmp_path):
     (model_dir / 'urdf' / 'full_45.urdf').write_text(f'<robot name="full_45">{joints_xml}</robot>')
     mgr = FirmwareFeedbackManager(tmp_path)
     mgr._validate('full_45')
+
+
+def test_hil_enables_collision_for_model_with_assets_and_fails_closed_on_missing_robot2_assets(
+    setup_feedback: FeedbackSetup,
+) -> None:
+    manager, fake = setup_feedback
+    model = manager.models_root / 'arm_a'
+    _add_simulation_files(model, standalone=True)
+    # Add sibling primitive collision URDF + SRDF to arm_a
+    (model / 'urdf' / 'arm_a.rl.urdf').write_text('<robot name="arm"/>')
+    (model / 'urdf' / 'arm_a.srdf').write_text('<robot name="arm"/>')
+
+    # Real hardware (hil=False) MUST keep collision_enabled:=false
+    manager.reconcile('arm_a', agent_running=True, simulation_running=False, firmware_simulation=False)
+    starts = [c for c in fake.commands() if c[0] == 'systemd-run']
+    assert len(starts) == 1
+    assert 'collision_enabled:=false' in starts[-1]
+
+    # Workbench HIL simulation (simulation_running=True & firmware_simulation=True) MUST pass collision_enabled:=true
+    manager.reconcile('arm_a', agent_running=True, simulation_running=True, firmware_simulation=True)
+    starts = [c for c in fake.commands() if c[0] == 'systemd-run']
+    assert len(starts) == 2
+    assert 'collision_enabled:=true' in starts[-1]
+
+    # Required model (robot2) missing BOTH .rl.urdf and .srdf under HIL MUST fail closed (no launch!)
+    r2 = manager.models_root / 'robot2'
+    (r2 / 'config').mkdir(parents=True)
+    (r2 / 'urdf').mkdir()
+    (r2 / 'config' / 'motor_driver.yaml').write_text('motor_hardware:\n  motors:\n    m1: {id: 1, joint: j1}\n')
+    (r2 / 'urdf' / 'robot2.urdf').write_text(
+        '<robot name="robot2"><link name="base"/><link name="tip"/>'
+        '<joint name="j1" type="continuous"><parent link="base"/><child link="tip"/>'
+        '<limit velocity="1" effort="10"/></joint></robot>'
+    )
+    before = len([c for c in fake.commands() if c[0] == 'systemd-run'])
+    manager.reconcile('robot2', agent_running=True, simulation_running=True, firmware_simulation=True)
+    after = len([c for c in fake.commands() if c[0] == 'systemd-run'])
+    assert after == before
+    assert '碰撞资产' in manager.status()['error']

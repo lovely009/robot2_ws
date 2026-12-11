@@ -37,7 +37,7 @@ ros2 param set /mujoco_effort_bridge position_servo.right_ankle_roll '[48.0, 1.2
 ```bash
 ros2 launch robot_sim simulation.launch.py \
   simulator_only:=true controller_mode:=firmware transport:=multi \
-  model:=full_body_robot start_web_host:=false start_micro_ros_agent:=false \
+  model:=robot2 start_web_host:=false start_micro_ros_agent:=false \
   'sim_channels_json:=[{"bus":0,"transport":"usbcanfd","device":0,"channel":0,"ids":"1-9"},{"bus":1,"transport":"usbcanfd","device":0,"channel":1,"ids":"10-18"}]'
 ```
 
@@ -57,7 +57,7 @@ python3 ros2_ws/src/robot_sim/tools/build_usbcanfd_compat.py
 
 ## 整机力矩 MuJoCo 仿真（MCU MIT 指令换算）
 
-`full_body_robot` 的 `simulation_topology.yaml` 已配置为 `control_mode: effort` 并加载 `full_body_robot.torque.xml`（含重力与实测阻尼/摩擦）。MCU 下发的 MIT 指令在 `fdcan_motor_sim.py` 内换算为关节力矩后通过 `/arm_effort_controller/commands` 驱动 MuJoCo：
+`robot2` 的 `simulation_topology.yaml` 已配置为 `control_mode: effort` 并加载 `robot2.torque.xml`（含重力与实测阻尼/摩擦）。MCU 下发的 MIT 指令在 `fdcan_motor_sim.py` 内换算为关节力矩后通过 `/arm_effort_controller/commands` 驱动 MuJoCo：
 
 - **换算公式**：`tau = kp_eff * (pos_cmd - pos_fb) + kd_eff * (vel_cmd - vel_fb) + tau_ff`，经传动方向/减速比映射后下发；VAXOR 增益按电机侧协议标度换算到关节侧并做离散稳定性限幅。
 - **逐电机物理限幅**：解码满量程（如 CERB MIT ±300 N·m）与物理峰值分离，实际出力按型号库 `peak_torque_nm` 钳位（R58 45 N·m、R48 11 N·m、VAXOR 1.8 N·m），命令断流超过 `0.5 s` 自动清零。
@@ -68,7 +68,7 @@ source /opt/ros/humble/setup.bash
 source ros2_ws/install/setup.bash
 ros2 launch robot_sim simulation.launch.py \
   controller_mode:=firmware transport:=slcan sim_tty:=/dev/ttyACM0 \
-  backend:=mujoco model:=full_body_robot headless:=false
+  backend:=mujoco model:=robot2 headless:=false
 ```
 
 无硬件端到端闭环测试：`python3 -m pytest -v ros2_ws/src/robot_sim/test/test_mujoco_mit_torque_loop.py`。

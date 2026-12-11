@@ -1,25 +1,11 @@
-# PlatformIO
-.pio/
-libmicroros/
+# 仅放固件子工程专属构建产物；编辑器、clangd 缓存与代理工具规则见仓库根目录 .gitignore
 
-# CMake host tests
-.host-build/
-build/
-test/host/build/
+# PlatformIO 构建与依赖产物
+/.pio/
+/libmicroros/
 
-# 本地 VS Code / PlatformIO 编辑器配置
-.vscode/
-
-# 本地代理工具与 AWS 配置
-.agents/
-.aws/
-.codex/
-
-# clangd 本地索引缓存
-/.cache/clangd/
-
-# Generated compilation database
-compile_commands.json
-
-# 厂商 DM-MC02 例程，仅本地查阅，不入库
-docs/dm-mc02例程/
+# CMake 宿主测试构建产物
+/.host-build/
+/build/
+/build-host-tests/
+/test/host/build/

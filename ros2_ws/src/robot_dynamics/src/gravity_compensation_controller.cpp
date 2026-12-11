@@ -18,12 +18,29 @@ constexpr char kJointEffortGainsName[] = "joint_effort_gains";
 constexpr char kJointEffortGainsPrefix[] = "joint_effort_gains.";
 constexpr double kMaxGravityGain = 2.0;
 constexpr double kJointGainInherit = -1.0;
+constexpr double kMaxCollisionMarginM = 0.05;
+constexpr double kNominalPeriodS = 0.005;
 
 double validate_gain(double gain, const std::string &name) {
   if (!std::isfinite(gain) || gain < 0.0 || gain > kMaxGravityGain) {
     throw std::invalid_argument(name + " must be finite and within [0,2]");
   }
   return gain;
+}
+
+double validate_nonnegative(double value, const std::string &name) {
+  if (!std::isfinite(value) || value < 0.0) {
+    throw std::invalid_argument(name + " must be finite and >= 0");
+  }
+  return value;
+}
+
+double validate_range_open_lo(double value, double lo, double hi, const std::string &name) {
+  if (!std::isfinite(value) || value <= lo || value > hi) {
+    throw std::invalid_argument(name + " must be finite and within (" +
+                                std::to_string(lo) + ", " + std::to_string(hi) + "]");
+  }
+  return value;
 }
 
 double validate_joint_override(double gain, const std::string &name) {
@@ -72,6 +89,17 @@ CallbackReturn GravityCompensationController::on_init() {
     auto_declare<std::string>("urdf_file", "");
     auto_declare<bool>("enabled", false);
     auto_declare<double>("effort_gain", 1.0);
+    auto_declare<std::string>("collision_urdf_file", "");
+    auto_declare<std::string>("collision_srdf_file", "");
+    auto_declare<bool>("collision_enabled", false);
+    auto_declare<double>("collision_margin_m", 0.01);
+    auto_declare<double>("collision_stiffness", 600.0);
+    auto_declare<double>("collision_damping", 20.0);
+    auto_declare<double>("collision_max_force_n", 12.0);
+    auto_declare<double>("collision_max_torque", 4.0);
+    auto_declare<double>("collision_effort_fraction", 0.5);
+    auto_declare<double>("collision_slew_rate_nm_per_s", 40.0);
+    auto_declare<double>("collision_ramp_s", 1.0);
     parameter_callback_ = get_node()->add_on_set_parameters_callback(
       [this](const std::vector<rclcpp::Parameter> &parameters) {
         const std::lock_guard<std::mutex> lock(configuration_mutex_);
@@ -83,22 +111,50 @@ CallbackReturn GravityCompensationController::on_init() {
             get_node()->get_parameter("enabled").as_bool(),
             get_node()->get_parameter("effort_gain").as_double(),
             {},
-            {}};
+            {},
+            get_node()->get_parameter("collision_enabled").as_bool(),
+            get_node()->get_parameter("collision_margin_m").as_double(),
+            get_node()->get_parameter("collision_stiffness").as_double(),
+            get_node()->get_parameter("collision_damping").as_double(),
+            get_node()->get_parameter("collision_max_force_n").as_double(),
+            get_node()->get_parameter("collision_max_torque").as_double(),
+            get_node()->get_parameter("collision_effort_fraction").as_double(),
+            get_node()->get_parameter("collision_slew_rate_nm_per_s").as_double(),
+            get_node()->get_parameter("collision_ramp_s").as_double()};
           for (const auto &parameter : parameters) {
             const auto &name = parameter.get_name();
             if (name == "enabled") {
               next.enabled = parameter.as_bool();
             } else if (name == "effort_gain") {
               next.effort_gain = parameter.as_double();
+            } else if (name == "collision_enabled") {
+              next.collision_enabled = parameter.as_bool();
+            } else if (name == "collision_margin_m") {
+              next.collision_margin_m = parameter.as_double();
+            } else if (name == "collision_stiffness") {
+              next.collision_stiffness = parameter.as_double();
+            } else if (name == "collision_damping") {
+              next.collision_damping = parameter.as_double();
+            } else if (name == "collision_max_force_n") {
+              next.collision_max_force_n = parameter.as_double();
+            } else if (name == "collision_max_torque") {
+              next.collision_max_torque = parameter.as_double();
+            } else if (name == "collision_effort_fraction") {
+              next.collision_effort_fraction = parameter.as_double();
+            } else if (name == "collision_slew_rate_nm_per_s") {
+              next.collision_slew_rate_nm_per_s = parameter.as_double();
+            } else if (name == "collision_ramp_s") {
+              next.collision_ramp_s = parameter.as_double();
             } else if (name == "locked_joints") {
               if (configured) {
                 next.locked_joints = build_locked_mask(
                   parameter.as_string_array(), joint_indices_, joints_.size());
               }
             } else if (configured && (name == "joints" || name == "urdf_file" || name == "ignored_joints" ||
-                                      name == "assumed_zero_joints")) {
+                                      name == "assumed_zero_joints" || name == "collision_urdf_file" ||
+                                      name == "collision_srdf_file")) {
               throw std::invalid_argument(
-                "joints, ignored_joints, assumed_zero_joints and urdf_file are immutable after configuration");
+                "joints, ignored_joints, assumed_zero_joints, urdf_file and collision URDF/SRDF are immutable after configuration");
             } else if (name == kJointEffortGainsName) {
               throw std::invalid_argument("joint_effort_gains must specify per-joint gains");
             } else if (has_prefix(name, kJointEffortGainsPrefix)) {
@@ -118,8 +174,24 @@ CallbackReturn GravityCompensationController::on_init() {
             }
           }
           validate_gain(next.effort_gain, "effort_gain");
+          validate_range_open_lo(next.collision_margin_m, 0.0, kMaxCollisionMarginM, "collision_margin_m");
+          validate_nonnegative(next.collision_stiffness, "collision_stiffness");
+          validate_nonnegative(next.collision_damping, "collision_damping");
+          validate_nonnegative(next.collision_max_force_n, "collision_max_force_n");
+          validate_nonnegative(next.collision_max_torque, "collision_max_torque");
+          validate_range_open_lo(next.collision_effort_fraction, 0.0, 1.0, "collision_effort_fraction");
+          validate_nonnegative(next.collision_slew_rate_nm_per_s, "collision_slew_rate_nm_per_s");
+          validate_nonnegative(next.collision_ramp_s, "collision_ramp_s");
           if (next.enabled && configured && !model_error_.empty()) {
             throw std::invalid_argument(model_error_);
+          }
+          if (next.collision_enabled && configured) {
+            if (!collision_error_.empty()) {
+              throw std::invalid_argument(collision_error_);
+            }
+            if (!collision_field_) {
+              throw std::invalid_argument("collision_urdf_file is not configured");
+            }
           }
           if (configured) {
             current_parameters_ = next;
@@ -168,7 +240,10 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
     // Read and declare ROS parameters outside configuration_mutex_ to avoid AB-BA lock inversion with NodeParameters.
     const auto parameters_snapshot = get_node()->get_parameters(
       {"joints", "urdf_file", "enabled", "effort_gain", "ignored_joints", "locked_joints",
-       "assumed_zero_joints"});
+       "assumed_zero_joints", "collision_urdf_file", "collision_srdf_file", "collision_enabled",
+       "collision_margin_m", "collision_stiffness", "collision_damping", "collision_max_force_n",
+       "collision_max_torque", "collision_effort_fraction", "collision_slew_rate_nm_per_s",
+       "collision_ramp_s"});
     auto local_joints = parameters_snapshot[0].as_string_array();
     std::unordered_map<std::string, std::size_t> local_joint_indices;
     for (std::size_t i = 0; i < local_joints.size(); ++i) {
@@ -184,7 +259,16 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
       validate_gain(parameters_snapshot[3].as_double(), "effort_gain"),
       std::vector<double>(local_joints.size(), kJointGainInherit),
       build_locked_mask(
-        parameters_snapshot[5].as_string_array(), local_joint_indices, local_joints.size())};
+        parameters_snapshot[5].as_string_array(), local_joint_indices, local_joints.size()),
+      parameters_snapshot[9].as_bool(),
+      validate_range_open_lo(parameters_snapshot[10].as_double(), 0.0, kMaxCollisionMarginM, "collision_margin_m"),
+      validate_nonnegative(parameters_snapshot[11].as_double(), "collision_stiffness"),
+      validate_nonnegative(parameters_snapshot[12].as_double(), "collision_damping"),
+      validate_nonnegative(parameters_snapshot[13].as_double(), "collision_max_force_n"),
+      validate_nonnegative(parameters_snapshot[14].as_double(), "collision_max_torque"),
+      validate_range_open_lo(parameters_snapshot[15].as_double(), 0.0, 1.0, "collision_effort_fraction"),
+      validate_nonnegative(parameters_snapshot[16].as_double(), "collision_slew_rate_nm_per_s"),
+      validate_nonnegative(parameters_snapshot[17].as_double(), "collision_ramp_s")};
     if (get_node()->has_parameter(kJointEffortGainsName)) {
       throw std::invalid_argument("joint_effort_gains must specify per-joint gains");
     }
@@ -306,12 +390,54 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
     if (parameters.enabled && !local_model_error.empty()) {
       throw std::invalid_argument(local_model_error);
     }
+
+    // Build optional self-collision field sharing local_model's kinematic pinocchio::Model.
+    // Any geometry sitting downstream of an assumed_zero or non-FK joint is deactivated at configure.
+    std::unique_ptr<SelfCollisionField> local_collision_field;
+    std::string local_collision_error;
+    const std::string collision_urdf_file = parameters_snapshot[7].as_string();
+    const std::string collision_srdf_file = parameters_snapshot[8].as_string();
+    if (!collision_urdf_file.empty()) {
+      try {
+        const auto & pin_model = local_model->pinocchio_model();
+        std::vector<bool> fk_mask(static_cast<std::size_t>(pin_model.njoints), false);
+        fk_mask[0] = true;  // universe
+        for (std::size_t i = 0; i < local_joints.size(); ++i) {
+          if (local_joint_in_model[i] && pin_model.existJointName(local_joints[i])) {
+            const auto jid = pin_model.getJointId(local_joints[i]);
+            if (jid < fk_mask.size()) {
+              fk_mask[jid] = true;
+            }
+          }
+        }
+        local_collision_field = std::make_unique<SelfCollisionField>(
+          pin_model, collision_urdf_file, collision_srdf_file, fk_mask, parameters.collision_margin_m);
+        RCLCPP_INFO(
+          get_node()->get_logger(),
+          "self-collision field configured (%zu primitives, %zu active pairs, margin=%.1f mm, enabled=%s)",
+          local_collision_field->geometry_count(), local_collision_field->active_pair_count(),
+          parameters.collision_margin_m * 1000.0, parameters.collision_enabled ? "true" : "false");
+      } catch (const std::exception & error) {
+        local_collision_error = error.what();
+      }
+    } else if (parameters.collision_enabled) {
+      local_collision_error = "collision_enabled is true but collision_urdf_file is empty";
+    }
+    if (parameters.collision_enabled && !local_collision_error.empty()) {
+      throw std::invalid_argument(local_collision_error);
+    }
     {
       const std::lock_guard<std::mutex> lock(configuration_mutex_);
       joints_ = std::move(local_joints);
       joint_indices_ = std::move(local_joint_indices);
       model_ = std::move(local_model);
       model_error_ = std::move(local_model_error);
+      collision_field_ = std::move(local_collision_field);
+      collision_error_ = std::move(local_collision_error);
+      prev_collision_enabled_ = false;
+      collision_ramp_elapsed_s_ = 0.0;
+      collision_init_penetration_count_.store(0U);
+      prev_rep_effort_.assign(joints_.size(), 0.0);
       torque_indices_ = std::move(local_torque_indices);
       v_indices_ = std::move(local_v_indices);
       effort_limits_ = std::move(local_effort_limits);
@@ -321,6 +447,10 @@ CallbackReturn GravityCompensationController::on_configure(const rclcpp_lifecycl
       current_parameters_ = std::move(parameters);
       parameters_.initRT(current_parameters_);
       configured_.store(true);
+    }
+    if (!collision_error_.empty()) {
+      RCLCPP_WARN(get_node()->get_logger(), "self-collision disabled; enabling will be rejected: %s",
+                  collision_error_.c_str());
     }
     if (!model_error_.empty()) {
       RCLCPP_WARN(get_node()->get_logger(), "gravity disabled; enabling will be rejected: %s",
@@ -357,12 +487,21 @@ CallbackReturn GravityCompensationController::on_activate(const rclcpp_lifecycle
         state_interfaces_, joints_, hardware_interface::HW_IF_POSITION, states_)) {
     return CallbackReturn::ERROR;
   }
+  prev_collision_enabled_ = false;
+  collision_ramp_elapsed_s_ = 0.0;
+  std::fill(prev_rep_effort_.begin(), prev_rep_effort_.end(), 0.0);
+  if (collision_field_) {
+    collision_field_->reset_history();
+  }
   active_ = true;
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn GravityCompensationController::on_deactivate(const rclcpp_lifecycle::State &) {
   active_ = false;
+  prev_collision_enabled_ = false;
+  collision_ramp_elapsed_s_ = 0.0;
+  std::fill(prev_rep_effort_.begin(), prev_rep_effort_.end(), 0.0);
   zero_effort();
   commands_.clear();
   states_.clear();
@@ -373,7 +512,7 @@ CallbackReturn GravityCompensationController::on_error(const rclcpp_lifecycle::S
   return on_deactivate(state);
 }
 
-Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp::Duration &) {
+Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp::Duration &period) {
   zero_effort();
   if (!active_) {
     return Return::OK;
@@ -386,10 +525,25 @@ Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp:
     }
   }
   const auto *parameters = parameters_.readFromRT();
-  if (!parameters->enabled) {
+  const bool want_gravity = parameters->enabled;
+  const bool want_collision = parameters->collision_enabled;
+  if (!want_gravity && !want_collision) {
+    prev_collision_enabled_ = false;
+    collision_ramp_elapsed_s_ = 0.0;
+    std::fill(prev_rep_effort_.begin(), prev_rep_effort_.end(), 0.0);
     return Return::OK;
   }
-  if (!model_error_.empty() || !model_) {
+  if (!model_) {
+    active_ = false;
+    zero_effort();
+    return Return::ERROR;
+  }
+  if (want_gravity && !model_error_.empty()) {
+    active_ = false;
+    zero_effort();
+    return Return::ERROR;
+  }
+  if (want_collision && (!collision_error_.empty() || !collision_field_)) {
     active_ = false;
     zero_effort();
     return Return::ERROR;
@@ -397,7 +551,8 @@ Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp:
   if (parameters->joint_effort_gains.size() != joints_.size() ||
       parameters->locked_joints.size() != joints_.size() ||
       v_indices_.size() != joints_.size() ||
-      effort_limits_.size() != joints_.size()) {
+      effort_limits_.size() != joints_.size() ||
+      prev_rep_effort_.size() != joints_.size()) {
     active_ = false;
     zero_effort();
     return Return::ERROR;
@@ -407,28 +562,110 @@ Return GravityCompensationController::update(const rclcpp::Time &, const rclcpp:
       model_->set_joint_position_by_index(torque_indices_[i], positions_[i]);
     }
   }
-  const auto &torque = model_->compute_gravity_torque_rt();
-  for (std::size_t i = 0; i < joints_.size(); ++i) {
-    if (!joint_valid_[i]) {
-      continue;
+
+  const Eigen::VectorXd *grav_torque = nullptr;
+  if (want_gravity) {
+    grav_torque = &model_->compute_gravity_torque_rt();
+    for (std::size_t i = 0; i < joints_.size(); ++i) {
+      if (!joint_valid_[i]) {
+        continue;
+      }
+      const int v = v_indices_[i];
+      if (v < 0 || v >= grav_torque->size() || !std::isfinite((*grav_torque)[v])) {
+        active_ = false;
+        zero_effort();
+        return Return::ERROR;
+      }
     }
-    const int v = v_indices_[i];
-    if (v < 0 || v >= torque.size() || !std::isfinite(torque[v])) {
+  }
+
+  const Eigen::VectorXd *rep_torque = nullptr;
+  double ramp_gain = 0.0;
+  const double raw_dt_s = period.seconds();
+  const double clamped_dt_s = (std::isfinite(raw_dt_s) && raw_dt_s > 0.0)
+    ? std::min(raw_dt_s, 0.05)
+    : kNominalPeriodS;
+  if (want_collision) {
+    if (!prev_collision_enabled_) {
+      collision_field_->reset_history();
+      collision_ramp_elapsed_s_ = 0.0;
+      std::fill(prev_rep_effort_.begin(), prev_rep_effort_.end(), 0.0);
+      prev_collision_enabled_ = true;
+    }
+    if (parameters->collision_ramp_s <= 0.0) {
+      ramp_gain = 1.0;
+    } else {
+      collision_ramp_elapsed_s_ = std::min(
+        parameters->collision_ramp_s, collision_ramp_elapsed_s_ + clamped_dt_s);
+      ramp_gain = std::clamp(collision_ramp_elapsed_s_ / parameters->collision_ramp_s, 0.0, 1.0);
+    }
+    SelfCollisionConfig col_cfg;
+    col_cfg.margin_m = parameters->collision_margin_m;
+    col_cfg.stiffness_n_per_m = parameters->collision_stiffness;
+    col_cfg.damping_ns_per_m = parameters->collision_damping;
+    col_cfg.max_pair_force_n = parameters->collision_max_force_n;
+    col_cfg.nominal_period_s = kNominalPeriodS;
+    SelfCollisionStatus col_status;
+    try {
+      rep_torque = &collision_field_->compute_repulsive_torque_rt(
+        model_->current_q(), raw_dt_s, col_cfg, &col_status);
+    } catch (...) {
       active_ = false;
       zero_effort();
       return Return::ERROR;
     }
+    if (col_status.penetrating_without_history_count > 0U) {
+      collision_init_penetration_count_.fetch_add(col_status.penetrating_without_history_count);
+    }
+    for (std::size_t i = 0; i < joints_.size(); ++i) {
+      if (!joint_valid_[i]) {
+        continue;
+      }
+      const int v = v_indices_[i];
+      if (v < 0 || v >= rep_torque->size() || !std::isfinite((*rep_torque)[v])) {
+        active_ = false;
+        zero_effort();
+        return Return::ERROR;
+      }
+    }
+  } else {
+    prev_collision_enabled_ = false;
+    collision_ramp_elapsed_s_ = 0.0;
+    std::fill(prev_rep_effort_.begin(), prev_rep_effort_.end(), 0.0);
   }
+
   for (std::size_t i = 0; i < joints_.size(); ++i) {
     if (!joint_valid_[i] || parameters->locked_joints[i]) {
       commands_[i].get().set_value(0.0);
+      prev_rep_effort_[i] = 0.0;
       continue;
     }
-    const double scale = parameters->joint_effort_gains[i] >= 0.0
-      ? parameters->joint_effort_gains[i]
-      : parameters->effort_gain;
-    double effort = scale * torque[v_indices_[i]];
+    double effort = 0.0;
     const double limit = effort_limits_[i];
+    if (want_gravity && grav_torque != nullptr) {
+      const double scale = parameters->joint_effort_gains[i] >= 0.0
+        ? parameters->joint_effort_gains[i]
+        : parameters->effort_gain;
+      effort += scale * (*grav_torque)[v_indices_[i]];
+    }
+    if (want_collision && rep_torque != nullptr) {
+      const double raw_rep = ramp_gain * (*rep_torque)[v_indices_[i]];
+      double col_cap = parameters->collision_max_torque;
+      if (std::isfinite(limit) && limit > 0.0) {
+        col_cap = std::min(col_cap, parameters->collision_effort_fraction * limit);
+      }
+      const double target_rep = std::clamp(raw_rep, -col_cap, col_cap);
+      double applied_rep = target_rep;
+      if (parameters->collision_slew_rate_nm_per_s > 0.0) {
+        const double max_delta = parameters->collision_slew_rate_nm_per_s * clamped_dt_s;
+        applied_rep = std::clamp(
+          target_rep, prev_rep_effort_[i] - max_delta, prev_rep_effort_[i] + max_delta);
+      }
+      // Hard clamp after slew limiting so lowering collision_max_torque at runtime takes effect immediately.
+      applied_rep = std::clamp(applied_rep, -col_cap, col_cap);
+      prev_rep_effort_[i] = applied_rep;
+      effort += applied_rep;
+    }
     if (std::isfinite(limit) && limit > 0.0) {
       effort = std::clamp(effort, -limit, limit);
     }

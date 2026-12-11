@@ -196,7 +196,7 @@ def analyze(urdf, clip, *, up_axis='y_up', scale=.01, robot=None):
 
 class GenericRetargeter:
     def __init__(self, urdf, mapping, clip, *, up_axis='y_up', scale=.01, position_filter=None,
-                 match_directions=False):
+                 match_directions=False, reference_pose=None):
         self.robot = _Robot(urdf)
         self.model, self.data, self.names = self.robot.model, self.robot.data, self.robot.names
         self.clip, self.up_axis, self.scale = clip, up_axis, scale
@@ -225,7 +225,13 @@ class GenericRetargeter:
             raise ValueError('限位策略无效')
         self.mechanical_limits_enforced = not any(self.robot.missing)
         self.lower, self.upper, self.velocity = self.robot.bounds()
-        self.reference = np.clip(np.zeros(len(self.robot.independent)), self.lower, self.upper)
+        ref_raw = np.zeros(len(self.robot.independent), dtype=float)
+        if isinstance(reference_pose, dict):
+            for idx, jname in enumerate(self.robot.independent):
+                val = reference_pose.get(jname)
+                if val is not None and np.isfinite(float(val)):
+                    ref_raw[idx] = float(val)
+        self.reference = np.clip(ref_raw, self.lower, self.upper)
         self.targets, covered, used = [], set(), set()
         entries = mapping.get('targets')
         if not isinstance(entries, list) or len(entries) > len(self.robot.links):

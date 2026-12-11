@@ -20,46 +20,21 @@ PKG = Path(__file__).resolve().parent.parent
 
 
 def test_full_body_topology_covers_all_confirmed_ids_without_enabling_hardware(tmp_path):
-    import shutil
-    import xml.etree.ElementTree as ET
     root = PKG.parent / 'robot_description/models'
-    source = root / 'full_body_robot'
-    directory = tmp_path / 'full_body_robot'
-    (directory / 'config').mkdir(parents=True)
-    (directory / 'urdf').mkdir()
-    shutil.copy(source / 'urdf/full_body_robot.urdf', directory / 'urdf')
-    shutil.copy(source / 'config/motor_topology.yaml', directory / 'config')
-    metadata = model_transmissions('full_body_robot', tmp_path)
-    groups = metadata['groups']
-    assert metadata['mapping_kind'] == 'topology'
-    assert metadata['hardware_ready'] is False
-    assert metadata['driver_file'] == '' and metadata['policy_defaults'] == {}
-    assert metadata['direct_joints'] == {}
-    ids = [m['id'] for g in groups for m in g['motors']]
-    assert len(ids) == 37 and set(ids) == set(range(1, 38))
-    joints = [j for g in groups for j in g['joints']]
-    urdf = ET.parse(root / 'full_body_robot/urdf/full_body_robot.urdf').getroot()
-    assert len(joints) == len(set(joints)) == 37
-    assert set(joints) == {j.get('name') for j in urdf.findall('joint') if j.get('type') != 'fixed'}
-    coupled = [g for g in groups if len(g['motors']) == 2]
-    assert len(coupled) == 6 and len(groups) == 31
-    waist = next(g for g in coupled if g['name'] == 'waist')
-    assert [m['id'] for m in waist['motors']] == [2, 3]
-    assert waist['joints'] == ['waist_pitch', 'waist_roll']
-    assert all(not g['direct_mapping'] for g in groups)
-
-    calibrated = model_transmissions('full_body_robot', root)
+    calibrated = model_transmissions('robot2', root)
     assert calibrated['driver_file'].endswith('motor_driver.yaml')
     assert calibrated['policy_defaults']
-    assert len(calibrated['groups']) == 31
+    assert len(calibrated['groups']) == 32
     assert len([g for g in calibrated['groups'] if len(g['motors']) == 2]) == 6
+    ids = [m['id'] for g in calibrated['groups'] for m in g['motors']]
+    assert len(ids) == 45 and set(ids) == set(range(1, 46))
 
 
 def test_model_motor_params_returns_37_excel_motors():
     from collections import Counter
     root = PKG.parent / 'robot_description/models'
-    payload = model_motor_params('full_body_robot', root)
-    assert payload['model'] == 'full_body_robot'
+    payload = model_motor_params('robot2', root)
+    assert payload['model'] == 'robot2'
     assert len(payload['motors']) == 37
     assert Counter(m['template'] for m in payload['motors']) == {
         'vaxor_2550': 6, 'cerb_r58_101': 15, 'cerb_r48_101': 16,
@@ -75,26 +50,41 @@ def test_model_motor_params_returns_37_excel_motors():
                                   'missing_motor', 'duplicate_joint', 'unknown_joint',
                                   'overlapping_group', 'missing_group'])
 def test_topology_rejects_invalid_ids_and_incomplete_or_ambiguous_groups(tmp_path, fault):
-    import shutil
     import yaml
-    source = PKG.parent / 'robot_description/models/full_body_robot'
-    directory = tmp_path / 'full_body_robot'
+    directory = tmp_path / 'synth_bot'
     (directory / 'config').mkdir(parents=True)
     (directory / 'urdf').mkdir()
-    shutil.copy(source / 'urdf/full_body_robot.urdf', directory / 'urdf')
-    document = yaml.safe_load((source / 'config/motor_topology.yaml').read_text())
+    (directory / 'urdf/synth_bot.urdf').write_text(
+        '<robot name="synth_bot"><link name="base"/><link name="l1"/><link name="l2"/><link name="l3"/><link name="l4"/>'
+        '<joint name="j1" type="revolute"><parent link="base"/><child link="l1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>'
+        '<joint name="j2" type="revolute"><parent link="l1"/><child link="l2"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>'
+        '<joint name="j3" type="revolute"><parent link="l2"/><child link="l3"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>'
+        '<joint name="j4" type="revolute"><parent link="l3"/><child link="l4"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>'
+        '</robot>'
+    )
+    document = {
+        'motors': {
+            1: {'can_node_id': 1, 'joint': 'j1', 'group': 'direct'},
+            2: {'can_node_id': 2, 'group': 'waist'},
+            3: {'can_node_id': 3, 'group': 'waist'},
+            4: {'can_node_id': 4, 'joint': 'j4', 'group': 'direct'},
+        },
+        'differential_groups': {
+            'waist': {'motor_numbers': [2, 3], 'joints': ['j2', 'j3']},
+        },
+    }
     motors, groups = document['motors'], document['differential_groups']
     if fault == 'unconfirmed_id': motors[1]['can_node_id'] = None
     elif fault == 'duplicate_id': motors[2]['can_node_id'] = 1
     elif fault == 'boolean_id': motors[1]['can_node_id'] = True
-    elif fault == 'missing_motor': del motors[37]
-    elif fault == 'duplicate_joint': motors[8]['joint'] = motors[1]['joint']
-    elif fault == 'unknown_joint': motors[8]['joint'] = 'missing_joint'
+    elif fault == 'missing_motor': del motors[4]
+    elif fault == 'duplicate_joint': motors[4]['joint'] = motors[1]['joint']
+    elif fault == 'unknown_joint': motors[4]['joint'] = 'missing_joint'
     elif fault == 'overlapping_group': groups['waist']['motor_numbers'] = [1, 3]
     elif fault == 'missing_group': del groups['waist']
     (directory / 'config/motor_topology.yaml').write_text(yaml.safe_dump(document))
     with pytest.raises(ValueError):
-        model_transmissions('full_body_robot', tmp_path)
+        model_transmissions('synth_bot', tmp_path)
 
 
 def test_invalid_driver_does_not_fall_back_to_topology(tmp_path, monkeypatch):
@@ -385,10 +375,10 @@ def test_sync_motor_params_yaml_updates_overrides_cleans_defaults_and_mirrors(tm
     import shutil
     import yaml
 
-    src_yaml = PKG.parent / "robot_description/models/full_body_robot/config/motor_params.yaml"
+    src_yaml = PKG.parent / "robot_description/models/robot2/config/motor_params.yaml"
     ws = tmp_path / "ws"
-    install_cfg = ws / "install/robot_description/share/robot_description/models/full_body_robot/config"
-    src_cfg = ws / "src/robot_description/models/full_body_robot/config"
+    install_cfg = ws / "install/robot_description/share/robot_description/models/robot2/config"
+    src_cfg = ws / "src/robot_description/models/robot2/config"
     install_cfg.mkdir(parents=True)
     src_cfg.mkdir(parents=True)
     shutil.copy(src_yaml, install_cfg / "motor_params.yaml")
@@ -402,7 +392,7 @@ def test_sync_motor_params_yaml_updates_overrides_cleans_defaults_and_mirrors(tm
 
     models_root = ws / "install/robot_description/share/robot_description/models"
     res = sync_motor_params_yaml(
-        "full_body_robot",
+        "robot2",
         [
             {"motor_id": 1, "field": 8, "value": 1200.0},
             {"motor_id": 1, "field": 9, "value": 250.0},
@@ -431,7 +421,7 @@ def test_sync_motor_params_yaml_updates_overrides_cleans_defaults_and_mirrors(tm
 
     # 恢复 kp_max/kd_max 到模板默认值后，overrides 中对应键应被清理。
     res2 = sync_motor_params_yaml(
-        "full_body_robot",
+        "robot2",
         [
             {"motor_id": 1, "field": 8, "value": float(tpl["kp_max"])},
             {"motor_id": 1, "field": 9, "value": float(tpl["kd_max"])},
@@ -453,9 +443,9 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
     from web_host.bff.app import create_app
     from web_host.bff.ros_gateway import MockRosGateway
 
-    src_yaml = PKG.parent / "robot_description/models/full_body_robot/config/motor_params.yaml"
+    src_yaml = PKG.parent / "robot_description/models/robot2/config/motor_params.yaml"
     model_dir = tmp_path / "desc"
-    cfg_dir = model_dir / "models/full_body_robot/config"
+    cfg_dir = model_dir / "models/robot2/config"
     cfg_dir.mkdir(parents=True)
     shutil.copy(src_yaml, cfg_dir / "motor_params.yaml")
     initial_overrides = dict(
@@ -471,7 +461,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
         model_dir=str(model_dir),
         motion_data_dir=tmp_path / "data",
         control_mode="bench",
-        robot_model="full_body_robot",
+        robot_model="robot2",
     )
     with TestClient(app) as client:
         lease = client.post("/api/control/lease/acquire", json={"client_id": "c1"}).json()
@@ -483,7 +473,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
             "/api/motor/config",
             headers=headers,
             json={
-                "model": "full_body_robot",
+                "model": "robot2",
                 "request": {
                     "kind": 0,
                     "param_targets": [{"motor_id": 1, "field": 8, "value": 999.0}],
@@ -500,7 +490,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
             "/api/motor/config",
             headers=headers,
             json={
-                "model": "full_body_robot",
+                "model": "robot2",
                 "request": {
                     "kind": 5,
                     "param_targets": [{"motor_id": 1, "field": 8, "value": 999.0}],
@@ -515,7 +505,7 @@ def test_bff_execute_config_syncs_motor_params_yaml_only_on_param_set_success(tm
             "/api/motor/config",
             headers=headers,
             json={
-                "model": "full_body_robot",
+                "model": "robot2",
                 "request": {
                     "kind": 0,
                     "param_targets": [{"motor_id": 1, "field": 8, "value": 999.0}],

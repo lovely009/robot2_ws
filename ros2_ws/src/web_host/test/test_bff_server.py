@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
 import socket
+import sys
 import threading
 import time
 
@@ -21,6 +23,64 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(('127.0.0.1', 0))
         return int(sock.getsockname()[1])
+
+
+@contextmanager
+def _run_ros_arbiter(rclpy):
+    """Spin a real ControlArbiterNode on an isolated rclpy Context for real-DDS BFF tests."""
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from bench_msgs.msg import LeaseState as RosLeaseState
+    from bench_msgs.srv import AcquireLease, HeartbeatLease, ReleaseLease
+    from std_msgs.msg import Empty, Int32
+
+    bringup_src = Path(__file__).resolve().parents[2] / 'robot_bringup'
+    if str(bringup_src) not in sys.path:
+        sys.path.insert(0, str(bringup_src))
+    from control_arbiter.core import ControlArbiterCore
+    from control_arbiter.node import ControlArbiterNode
+
+    ctx = rclpy.Context()
+    rclpy.init(context=ctx)
+    node = ControlArbiterNode.__new__(ControlArbiterNode)
+    Node.__init__(node, 'control_arbiter_test', context=ctx)
+    latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    node._lease_pub = node.create_publisher(RosLeaseState, '/control/lease/state', latched)
+    node._client_count_pub = node.create_publisher(Int32, '/client_count', latched)
+    node._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
+    node.core = ControlArbiterCore(
+        default_ttl_s=10.0,
+        on_active_count_changed=node._publish_client_count,
+        on_stop_requested=node._publish_stop,
+        on_state_changed=node._publish_state,
+    )
+    node._srv_acquire = node.create_service(AcquireLease, '/control/lease/acquire', node._on_acquire)
+    node._srv_heartbeat = node.create_service(HeartbeatLease, '/control/lease/heartbeat', node._on_heartbeat)
+    node._srv_release = node.create_service(ReleaseLease, '/control/lease/release', node._on_release)
+    node._watchdog = node.create_timer(0.1, node._on_watchdog)
+    node._publish_client_count(0)
+    node._publish_state(node.core.snapshot())
+
+    executor = SingleThreadedExecutor(context=ctx)
+    executor.add_node(node)
+    stop_ev = threading.Event()
+    th = threading.Thread(
+        target=lambda: [
+            executor.spin_once(timeout_sec=0.02)
+            for _ in iter(lambda: stop_ev.is_set() or not ctx.ok(), True)
+        ],
+        daemon=True,
+    )
+    th.start()
+    try:
+        yield node
+    finally:
+        stop_ev.set()
+        th.join(timeout=3.0)
+        executor.shutdown()
+        node.destroy_node()
+        ctx.try_shutdown()
 
 
 def test_lease_lifecycle_pin_preemption_and_disconnect(tmp_path):
@@ -69,6 +129,9 @@ def test_lease_lifecycle_pin_preemption_and_disconnect(tmp_path):
             _ = v1.receive_json()
             with client.websocket_connect('/ws?client_id=c2') as owner_ws:
                 _ = owner_ws.receive_json()
+            deadline = time.monotonic() + 1.0
+            while gw.client_counts[-1] != 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert gw.client_counts[-1] == 0
             assert client.get('/api/control/lease').json()['connected_clients'] == 1
 
@@ -98,7 +161,7 @@ def test_lease_ttl_expiration():
 def test_write_gating_bench_and_readonly_modes(tmp_path):
     gw = MockRosGateway()
     gw.register_service_handler('/motor/get_device_info', lambda req: {'topology': [], 'id': req['motor_id']})
-    gw.register_service_handler('/bench/options', lambda _req: {'models': ['full_body_robot']})
+    gw.register_service_handler('/bench/options', lambda _req: {'models': ['robot2']})
     gw.register_service_handler('/motor/submit_policy', lambda _req: {'accepted': True})
     gw.register_service_handler('/bench/start_simulation', lambda _req: {'ok': True})
     gw.register_service_handler('/bench_manager/set_parameters_atomically', lambda _req: {'successful': True})
@@ -115,7 +178,7 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
             ('/api/control/joint-target', {'names': ['j1'], 'positions': [0.1]}),
             ('/api/control/trajectory', {'joint_names': ['j1'], 'points': [{'positions': [0.1], 'time_from_start_ms': 100}]}),
             ('/api/motor/policy', {'session_id': 1, 'targets': [{'motor_id': 1, 'enabled': True}]}),
-            ('/api/bench/simulation/start', {'payload': {'model': 'full_body_robot'}}),
+            ('/api/bench/simulation/start', {'payload': {'model': 'robot2'}}),
             ('/api/control/parameters', {'node': '/bench_manager', 'parameters': []}),
         ):
             r = client.post(url, json=body)
@@ -147,7 +210,7 @@ def test_write_gating_bench_and_readonly_modes(tmp_path):
             assert client.post('/api/sim/joint-target', json={'names': ['j1'], 'positions': [0.2], 'frame_id': 'sim-session-9'}, headers=headers).status_code == 200
             assert client.post('/api/control/trajectory', json={'joint_names': ['j1'], 'points': [{'positions': [0.2], 'time_from_start_ms': 50, 'time_from_start_ns': 50_160_000}], 'stamp_ns': 987654321, 'frame_id': 'workbench-trajectory/42'}, headers=headers).status_code == 200
             assert client.post('/api/motor/policy', json={'session_id': 1, 'targets': [{'motor_id': 1, 'enabled': True}]}, headers=headers).status_code == 200
-            assert client.post('/api/bench/simulation/start', json={'payload': {'model': 'full_body_robot'}}, headers=headers).status_code == 200
+            assert client.post('/api/bench/simulation/start', json={'payload': {'model': 'robot2'}}, headers=headers).status_code == 200
             assert client.post('/api/control/parameters', json={'node': '/bench_manager', 'parameters': []}, headers=headers).status_code == 200
 
             assert any(p.topic == '/control/joint_target' and p.payload['frame_id'] == 'manual-1' and p.payload['stamp_ns'] == 123456 for p in gw.publishes)
@@ -250,16 +313,21 @@ def test_diagnostics_omits_sim_position_when_sim_disabled(tmp_path):
 
 
 def test_sim_joint_target_returns_published_false_when_sim_disabled(tmp_path):
-    pytest.importorskip('rclpy')
+    rclpy = pytest.importorskip('rclpy')
+    gw = RosGatewayThread(node_name='web_host_bff_no_sim', enable_sim=False)
     app = create_app(
-        ros_gateway=RosGatewayThread(node_name='web_host_bff_no_sim', enable_sim=False),
+        ros_gateway=gw,
         web_root=tmp_path / 'web',
         motion_data_dir=tmp_path / 'data',
         control_mode='bench',
     )
-    with TestClient(app) as client:
+    with _run_ros_arbiter(rclpy), TestClient(app) as client:
+        assert gw._client_count_pub is None
         acq = client.post('/api/control/lease/acquire', json={'client_id': 'ctrl-nosim'}).json()
         headers = {'X-Client-Id': 'ctrl-nosim', 'X-Lease-Token': acq['token']}
+        hb = client.post('/api/control/lease/heartbeat', json={'client_id': 'ctrl-nosim', 'token': acq['token']})
+        assert hb.status_code == 200
+        assert hb.json()['ok'] is True
         resp = client.post(
             '/api/sim/joint-target',
             json={'names': ['j1'], 'positions': [0.2], 'frame_id': 'sim-disabled'},
@@ -424,6 +492,8 @@ def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
         ],
         daemon=True,
     )
+    arbiter_stack = ExitStack()
+    arbiter_stack.enter_context(_run_ros_arbiter(rclpy))
     ext_thread.start()
 
     try:
@@ -509,6 +579,7 @@ def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
         pub_stop.set()
         pub_thread.join(timeout=1.0)
 
+        assert gw._client_count_pub is None
         assert 1 in seen_counts
         assert seen_counts[-1] == 0
         assert seen_stops >= 1
@@ -525,6 +596,7 @@ def test_real_ros2_dds_integration_and_clean_shutdown(tmp_path):
         ext_exec.shutdown()
         ext_node.destroy_node()
         ext_ctx.try_shutdown()
+        arbiter_stack.close()
         assert not srv_thread.is_alive()
         assert shutdown_s < 2.0
 
@@ -562,11 +634,11 @@ def test_bench_gravity_gain_forwards_effort_gain(tmp_path):
     gw.start()
     calls = []
 
-    def _fake_service(service_name, service_type, payload, timeout_s=5.0):
-        calls.append((service_name, service_type, payload))
+    def _fake_gain(payload):
+        calls.append(('/bench/set_gravity_feedforward_gain', 'bench_msgs/srv/SetGravityFeedforwardGain', payload))
         return {'ok': True, 'error': '', 'status_json': '{}'}
 
-    gw.call_service = _fake_service
+    gw.register_service_handler('/bench/set_gravity_feedforward_gain', _fake_gain)
     app = create_app(ros_gateway=gw, web_root=tmp_path, motion_data_dir=tmp_path)
     with TestClient(app) as client:
         lease = client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
@@ -589,11 +661,11 @@ def test_control_parameters_allows_gravity_controller(tmp_path):
     gw.start()
     calls = []
 
-    def _fake_service(service_name, service_type, payload, timeout_s=5.0):
-        calls.append((service_name, service_type, payload))
+    def _fake_params(payload):
+        calls.append(('/host_control/gravity_controller/set_parameters_atomically', 'rcl_interfaces/srv/SetParametersAtomically', payload))
         return {'result': {'successful': True, 'reason': ''}}
 
-    gw.call_service = _fake_service
+    gw.register_service_handler('/host_control/gravity_controller/set_parameters_atomically', _fake_params)
     app = create_app(ros_gateway=gw, web_root=tmp_path, motion_data_dir=tmp_path)
     with TestClient(app) as client:
         lease = client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()

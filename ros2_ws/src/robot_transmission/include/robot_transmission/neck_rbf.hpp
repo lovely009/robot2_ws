@@ -5,6 +5,7 @@
 #include <hardware_interface/hardware_info.hpp>
 #include <memory>
 #include <string>
+#include <vector>
 #include <transmission_interface/transmission_loader.hpp>
 #include "robot_transmission/model.hpp"
 
@@ -23,7 +24,6 @@ public:
 private:
   static constexpr std::size_t kActuators = 8;
   static constexpr std::size_t kJoints = 3;
-  static constexpr std::size_t kCenters = 7;
 
   double sigma_{0.0};
   double denom_{0.0};
@@ -34,8 +34,8 @@ private:
   double rot_margin_deg_{5.0};
   double max_inverse_residual_raw_{250.0};
 
-  std::array<std::array<double, kJoints>, kCenters> centers_{};
-  std::array<std::array<double, kActuators>, kCenters> weights_{};
+  std::vector<std::array<double, kJoints>> centers_{};
+  std::vector<std::array<double, kActuators>> weights_{};
   std::array<std::array<double, kActuators>, 4> linear_{};
   std::array<std::size_t, kJoints> joint_to_rbf_index_{};
   std::array<double, kJoints> joint_signs_{};

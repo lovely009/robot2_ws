@@ -201,6 +201,15 @@ def _motor_state_to_dict(msg: Any) -> dict[str, Any]:
             'motor_rt_overrun_count': int(diag.motor_rt_overrun_count),
             'rx_hw_lost': [int(v) for v in diag.rx_hw_lost],
             'tx_frame_count': [int(v) for v in diag.tx_frame_count],
+            'bus_off_count': [int(v) for v in diag.bus_off_count],
+            'p0_rearm': int(diag.p0_rearm),
+            'can4': {
+                k: int(getattr(diag, f'can4_{k}'))
+                for k in (
+                    'stage', 'trec', 'spi_errors', 'crc_errors',
+                    'reinit_attempts', 'power_cycles', 'tx_stalls', 'tx_flushes',
+                )
+            },
         },
         'last_error': int(msg.last_error),
         'last_error_motor': int(msg.last_error_motor),
@@ -262,6 +271,7 @@ CHANNEL_TOPICS: dict[str, tuple[str, str]] = {
     'telemetry:transmission': ('/robot_transmission/status', 'std_msgs/msg/String'),
     'telemetry:bench': ('/bench/status', 'std_msgs/msg/String'),
     'telemetry:sim_position': ('/robot_sim/position_status', 'std_msgs/msg/String'),
+    'telemetry:playback': ('/playback/status', 'bench_msgs/msg/PlaybackStatus'),
     'telemetry:joints': ('/joint_states', 'sensor_msgs/msg/JointState'),
     'telemetry:imu': ('/imu/data', 'sensor_msgs/msg/Imu'),
     'telemetry:imu_temp': ('/imu/temp_raw', 'sensor_msgs/msg/Temperature'),
@@ -287,7 +297,7 @@ class RosGatewayProtocol(Protocol):
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def is_ready(self) -> bool: ...
-    def publish_client_count(self, count: int) -> bool: ...
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None: ...
     def publish_stop(self) -> bool: ...
     def publish_joint_target(
         self,
@@ -313,7 +323,14 @@ class RosGatewayProtocol(Protocol):
         request_dict: dict[str, Any],
         timeout_s: float = 8.0,
     ) -> dict[str, Any]: ...
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]: ...
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]: ...
+    def is_playback_publisher_alive(self) -> bool: ...
     def events_since(self, last_seq: int) -> list[EventItem]: ...
     def topic_health(self) -> dict[str, TopicHealth]: ...
 
@@ -484,9 +501,87 @@ class MockRosGateway:
         self.stop_count = 0
         self.publishes: list[RecordedPublish] = []
         self.service_calls: list[RecordedServiceCall] = []
+        self.action_calls: list[dict[str, Any]] = []
         self.events_log: list[str] = []
         self._store = _ChannelStore(enable_sim=enable_sim)
         self._service_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+        self._play_action_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self._lease_state_cb: Callable[[dict[str, Any]], None] | None = None
+        self._mock_arbiter = None
+        self.playback_publisher_alive = True
+
+    def configure_mock_arbiter(self, *, ttl_s: float = 10.0, pin: str | None = None) -> None:
+        """Attach an in-memory mock control_arbiter for unit tests without ROS 2."""
+        from .lease import ControlLeaseManager, LeaseAuthError, LeaseConflictError
+
+        def _state_dict(st) -> dict[str, Any]:
+            return {
+                'owner_id': st.owner_id or '',
+                'owner_label': st.owner_label or '',
+                'owner_source': st.owner_source or '',
+                'acquired_at_ms': st.acquired_at_ms or 0,
+                'expires_at_ms': st.expires_at_ms or 0,
+                'active_controllers': st.active_controllers,
+                'pin_required': st.pin_required,
+                'epoch': st.epoch,
+            }
+
+        def _on_state(st) -> None:
+            if self._lease_state_cb is not None:
+                self._lease_state_cb(_state_dict(st))
+
+        mgr = ControlLeaseManager(
+            ttl_s=ttl_s,
+            pin=pin,
+            on_active_count_changed=lambda c: self.publish_client_count(c),
+            on_stop_requested=lambda _r: self.publish_stop(),
+            on_state_changed=_on_state,
+        )
+        self._mock_arbiter = mgr
+
+        def _acquire(req: dict[str, Any]) -> dict[str, Any]:
+            try:
+                st, tok, preempted = mgr.acquire(
+                    str(req.get('client_id') or ''),
+                    str(req.get('label') or ''),
+                    force=bool(req.get('force', False)),
+                    pin=str(req.get('pin') or '') or None,
+                )
+                d = _state_dict(st)
+                d['owner_source'] = str(req.get('source') or '')
+                return {'ok': True, 'error_code': '', 'error_message': '', 'lease': d, 'token': tok, 'preempted_previous': preempted}
+            except LeaseAuthError as exc:
+                return {'ok': False, 'error_code': 'invalid_pin', 'error_message': str(exc), 'lease': _state_dict(mgr.snapshot()), 'token': '', 'preempted_previous': False}
+            except LeaseConflictError as exc:
+                return {'ok': False, 'error_code': 'conflict', 'error_message': str(exc), 'lease': _state_dict(exc.current), 'token': '', 'preempted_previous': False}
+
+        def _heartbeat(req: dict[str, Any]) -> dict[str, Any]:
+            ok = mgr.heartbeat(str(req.get('client_id') or ''), str(req.get('token') or ''))
+            return {
+                'ok': ok,
+                'error_code': '' if ok else 'lease_required',
+                'error_message': '' if ok else '未持有控制权或租约已过期',
+                'lease': _state_dict(mgr.snapshot()),
+            }
+
+        def _release(req: dict[str, Any]) -> dict[str, Any]:
+            try:
+                st = mgr.release(str(req.get('client_id') or ''), str(req.get('token') or ''))
+                return {'ok': True, 'error_code': '', 'error_message': '', 'lease': _state_dict(st)}
+            except LeaseAuthError as exc:
+                return {'ok': False, 'error_code': 'lease_required', 'error_message': str(exc), 'lease': _state_dict(mgr.snapshot())}
+
+        self._service_handlers.setdefault('/control/lease/acquire', _acquire)
+        self._service_handlers.setdefault('/control/lease/heartbeat', _heartbeat)
+        self._service_handlers.setdefault('/control/lease/release', _release)
+
+    def tick_mock_arbiter(self) -> bool:
+        if self._mock_arbiter is not None:
+            return bool(self._mock_arbiter.expire_if_needed())
+        return False
+
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._lease_state_cb = callback
 
     def start(self) -> None:
         self.started = True
@@ -588,6 +683,50 @@ class MockRosGateway:
             return handler(request_dict)
         return {'ok': True}
 
+    def register_play_action_handler(
+        self,
+        handler: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        self._play_action_handler = handler
+
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]:
+        del initial_wait_s
+        self.action_calls.append(dict(goal_dict))
+        if self._play_action_handler is not None:
+            return self._play_action_handler(goal_dict)
+        return {
+            'kind': 'feedback',
+            'status': {
+                'run_id': 'mock-run-1',
+                'phase': 'playing',
+                'kind': str(goal_dict.get('kind') or 'action'),
+                'action_name': str(goal_dict.get('action_name') or ''),
+                'source': str(goal_dict.get('source') or ''),
+                'owner_id': str(goal_dict.get('client_id') or ''),
+                'model': str(goal_dict.get('model') or ''),
+                'speed': float(goal_dict.get('speed') or 1.0),
+                'loop': bool(goal_dict.get('loop', False)),
+                'return_to_zero': bool(goal_dict.get('return_to_zero', False)),
+                'regions': list(goal_dict.get('regions') or []),
+                'round': 1,
+                'segment_index': 1,
+                'trajectory_id': 1,
+                'duration_ms': 1000,
+                'elapsed_ms': 0,
+                'progress': 0.0,
+                'detail': 'mock playing',
+                'error_code': '',
+                'error_message': '',
+                'unprotected_motor_ids': [],
+                'updated_at_ms': int(time.time() * 1000),
+            },
+        }
+
     def inject_channel(
         self,
         channel: str,
@@ -604,6 +743,9 @@ class MockRosGateway:
 
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
+
+    def is_playback_publisher_alive(self) -> bool:
+        return bool(self.playback_publisher_alive)
 
     def events_since(self, last_seq: int) -> list[EventItem]:
         return self._store.events_since(last_seq)
@@ -632,6 +774,8 @@ class RosGatewayThread:
         self._executor = None
         self._cb_group = None
         self._clients: dict[tuple[str, str], Any] = {}
+        self._play_action_client: Any = None
+        self._lease_state_cb: Callable[[dict[str, Any]], None] | None = None
 
         self._client_count_pub = None
         self._stop_pub = None
@@ -664,13 +808,11 @@ class RosGatewayThread:
             raise RuntimeError('rclpy gateway thread startup timed out')
         if self._start_error is not None:
             raise RuntimeError('rclpy gateway thread failed to start') from self._start_error
-        self.publish_client_count(0)
 
     def stop(self) -> None:
         thread = self._thread
         if thread is None:
             return
-        self.publish_client_count(0)
         self._stop_event.set()
         with self._pub_lock:
             self._closed = True
@@ -694,20 +836,24 @@ class RosGatewayThread:
     def latest_channel(self, channel: str) -> tuple[TopicSnapshot | None, int, float]:
         return self._store.latest_channel(channel)
 
+    def is_playback_publisher_alive(self) -> bool:
+        with self._pub_lock:
+            node = self._node
+            if self._closed or node is None:
+                return False
+        try:
+            return int(node.count_publishers('/playback/status')) > 0
+        except Exception:
+            return False
+
     def events_since(self, last_seq: int) -> list[EventItem]:
         return self._store.events_since(last_seq)
 
     def topic_health(self) -> dict[str, TopicHealth]:
         return self._store.topic_health()
 
-    def publish_client_count(self, count: int) -> bool:
-        with self._pub_lock:
-            if self._closed or self._client_count_pub is None or self._Int32 is None:
-                return False
-            msg = self._Int32()
-            msg.data = int(count)
-            self._client_count_pub.publish(msg)
-            return True
+    def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._lease_state_cb = callback
 
     def publish_stop(self) -> bool:
         with self._pub_lock:
@@ -879,6 +1025,126 @@ class RosGatewayThread:
             self._store.record_snapshot(channel, payload)
         return _cb
 
+    def send_play_action(
+        self,
+        goal_dict: dict[str, Any],
+        *,
+        initial_wait_s: float = 2.5,
+    ) -> dict[str, Any]:
+        """Send /playback/play_action goal and wait briefly for first active feedback or early result."""
+        from bench_msgs.action import PlayAction
+        from rclpy.action import ActionClient
+        from rosidl_runtime_py.convert import message_to_ordereddict
+        from rosidl_runtime_py.set_message import set_message_fields
+
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关尚未就绪')
+            if self._play_action_client is None:
+                self._play_action_client = ActionClient(
+                    self._node,
+                    PlayAction,
+                    '/playback/play_action',
+                    callback_group=self._cb_group,
+                )
+            client = self._play_action_client
+
+        if not client.wait_for_server(timeout_sec=min(1.5, max(0.2, float(initial_wait_s)))):
+            raise TimeoutError('动作播放服务 /playback/play_action 不可达')
+
+        goal = PlayAction.Goal()
+        set_message_fields(goal, goal_dict)
+
+        ready_ev = threading.Event()
+        outcome: dict[str, Any] = {}
+        goal_run_id = ['']
+        lock = threading.Lock()
+
+        def _on_feedback(fb_msg: Any) -> None:
+            st = _to_plain(message_to_ordereddict(fb_msg.feedback.status))
+            phase = str(st.get('phase') or '')
+            if phase in ('converting', 'aligning', 'playing', 'returning'):
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'feedback'
+                        outcome['status'] = st
+                        ready_ev.set()
+
+        def _on_result(res_fut: Any) -> None:
+            try:
+                wrapped = res_fut.result()
+                res_dict = _to_plain(message_to_ordereddict(wrapped.result))
+            except Exception as exc:
+                res_dict = {'ok': False, 'error_code': 'failed', 'error_message': str(exc)}
+            with lock:
+                if not outcome:
+                    outcome['kind'] = 'result'
+                    outcome['result'] = res_dict
+                    ready_ev.set()
+
+        def _on_goal_response(goal_fut: Any) -> None:
+            try:
+                gh = goal_fut.result()
+            except Exception as exc:
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'result'
+                        outcome['result'] = {'ok': False, 'error_code': 'failed', 'error_message': str(exc)}
+                        ready_ev.set()
+                return
+            try:
+                goal_run_id[0] = bytes(gh.goal_id.uuid).hex()[:16]
+            except Exception:
+                pass
+            if not gh.accepted:
+                with lock:
+                    if not outcome:
+                        outcome['kind'] = 'result'
+                        outcome['result'] = {'ok': False, 'error_code': 'busy', 'error_message': '播放请求被拒绝（并发过载）'}
+                        ready_ev.set()
+                return
+            res_fut = gh.get_result_async()
+            res_fut.add_done_callback(_on_result)
+
+        with self._client_lock:
+            if self._closed or self._node is None or self._stop_event.is_set():
+                raise RuntimeError('ROS 网关正在关闭')
+            send_fut = client.send_goal_async(goal, feedback_callback=_on_feedback)
+        send_fut.add_done_callback(_on_goal_response)
+
+        ready_ev.wait(timeout=max(0.2, float(initial_wait_s)))
+        with lock:
+            if outcome:
+                return dict(outcome)
+            rid = goal_run_id[0]
+        return {
+            'kind': 'preflight',
+            'status': {
+                'run_id': rid,
+                'phase': 'preflight',
+                'kind': str(goal_dict.get('kind') or 'action'),
+                'action_name': str(goal_dict.get('action_name') or ''),
+                'source': str(goal_dict.get('source') or ''),
+                'owner_id': str(goal_dict.get('client_id') or ''),
+                'model': str(goal_dict.get('model') or ''),
+                'speed': float(goal_dict.get('speed') or 1.0),
+                'loop': bool(goal_dict.get('loop', False)),
+                'return_to_zero': bool(goal_dict.get('return_to_zero', False)),
+                'regions': list(goal_dict.get('regions') or []),
+                'round': 0,
+                'segment_index': 0,
+                'trajectory_id': 0,
+                'duration_ms': 0,
+                'elapsed_ms': 0,
+                'progress': 0.0,
+                'detail': '正在预检并启动播放',
+                'error_code': '',
+                'error_message': '',
+                'unprotected_motor_ids': [],
+                'updated_at_ms': int(time.time() * 1000),
+            },
+        }
+
     def _on_joint_states(self, msg: Any) -> None:
         self._store.record_lazy_snapshot(
             'telemetry:joints', msg, _joint_states_to_dict, ros_stamp_ns=_stamp_ns(msg),
@@ -953,7 +1219,8 @@ class RosGatewayThread:
                 self._JointTrajectory = JointTrajectory
                 self._JointTrajectoryPoint = JointTrajectoryPoint
 
-                self._client_count_pub = node.create_publisher(Int32, '/client_count', latched)
+                # /client_count is owned exclusively by control_arbiter (never published by BFF).
+                self._client_count_pub = None
                 self._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
                 self._joint_target_pubs = {
                     '/control/joint_target': node.create_publisher(JointState, '/control/joint_target', 1),
@@ -1049,6 +1316,35 @@ class RosGatewayThread:
             except ImportError:
                 pass
 
+            try:
+                from bench_msgs.msg import LeaseState as RosLeaseState, PlaybackStatus as RosPlaybackStatus
+                from rosidl_runtime_py.convert import message_to_ordereddict
+
+                def _on_lease_state(msg: Any) -> None:
+                    payload = _to_plain(message_to_ordereddict(msg))
+                    cb = self._lease_state_cb
+                    if cb is not None:
+                        try:
+                            cb(payload)
+                        except Exception:
+                            pass
+
+                node.create_subscription(
+                    RosLeaseState, '/control/lease/state',
+                    _on_lease_state, latched, callback_group=cb_group,
+                )
+                node.create_subscription(
+                    RosPlaybackStatus, '/playback/status',
+                    self._make_rosidl_cb(
+                        'telemetry:playback',
+                        '/playback/status',
+                        'bench_msgs/msg/PlaybackStatus',
+                    ),
+                    latched, callback_group=cb_group,
+                )
+            except ImportError:
+                pass
+
             self._ready_event.set()
             try:
                 while not self._stop_event.is_set() and ctx.ok():
@@ -1073,6 +1369,7 @@ class RosGatewayThread:
                     self._node = None
                     self._ctx = None
                 self._clients.clear()
+                self._play_action_client = None
             if executor is not None:
                 try:
                     executor.shutdown()

@@ -13,6 +13,7 @@ import {
 } from './motor_state';
 
 import { bffClient } from '../api/bff_client';
+import { ingestPlaybackStatus } from './playback';
 
 export interface BffTransportObserver {
   onConfigure?(cfg: any): void;
@@ -21,6 +22,7 @@ export interface BffTransportObserver {
   onLeaseLost?(): void;
   onRtt?(rttMs: number): void;
   onError?(detail: { code?: string; message: string }): void;
+  onMotionLibrary?(data: unknown): void;
 }
 let bffObserver: BffTransportObserver | null = null;
 export function setBffObserver(observer: BffTransportObserver | null): void {
@@ -458,6 +460,11 @@ function ingestNeckState(m: any) {
   markDirty(DIRTY.NECK, DIRTY.STATUS);
 }
 
+function ingestMotionLibrary(data: unknown) {
+  if (!data || typeof data !== 'object') return;
+  bffObserver?.onMotionLibrary?.(data);
+}
+
 function handleBffTelemetry(channel: string, data: unknown, meta?: Record<string, unknown>) {
   switch (channel) {
     case 'telemetry:transmission': ingestTransmission(data); break;
@@ -471,6 +478,8 @@ function handleBffTelemetry(channel: string, data: unknown, meta?: Record<string
     case 'telemetry:control': ingestCommandStatus(data); break;
     case 'telemetry:sim_position': ingestSimPositionStatus(data); break;
     case 'telemetry:neck_state': ingestNeckState(data); break;
+    case 'telemetry:playback': ingestPlaybackStatus(data); break;
+    case 'motion:library': ingestMotionLibrary(data); break;
   }
 }
 

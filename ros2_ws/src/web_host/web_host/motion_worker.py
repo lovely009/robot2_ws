@@ -35,6 +35,7 @@ def run_job(directory: Path) -> None:
             up_axis=up_axis,
             scale=scale,
             match_directions=bool(simulation),
+            reference_pose=(simulation or {}).get('reference_pose'),
         )
         if simulation:
             from .motion_simulation import position_filter

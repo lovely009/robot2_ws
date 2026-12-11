@@ -15,12 +15,12 @@ namespace {
 
 hardware_interface::HardwareInfo full_body_info() {
   const auto source_root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  const auto model = source_root / "robot_description/models/full_body_robot";
+  const auto model = source_root / "robot_description/models/robot2";
   hardware_interface::HardwareInfo info;
   info.name = "nested_plugin_loading_test";
   info.type = "system";
   info.hardware_parameters["config_file"] = (model / "config/motor_driver.yaml").string();
-  const std::array<const char *, 37> joint_names = {
+  const std::array<const char *, 40> joint_names = {
     "waist_yaw", "left_shoulder_pitch", "left_shoulder_roll", "left_shoulder_yaw",
     "left_elbow_pitch", "left_forearm_yaw", "right_shoulder_pitch", "right_shoulder_roll",
     "right_shoulder_yaw", "right_elbow_pitch", "right_forearm_yaw", "left_hip_pitch",
@@ -30,6 +30,7 @@ hardware_interface::HardwareInfo full_body_info() {
     "right_ankle_roll", "waist_pitch", "waist_roll", "pelvis_roll", "pelvis_pitch",
     "left_scapula_yaw", "left_scapula_roll", "left_wrist_pitch", "left_wrist_roll",
     "right_scapula_yaw", "right_scapula_roll", "right_wrist_pitch", "right_wrist_roll",
+    "neck_yaw", "neck_pitch", "neck_roll",
   };
   for (const auto *joint_name : joint_names) {
     hardware_interface::ComponentInfo joint;

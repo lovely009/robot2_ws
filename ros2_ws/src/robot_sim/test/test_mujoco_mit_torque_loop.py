@@ -37,9 +37,9 @@ def _encode_cerb_mit(
     enabled: bool = True,
     pos_lim: float = 3.14,
     vel_lim: float = 3.14,
-    kp_lim: float = 2500.0,
-    kd_lim: float = 500.0,
-    tau_lim: float = 300.0,
+    kp_lim: float = 100.0,
+    kd_lim: float = 20.0,
+    tau_lim: float = 45.0,
 ) -> bytes:
     def sym(val: float, lim: float, bits: int) -> int:
         mx = (1 << bits) - 1
@@ -114,7 +114,7 @@ def test_slcan_mit_to_mujoco_torque_closed_loop(tmp_path: Path, monkeypatch: pyt
             f"sim_tty:={slave_path}",
             f"sim_control_socket:={sock_path}",
             "backend:=mujoco",
-            "model:=full_body_robot",
+            "model:=robot2",
             "headless:=true",
             "start_web_host:=false",
             "start_micro_ros_agent:=false",
@@ -218,8 +218,8 @@ def test_slcan_mit_to_mujoco_torque_closed_loop(tmp_path: Path, monkeypatch: pyt
             send_can(0x501 + 4 * 13, _encode_vaxor_mit(0.0, 0.0, 0.0, 0.0, 0.5))
             spin_for(0.02)
 
-        assert latest_effort[0] == pytest.approx(5.05, abs=0.15)
-        assert latest_effort[1] == pytest.approx(5.05, abs=0.15)
+        assert latest_effort[0] == pytest.approx(5.0, abs=0.15)
+        assert latest_effort[1] == pytest.approx(5.0, abs=0.15)
         assert latest_effort[12] == pytest.approx(0.6825, abs=0.05)
         assert latest_js["waist_yaw"][2] == pytest.approx(latest_effort[0], abs=0.1)
         assert latest_js["waist_flange_plus_x"][2] == pytest.approx(latest_effort[1], abs=0.1)

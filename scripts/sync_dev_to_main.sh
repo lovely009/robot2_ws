@@ -55,7 +55,7 @@ rsync "${RSYNC_OPTS[@]}" \
   "$DEV_SRC/robot_transmission/" "$MAIN_SRC/robot_transmission/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/bvh_broadcaster/" "$MAIN_SRC/bvh_broadcaster/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_description/config/" "$MAIN_SRC/robot_description/config/"
-for model_name in full_body_robot full_body_with_neck; do
+for model_name in robot2; do
   if [[ -d "$DEV_SRC/robot_description/models/$model_name" ]]; then
     rsync "${RSYNC_OPTS[@]}" \
       --exclude='mujoco/' \

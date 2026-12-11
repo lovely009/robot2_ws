@@ -1,5 +1,7 @@
 """Content-addressed offline conversion results; partial/corrupt entries are misses."""
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -39,6 +41,26 @@ class ResultCache:
     def __init__(self, directory):
         self.directory = Path(directory)
 
+    @contextmanager
+    def _key_lock(self, key, *, exclusive: bool):
+        if exclusive:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        lock_path = self.directory / f'.{key}.lock'
+        try:
+            handle = lock_path.open('a+b')
+        except OSError:
+            if exclusive:
+                raise
+            # Support shared read-only cache directories gracefully on read paths.
+            yield
+            return
+        with handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
     def _validate_entry(self, key):
         path = self.directory / key
         try:
@@ -57,31 +79,37 @@ class ResultCache:
             return None
 
     def has(self, key):
-        return self._validate_entry(key) is not None
+        if not self.directory.is_dir():
+            return False
+        with self._key_lock(key, exclusive=False):
+            return self._validate_entry(key) is not None
 
     def load(self, key, destination):
-        path = self._validate_entry(key)
-        if path is None:
+        if not self.directory.is_dir():
             return False
-        try:
-            for name in FILES:
-                shutil.copyfile(path / name, destination / name)
-            return True
-        except OSError:
-            return False
+        with self._key_lock(key, exclusive=False):
+            path = self._validate_entry(key)
+            if path is None:
+                return False
+            try:
+                for name in FILES:
+                    shutil.copyfile(path / name, destination / name)
+                return True
+            except OSError:
+                return False
 
     def save(self, key, source):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.writing-', dir=self.directory) as temporary:
-            pending = Path(temporary) / key
-            pending.mkdir()
-            hashes = {}
-            for name in FILES:
-                shutil.copyfile(source / name, pending / name)
-                hashes[name] = digest(pending / name)
-            (pending / 'manifest.json').write_text(json.dumps({'key': key, 'files': hashes}))
-            destination = self.directory / key
-            # Existing entries are disposable cache data, including a failed earlier write.
-            if destination.exists():
-                shutil.rmtree(destination)
-            os.replace(pending, destination)
+        with self._key_lock(key, exclusive=True):
+            with tempfile.TemporaryDirectory(prefix='.writing-', dir=self.directory) as temporary:
+                pending = Path(temporary) / key
+                pending.mkdir()
+                hashes = {}
+                for name in FILES:
+                    shutil.copyfile(source / name, pending / name)
+                    hashes[name] = digest(pending / name)
+                (pending / 'manifest.json').write_text(json.dumps({'key': key, 'files': hashes}))
+                destination = self.directory / key
+                # Existing entries are disposable cache data, including a failed earlier write.
+                if destination.exists():
+                    shutil.rmtree(destination)
+                os.replace(pending, destination)

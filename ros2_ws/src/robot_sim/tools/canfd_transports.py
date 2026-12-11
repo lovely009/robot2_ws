@@ -2,12 +2,14 @@
 from collections import deque
 from contextlib import ExitStack
 import ctypes as C
+import errno
 import fcntl
 import os
 from pathlib import Path
 import struct
 import tempfile
 import threading
+import time
 
 
 class Packed(C.Structure):
@@ -107,9 +109,11 @@ def _ok(value, operation):
 
 
 class CxDevice:
-    def __init__(self, api, bus, address, lock_fd=None, device_index=0, lock=None):
+    def __init__(self, api, bus, address, lock_fd=None, device_index=0, lock=None, device_path=None):
         self.api = api; self.lock = lock or threading.RLock(); self.channels = {}
         self.lock_fd = lock_fd; self.handle = None
+        self.device_path = device_path
+        self._last_presence_check = 0.0
         try:
             self.handle = api.ZCAN_OpenDeviceEx(41, device_index, bus, address, 0)
             if not self.handle:
@@ -117,6 +121,16 @@ class CxDevice:
         except BaseException:
             self.close()
             raise
+
+    def ensure_present(self):
+        if not self.device_path:
+            return
+        now = time.monotonic()
+        if now - self._last_presence_check < 0.25:
+            return
+        self._last_presence_check = now
+        if not os.path.exists(self.device_path):
+            raise OSError(errno.ENODEV, f'USB-CAN FD device disconnected: {self.device_path}')
 
     def open_channel(self, index):
         with self.lock:
@@ -227,6 +241,7 @@ class CxChannel:
                 raise OSError('USB-CAN FD channel is closed')
             if self.pending:
                 return self.pending.popleft()
+            self.device.ensure_present()
             for fd, packet_type, receive in (
                     (True, RxFD, self.device.api.ZCAN_ReceiveFD),
                     (False, RxCAN, self.device.api.ZCAN_Receive)):
@@ -278,7 +293,8 @@ class CxPool:
                     if self.api is None:
                         self.api = CtypesSDK(self.library)
                     device = CxDevice(self.api, info['bus'], info['address'],
-                                      device_index=device_index, lock=self.lock)
+                                      device_index=device_index, lock=self.lock,
+                                      device_path=info.get('path'))
                     device.lock_fd = fd
                     self.devices[device_index] = device
                 except BaseException:

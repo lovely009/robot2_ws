@@ -1,6 +1,12 @@
 /* eslint-disable */
 // Auto-generated from FastAPI OpenAPI schema by scripts/generate_bff_types.py.
 
+export interface ActionDeleteResponse {
+  ok: boolean;
+  name: string;
+  kind: "json" | "bvh";
+}
+
 export interface ActionListResponse {
   actions: Record<string, unknown>[];
 }
@@ -75,6 +81,17 @@ export interface LeaseAcquireResponse {
   preempted_previous?: boolean;
 }
 
+export interface LeaseHeartbeatRequest {
+  client_id: string;
+  token: string;
+}
+
+export interface LeaseHeartbeatResponse {
+  ok: boolean;
+  lease: LeaseState;
+  server_ts_ms: number;
+}
+
 export interface LeaseReleaseRequest {
   client_id: string;
   token: string;
@@ -83,6 +100,7 @@ export interface LeaseReleaseRequest {
 export interface LeaseState {
   owner_id?: string | null;
   owner_label?: string | null;
+  owner_source?: string | null;
   acquired_at_ms?: number | null;
   expires_at_ms?: number | null;
   active_controllers: number;
@@ -112,6 +130,17 @@ export interface ModelsResponse {
   models: string[];
 }
 
+export interface MotionBvhUploadRequest {
+  name: string;
+  text: string;
+  overwrite?: boolean;
+}
+
+export interface MotionBvhUploadResponse {
+  ok: boolean;
+  action: Record<string, unknown>;
+}
+
 export interface MotionJobConvertRequest {
   mapping?: unknown;
   remember_mapping?: boolean;
@@ -135,6 +164,35 @@ export interface MotionJobResponse {
   state: string;
   progress?: number;
   error?: string | null;
+}
+
+export interface MotionLibraryItem {
+  name: string;
+  state: "ready" | "queued" | "parsing" | "needs_mapping" | "failed";
+  progress?: number;
+  mapping_origin?: string;
+  warnings?: string[];
+  error?: string;
+  frames?: number;
+  duration_s?: number;
+  nonconverged_solves?: number;
+  direction_mean_deg?: number | null;
+  orientation_mean_deg?: number | null;
+  direction_max_deg?: number | null;
+  orientation_max_deg?: number | null;
+  updated_at_ms?: number;
+}
+
+export interface MotionLibraryResponse {
+  model?: string;
+  enabled?: boolean;
+  paused_reason?: string;
+  json_version?: number;
+  items?: MotionLibraryItem[];
+}
+
+export interface MotionLibraryRetryRequest {
+  name?: string | null;
 }
 
 export interface MotionSourceStatusItem {
@@ -201,6 +259,67 @@ export interface NeckStateResponse {
 export interface NodeParametersRequest {
   node: "/bench_manager" | "/workbench_control" | "/firmware_topic_bridge" | "/host_control/gravity_controller";
   parameters: Record<string, unknown>[];
+}
+
+export interface PlaybackActionItem {
+  name: string;
+  kind: string;
+  ready: boolean;
+  cached: boolean;
+  target_count?: number;
+  point_count?: number;
+  duration_ms?: number;
+  error?: string;
+}
+
+export interface PlaybackActionsResponse {
+  ok: boolean;
+  model?: string;
+  actions?: PlaybackActionItem[];
+  error_message?: string;
+}
+
+export interface PlaybackCancelRequest {
+  run_id?: string;
+  reason?: string;
+}
+
+export interface PlaybackCancelResponse {
+  accepted: boolean;
+  run_id?: string;
+  error_code?: string;
+  error_message?: string;
+}
+
+export interface PlaybackReturnToZeroRequest {
+  model?: string;
+  regions?: string[];
+  joint_names?: string[];
+  preempt?: boolean;
+  confirm_unprotected?: boolean;
+}
+
+export interface PlaybackStartRequest {
+  action_name: string;
+  model?: string;
+  speed?: number;
+  loop?: boolean;
+  return_to_zero?: boolean;
+  regions?: string[];
+  preempt?: boolean;
+  confirm_unprotected?: boolean;
+}
+
+export interface PlaybackStartResponse {
+  accepted: boolean;
+  run_id: string;
+  status: Record<string, unknown>;
+}
+
+export interface PlaybackStatusResponse {
+  available: boolean;
+  age_ms?: number | null;
+  data?: Record<string, unknown> | null;
 }
 
 export interface PublishAck {
@@ -300,6 +419,7 @@ export interface VdmocapLiveRequest {
 export interface BffEndpoints {
   "GET /api/actions": { request: never; response: ActionListResponse };
   "POST /api/actions": { request: ActionSaveRequest; response: ActionSaveResponse };
+  "DELETE /api/actions/{name}": { request: never; response: ActionDeleteResponse };
   "GET /api/actions/{name}": { request: never; response: unknown };
   "GET /api/bench/agent-status": { request: never; response: ServiceCallResponse };
   "POST /api/bench/agent/start": { request: BenchActionRequest; response: ServiceCallResponse };
@@ -317,6 +437,7 @@ export interface BffEndpoints {
   "POST /api/control/joint-target": { request: JointTargetRequest; response: PublishAck };
   "GET /api/control/lease": { request: never; response: LeaseState };
   "POST /api/control/lease/acquire": { request: LeaseAcquireRequest; response: LeaseAcquireResponse };
+  "POST /api/control/lease/heartbeat": { request: LeaseHeartbeatRequest; response: LeaseHeartbeatResponse };
   "POST /api/control/lease/release": { request: LeaseReleaseRequest; response: LeaseState };
   "POST /api/control/parameters": { request: NodeParametersRequest; response: ServiceCallResponse };
   "POST /api/control/stop": { request: StopRequest; response: StopResponse };
@@ -331,6 +452,9 @@ export interface BffEndpoints {
   "POST /api/motion/jobs/{job_id}/convert": { request: MotionJobConvertRequest; response: MotionJobResponse };
   "GET /api/motion/jobs/{job_id}/trajectory": { request: never; response: MotionTrajectoryResponse };
   "GET /api/motion/jobs/{job_id}/{artifact}": { request: never; response: unknown };
+  "GET /api/motion/library": { request: never; response: MotionLibraryResponse };
+  "POST /api/motion/library/retry": { request: MotionLibraryRetryRequest; response: MotionLibraryResponse };
+  "POST /api/motion/library/upload": { request: MotionBvhUploadRequest; response: MotionBvhUploadResponse };
   "POST /api/motion/live/vdmocap": { request: VdmocapLiveRequest; response: unknown };
   "GET /api/motion/sources": { request: never; response: MotionSourcesResponse };
   "POST /api/motion/sources/status": { request: MotionSourcesStatusRequest; response: MotionSourcesStatusResponse };
@@ -341,6 +465,12 @@ export interface BffEndpoints {
   "POST /api/motor/policy": { request: SubmitPolicyRequest; response: ServiceCallResponse };
   "POST /api/neck/service": { request: NeckServiceRequest; response: ServiceCallResponse };
   "GET /api/neck/state": { request: never; response: NeckStateResponse };
+  "GET /api/playback/actions": { request: never; response: PlaybackActionsResponse };
+  "POST /api/playback/cancel": { request: PlaybackCancelRequest; response: PlaybackCancelResponse };
+  "POST /api/playback/return-to-standard": { request: PlaybackReturnToZeroRequest; response: PlaybackStartResponse };
+  "POST /api/playback/return-to-zero": { request: PlaybackReturnToZeroRequest; response: PlaybackStartResponse };
+  "POST /api/playback/start": { request: PlaybackStartRequest; response: PlaybackStartResponse };
+  "GET /api/playback/status": { request: never; response: PlaybackStatusResponse };
   "GET /api/runtime": { request: never; response: RuntimeConfig };
   "POST /api/sim/joint-target": { request: JointTargetRequest; response: PublishAck };
 }

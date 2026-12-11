@@ -320,6 +320,11 @@ bool motor_control_bind_profile_ptr(motor_control_context_t *ctx, uint16_t motor
 bool motor_control_requeue_p0(motor_control_context_t *ctx,
     const motor_protocol_tx_frame_t *frame);
 
+// 总线发送丢失纪元变化时（Bus-Off / CAN4 FIFO 冲刷或离线），重新挂起停机类 P0；
+// ENABLE 永不自动重放（失效安全方向）。
+void motor_control_note_tx_loss(motor_control_context_t *ctx, uint8_t bus_index,
+    uint32_t loss_epoch, uint32_t now_ms);
+
 // 低频配置入口（mailbox config FIFO 逐条转发）。SET_GAINS/SET_POSITION_LIMITS
 // 在 Vaxor 上是本地 Policy；SET_MODE 与 CERB 限位走 request_id 事务。
 // 结果统一经 CONFIG_RESULT 事件异步给出；本函数返回值仅表示"已受理/校验拒绝"。
@@ -379,6 +384,7 @@ typedef struct {
   uint32_t event_dropped;
   uint32_t tx_dropped;
   uint32_t p0_retry;
+  uint32_t p0_rearm;
   uint32_t policy_accepted;
   uint32_t policy_rejected;
 } motor_control_diagnostics_t;

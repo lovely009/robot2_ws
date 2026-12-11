@@ -24,6 +24,10 @@ setup(
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
-        'console_scripts': ['bench_manager = bench_manager.node:main'],
+        'console_scripts': [
+            'bench_manager = bench_manager.node:main',
+            'control_arbiter = control_arbiter.node:main',
+            'action_player = action_player.node:main',
+        ],
     },
 )

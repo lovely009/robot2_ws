@@ -97,7 +97,13 @@ class _ControlModeMixin:
             measured = self._measured()
             msg = JointState(name=list(angles), position=list(angles.values()))
             msg.header.stamp = self.get_clock().now().to_msg()
-            self.mapping.joint_target(msg, measured, self.get_clock().now().nanoseconds)
+            follow_active = (
+                getattr(self, '_mode', '') in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            self.mapping.joint_target(
+                msg, measured, self.get_clock().now().nanoseconds,
+                reset_guard=not follow_active, dry_run=True)
         return {
             'enabled': enabled,
             'max_error_deg': max_error_deg,
@@ -163,17 +169,24 @@ class _ControlModeMixin:
         return True
 
     def _enter_enable_hold(self):
-        def build(measured, now):
+        def build(measured, now, *, dry_run=False):
             msg = JointState(
                 name=list(self.mapping.joint_names),
                 position=[measured[n].position for n in self.mapping.joint_names],
             )
             msg.header.stamp = self.get_clock().now().to_msg()
-            output = self.mapping.joint_target(msg, measured, now, commanded=set())
-            self._follow_targets = {
-                name: Axis(value) for name, value in zip(output.name, output.position)
-            }
-            self._follow_commanded = set()
+            follow_active = (
+                getattr(self, '_mode', '') in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            output = self.mapping.joint_target(
+                msg, measured, now, commanded=set(),
+                reset_guard=not follow_active, dry_run=dry_run)
+            if not dry_run:
+                self._follow_targets = {
+                    name: Axis(value) for name, value in zip(output.name, output.position)
+                }
+                self._follow_commanded = set()
             return output
         self._enable_hold = True
         if not self._submit('follow', build):

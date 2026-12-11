@@ -56,7 +56,7 @@ async function startLoad() {
   const canvas = canvasEl.value;
   if (!canvas) return;
 
-  const simulationVisual = MODEL === "full_body_robot" || MODEL === "full_body_with_neck";
+  const simulationVisual = MODEL === "robot2";
   const modelUrl = `/robot_sim/models/${MODEL}`;
   const urdfName = simulationVisual ? `${MODEL}.standing.urdf` : `${MODEL}.urdf`;
   armScene.init(canvas, {

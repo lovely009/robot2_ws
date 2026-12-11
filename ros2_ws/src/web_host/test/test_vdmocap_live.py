@@ -9,7 +9,7 @@ from test_vdmocap import capture
 from web_host.vdmocap_live_pose import LivePose
 
 
-@pytest.mark.parametrize('model,targets', [('full_body_robot', 15)])
+@pytest.mark.parametrize('model,targets', [('robot2', 16)])
 def test_live_follows_individual_frames_with_consistent_robot_geometry(model, targets, tmp_path):
     root = Path(__file__).resolve().parents[2] / 'robot_description/models'
     sample = capture()
@@ -33,7 +33,7 @@ def test_arm_movement_changes_robot_joints_and_limits_each_update(tmp_path):
     from test_vdmocap import NAMES, PARENTS, REST
 
     root = Path(__file__).resolve().parents[2] / 'robot_description/models'
-    live = LivePose('full_body_robot', root, tmp_path, NAMES, REST.tolist())
+    live = LivePose('robot2', root, tmp_path, NAMES, REST.tolist())
     def pose(index, degrees):
         rotations = [Rotation.identity() for _ in NAMES]
         for name in ('LeftLowerArm', 'LeftHand'):
@@ -71,14 +71,14 @@ def test_live_scene_exposes_control_joints_velocity_limits_and_mirror_map(tmp_pa
     from test_vdmocap import NAMES, REST
 
     root = Path(__file__).resolve().parents[2] / 'robot_description/models'
-    live = LivePose('full_body_robot', root, tmp_path, NAMES, REST.tolist())
+    live = LivePose('robot2', root, tmp_path, NAMES, REST.tolist())
     robot = live.scene['robot']
     names = robot['control_joint_names']
     limits = robot['control_velocity_limits']
     mirror_map = robot['mirror_map']
 
-    assert len(names) == 37
-    assert len(limits) == 37
+    assert len(names) == 40
+    assert len(limits) == 40
     assert all(np.isfinite(v) and v > 0 for v in limits)
     expected = {
         'left_shoulder_pitch': ['right_shoulder_pitch', 1],
@@ -122,7 +122,7 @@ def test_parse_live_endpoint_and_stream_override(monkeypatch, tmp_path):
     stream = transport.LiveStream(tmp_path, '192.168.1.9', 7000)
     events = []
     with pytest.raises(OSError, match='stop after connect'):
-        stream.run('full_body_robot', SimpleNamespace(models_root=None, profiles_dir=None),
+        stream.run('robot2', SimpleNamespace(models_root=None, profiles_dir=None),
                    events.append, threading.Event(), ip='10.0.0.8', port=7100)
     assert seen == [('10.0.0.8', 7100)]
     assert events[0]['endpoint'] == '10.0.0.8:7100'

@@ -11,7 +11,7 @@
 “仅几何预览”，原 URDF 不改写。全身模型提供部位候选，仍须核对。
 导出包括关节运动、覆盖范围与拟合误差，不代表平衡、碰撞或实机可执行性。
 映射记录在 `${XDG_DATA_HOME:-~/.local/share}/robot2/motion_mappings/`；
-网页版只画本地预览，不发布 ROS 控制话题。设计见[通用映射说明](../../../docs/architecture/generic-bvh-retarget.md)。
+网页版只画本地预览，不发布 ROS 控制话题。
 
 ## 构建与回放
 

@@ -21,7 +21,7 @@ from launch_ros.actions import Node
 
 HERE = Path(__file__).parent
 LAUNCH_DIR = HERE.parent / "launch"
-MODEL = "full_body_robot"
+MODEL = "robot2"
 
 
 def test_standalone_motor_launch_uses_installed_robot_sim():
@@ -74,7 +74,7 @@ def test_simulation_includes_backend_from_sim_package(backend, managed_control, 
     spec.loader.exec_module(module)
     context = LaunchContext()
     context.launch_configurations.update({
-        'backend': backend, 'model': 'full_body_robot',
+        'backend': backend, 'model': 'robot2',
         'controller_mode': 'firmware', 'transport': 'socketcan',
         'sim_interface': 'test_can', 'start_fdcan_sim': 'false',
         'start_web_host': 'false', 'start_micro_ros_agent': 'false',
@@ -215,21 +215,29 @@ def test_mujoco_launch_default_model_has_mjcf():
     assert len(entities) > 0
 
 
-@pytest.mark.parametrize("argument", ["spawn_z", "fixed_base"])
-def test_simulation_launch_exposes_gazebo_model_parameters(argument):
-    """web 上位机「模型」抽屉调的这两个参数要能穿过 simulation.launch.py。
-
-    默认值必须与 gazebo.launch.py 一致——两处不一致时，上位机「不设置」就悄悄
-    变成了「改行为」（发出的是 simulation 的默认，被控对象却按另一个默认起）。
-    """
+@pytest.mark.parametrize("argument", ["gravity", "spawn_z", "fixed_base"])
+def test_simulation_launch_exposes_model_parameters_for_gazebo_and_mujoco(argument):
+    """web 上位机「模型」抽屉调的这三个参数要能穿过 simulation / gazebo / mujoco launch。"""
     _sim_entities, sim_context = _execute(LAUNCH_DIR / "simulation.launch.py")
     _gazebo_entities, gazebo_context = _execute(LAUNCH_DIR / "gazebo.launch.py")
+    _mj_entities, mj_context = _execute(LAUNCH_DIR / "mujoco.launch.py")
 
-    assert argument in sim_context.launch_configurations, (
-        f"simulation.launch.py 没有声明 {argument}：web 上位机的模型抽屉传不进去")
-    assert (sim_context.launch_configurations[argument]
-            == gazebo_context.launch_configurations[argument]), (
-        f"{argument} 在两处的默认值不一致")
+    for name, ctx in (("simulation.launch.py", sim_context), ("mujoco.launch.py", mj_context)):
+        assert argument in ctx.launch_configurations, f"{name} 没有声明 {argument}"
+        assert ctx.launch_configurations[argument] == gazebo_context.launch_configurations[argument], (
+            f"{argument} 在 {name} 与 gazebo.launch.py 的默认值不一致"
+        )
+
+
+def test_mujoco_launch_resolves_floating_mjcf_and_world_params():
+    """fixed_base:=false 时 mujoco.launch.py 应切换至 .floating.xml 并透传 gravity/spawn_z。"""
+    spec = importlib.util.spec_from_file_location("mujoco_launch", LAUNCH_DIR / "mujoco.launch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fixed_mjcf = _package_share() / "models" / MODEL / "mujoco" / f"{MODEL}.xml"
+    floating_mjcf = module._resolve_mjcf_for_base(fixed_mjcf, fixed_base=False)
+    assert floating_mjcf.name == f"{MODEL}.floating.xml" and floating_mjcf.is_file()
+    assert module._resolve_mjcf_for_base(fixed_mjcf, fixed_base=True) == fixed_mjcf
 
 
 @pytest.mark.parametrize("backend", ["mujoco", "gazebo"])

@@ -12,15 +12,11 @@ from web_host.models import model_transmissions, simulation_model_joints
 
 
 def test_model_transmissions_exposes_neck_servo_map(tmp_path: Path):
-    full_neck = model_transmissions('full_body_with_neck')
+    full_neck = model_transmissions('robot2')
     assert full_neck['neck_motor_ids'] == list(range(38, 46))
     assert full_neck['neck_servo_map'] == {38 + i: i + 1 for i in range(8)}
 
-    full_body = model_transmissions('full_body_robot')
-    assert full_body['neck_motor_ids'] == []
-    assert full_body['neck_servo_map'] == {}
-
-    sim_joints = simulation_model_joints('full_body_with_neck')
+    sim_joints = simulation_model_joints('robot2')
     assert isinstance(sim_joints, dict) and sim_joints
     assert sim_joints[1] == 'waist_yaw'
     assert all(isinstance(k, int) and k > 0 and isinstance(v, str) and v for k, v in sim_joints.items())

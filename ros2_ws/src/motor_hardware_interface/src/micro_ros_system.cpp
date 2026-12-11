@@ -23,7 +23,7 @@ namespace motor_hardware_interface {
 namespace {
 constexpr std::size_t kMotorMax = 48;
 constexpr uint16_t kIdMax = 64;
-constexpr auto kMotionFresh = std::chrono::milliseconds(100);
+constexpr auto kMotionFresh = std::chrono::milliseconds(300);
 constexpr auto kControlFresh = std::chrono::milliseconds(300);
 constexpr auto kNeckFresh = std::chrono::milliseconds(300);
 constexpr auto kClockFutureTolerance = std::chrono::milliseconds(20);
@@ -893,7 +893,8 @@ bool MicroRosSystem::motion_current(const TimePoint &now, bool latch, std::strin
     if (static_cast<uint64_t>(state.state_age_ms) + motion_source_delay_ms_ +
         read_elapsed_ms >
         static_cast<uint64_t>(kMotionFresh.count())) {
-      error = "measured motion feedback exceeds 100 ms (motor_id=" +
+      error = "measured motion feedback exceeds " +
+              std::to_string(kMotionFresh.count()) + " ms (motor_id=" +
               std::to_string(state.motor_id) +
               ", state_age_ms=" + std::to_string(state.state_age_ms) +
               ", source_delay_ms=" + std::to_string(motion_source_delay_ms_) +

@@ -53,7 +53,9 @@ target_compile_options(gravity_torque_node PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(gravity_torque_node ${PROJECT_NAME}_ros)
 
 install(DIRECTORY include/ DESTINATION include)
-install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launch")
+  install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+endif()
 install(TARGETS ${PROJECT_NAME} ${PROJECT_NAME}_ros ${PROJECT_NAME}_controller
   EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib

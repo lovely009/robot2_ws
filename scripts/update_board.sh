@@ -60,9 +60,12 @@ if [[ -n "$PKGS" ]]; then
     rm -rf "build/$p"
   done
   set +u
+  unset AMENT_PREFIX_PATH CMAKE_PREFIX_PATH COLCON_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH ROS_PACKAGE_PATH
   source /opt/ros/humble/setup.bash
   set -u
-  colcon build --packages-select "${PKG_LIST[@]}"
+  export MAKEFLAGS="${MAKEFLAGS:--j2}"
+  export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+  colcon build --executor sequential --packages-select "${PKG_LIST[@]}"
 fi
 
 echo "=== Restarting robot2-workbench.service ==="

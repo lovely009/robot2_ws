@@ -44,6 +44,33 @@ async def ws_endpoint(
         'control_mode': ctx.control_mode,
         'lease': state.model_dump(),
     }))
+    hb_task: asyncio.Task[None] | None = None
+
+    async def _run_heartbeat(
+        hb_token: str | None,
+        client_ts_ms: object,
+        hb_seq: object,
+    ) -> None:
+        status_fn = getattr(ctx.lease, 'heartbeat_status', None)
+        if callable(status_fn):
+            status = await asyncio.to_thread(status_fn, cid, hb_token)
+        else:
+            ok_fallback = await asyncio.to_thread(ctx.lease.heartbeat, cid, hb_token)
+            status = 'valid' if ok_fallback else ('no_token' if not hb_token else 'revoked')
+        pong: dict[str, object] = {
+            'op': 'pong',
+            'client_ts_ms': client_ts_ms,
+            'server_ts_ms': int(time.time() * 1000),
+            'lease_ok': status == 'valid',
+            'lease_status': status,
+        }
+        if hb_seq is not None:
+            pong['hb_seq'] = hb_seq
+        try:
+            await ws.send_text(json.dumps(pong))
+        except Exception:
+            pass
+
     try:
         while True:
             raw = await ws.receive_text()
@@ -92,13 +119,10 @@ async def ws_endpoint(
                 active = ctx.hub.unsubscribe(cid, list(msg.get('channels') or []))
                 await ws.send_text(json.dumps({'op': 'subscribed', 'channels': active}))
             elif op == 'heartbeat':
-                ok = await asyncio.to_thread(ctx.lease.heartbeat, cid, msg.get('token'))
-                await ws.send_text(json.dumps({
-                    'op': 'pong',
-                    'client_ts_ms': msg.get('client_ts_ms'),
-                    'server_ts_ms': int(time.time() * 1000),
-                    'lease_ok': ok,
-                }))
+                if hb_task is None or hb_task.done():
+                    hb_task = asyncio.create_task(
+                        _run_heartbeat(msg.get('token'), msg.get('client_ts_ms'), msg.get('hb_seq')),
+                    )
             elif op == 'ping':
                 await ws.send_text(json.dumps({
                     'op': 'pong',
@@ -148,6 +172,8 @@ async def ws_endpoint(
     except WebSocketDisconnect:
         pass
     finally:
+        if hb_task is not None and not hb_task.done():
+            hb_task.cancel()
         removed = ctx.hub.remove(cid, ws)
         ctx.lease.set_connected_clients(ctx.hub.client_count)
         if removed:

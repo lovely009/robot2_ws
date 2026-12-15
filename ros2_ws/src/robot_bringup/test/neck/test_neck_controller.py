@@ -442,3 +442,94 @@ def test_off_manifold_reports_reason_and_recovers_via_raw_center(tmp_path):
     assert joints_ok is not None
     assert core.is_ready(t0 + 3.05)
     assert core.status_dict(t0 + 3.05)['reject'] == ''
+    assert core.status_dict(t0 + 3.05)['pose_in_workspace'] is True
+
+
+def test_coupled_boundary_braking_targets_and_trajectories():
+    """Moving to/along the coupled (neck_pitch, neck_roll) CAD boundary must brake smoothly without aborting."""
+    base_ns = 40_000_000_000
+
+    # 1) Single-target moves where coupled limits open only as the other axis nears 0 deg
+    for start_deg, goal_deg in (
+        ((0.0, 10.0, 10.0), (0.0, 0.0, 25.0)),
+        ((0.0, 10.0, 15.0), (0.0, 30.0, 0.0)),
+        ((0.0, -25.0, -5.0), (0.0, 0.0, 25.0)),
+        ((0.0, 15.0, 20.0), (0.0, 0.0, 25.0)),
+    ):
+        core = _load_core()
+        raw0 = list(core.config.model.joint_positions_to_raw({
+            'neck_yaw': math.radians(start_deg[0]),
+            'neck_pitch': math.radians(start_deg[1]),
+            'neck_roll': math.radians(start_deg[2]),
+        }))
+        t0 = 700.0
+        _feed_state(core, seq=1, now_mono=t0, now_ns=base_ns, session_id=71, position_raw=raw0)
+        ok, err = core.set_joint_target({
+            'neck_yaw': math.radians(goal_deg[0]),
+            'neck_pitch': math.radians(goal_deg[1]),
+            'neck_roll': math.radians(goal_deg[2]),
+        }, t0, input_stamp_ns=base_ns)
+        assert ok, err
+        t = t0
+        seq = 1
+        for _ in range(300):
+            t += 0.01
+            seq += 1
+            _feed_state(
+                core, seq=seq, now_mono=t, now_ns=int(base_ns + (t - t0) * 1e9),
+                session_id=71, position_raw=raw0,
+            )
+            core.step(t)
+            st = core.status_dict(t)
+            assert st['reject'] == '', f'{start_deg}->{goal_deg}: {st["reject"]}'
+            core.config.coupled_limits.validate(core._cmd_pos)
+            if st['mode'] == 'idle':
+                break
+        assert core.status_dict(t)['mode'] == 'idle'
+        assert abs(math.degrees(core._cmd_pos['neck_pitch']) - goal_deg[1]) <= 0.1
+        assert abs(math.degrees(core._cmd_pos['neck_roll']) - goal_deg[2]) <= 0.1
+
+    # 2) Fast trajectories skirting the coupled CAD boundary
+    for points_deg in (
+        [(0.0, [0, 0, 0]), (0.4, [0, 20, 0]), (0.8, [0, 20, 20]), (1.2, [0, 0, 20])],
+        [(0.0, [0, 0, 0]), (0.2, [0, 10, 20]), (0.4, [0, 25, 10])],
+    ):
+        core = _load_core()
+        t0 = 800.0
+        _feed_state(core, seq=1, now_mono=t0, now_ns=base_ns, session_id=72)
+        pts = [(ts, [math.radians(x) for x in degs]) for ts, degs in points_deg]
+        ok, err, _ = core.start_trajectory(
+            trajectory_id=707,
+            joint_names=['neck_yaw', 'neck_pitch', 'neck_roll'],
+            points=pts,
+            now_mono=t0,
+            input_stamp_ns=base_ns,
+        )
+        assert ok, err
+        t = t0
+        seq = 1
+        for _ in range(400):
+            t += 0.01
+            seq += 1
+            _feed_state(core, seq=seq, now_mono=t, now_ns=int(base_ns + (t - t0) * 1e9), session_id=72)
+            core.step(t)
+            st = core.status_dict(t)
+            assert st['reject'] == '', st['reject']
+            core.config.coupled_limits.validate(core._cmd_pos)
+            if st['mode'] == 'idle':
+                break
+        st = core.status_dict(t)
+        assert st['mode'] == 'idle'
+        assert st['trajectory_state']['completed'] is True
+
+    # 3) On-manifold pose slightly outside 1-deg coupled grid reports pose_in_workspace=False
+    core_out = _load_core()
+    raw_out = list(core_out.config.model.joint_positions_to_raw({
+        'neck_yaw': 0.0,
+        'neck_pitch': math.radians(15.0),
+        'neck_roll': math.radians(22.0),
+    }))
+    _feed_state(core_out, seq=1, now_mono=900.0, now_ns=base_ns, session_id=73, position_raw=raw_out)
+    st_out = core_out.status_dict(900.0)
+    assert st_out['pose_fresh'] is True
+    assert st_out['pose_in_workspace'] is False

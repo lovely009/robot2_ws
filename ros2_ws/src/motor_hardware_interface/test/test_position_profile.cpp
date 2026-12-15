@@ -60,3 +60,36 @@ TEST(PositionProfile, IrregularRapidTargetsStayInsideMotionEnvelope) {
     ASSERT_LE(std::abs(profile.position()), 1 + 1e-11);
   }
 }
+
+TEST(PositionProfile, SCurveLimitsJerkAndPreservesContinuityAcrossRetargets) {
+  constexpr double vmax = 1.0;
+  constexpr double amax = 2.0;
+  constexpr double smooth = 0.05;
+  const double max_jerk = 2.0 * amax / smooth;
+  PositionProfile profile(vmax, amax, smooth);
+  profile.reset(0.0);
+  ASSERT_TRUE(profile.target(0.6));
+  double prev_a = profile.acceleration();
+  EXPECT_DOUBLE_EQ(prev_a, 0.0);
+  for (int i = 0; i < 400; ++i) {
+    if (i == 15) {
+      const double p = profile.position(), v = profile.velocity(), a = profile.acceleration();
+      ASSERT_TRUE(profile.target(-0.3));
+      EXPECT_DOUBLE_EQ(profile.position(), p);
+      EXPECT_DOUBLE_EQ(profile.velocity(), v);
+      EXPECT_DOUBLE_EQ(profile.acceleration(), a);
+    }
+    constexpr double dt = 0.005;
+    profile.advance(dt);
+    const double a = profile.acceleration();
+    EXPECT_LE(std::abs(a), amax + 1e-12);
+    EXPECT_LE(std::abs(a - prev_a), max_jerk * dt + 1e-9);
+    EXPECT_GE(profile.position(), -0.3 - 1e-12);
+    EXPECT_LE(profile.position(), 0.6 + 1e-12);
+    prev_a = a;
+  }
+  EXPECT_DOUBLE_EQ(profile.position(), -0.3);
+  EXPECT_DOUBLE_EQ(profile.velocity(), 0.0);
+  EXPECT_DOUBLE_EQ(profile.acceleration(), 0.0);
+  EXPECT_THROW(PositionProfile(1.0, 2.0, -0.01), std::invalid_argument);
+}

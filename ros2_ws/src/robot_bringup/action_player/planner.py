@@ -74,6 +74,7 @@ class PlannedTrajectory:
     rounds_per_chunk: int = 1
     round_end_ms: list[int] = field(default_factory=list)
     chunk_wrap_ms: int = ALIGN_MS
+    collision_clamped: bool = False
 
 
 def _js_round(x: float) -> int:
@@ -648,6 +649,7 @@ def with_align_ms(plan: PlannedTrajectory, new_align_ms: int) -> PlannedTrajecto
         rounds_per_chunk=plan.rounds_per_chunk,
         round_end_ms=shifted_round_ends,
         chunk_wrap_ms=plan.chunk_wrap_ms,
+        collision_clamped=plan.collision_clamped,
     )
 
 
@@ -910,7 +912,27 @@ def build_bvh_plan(
             end_indices.append(cur_len - 1)
         return np.vstack(parts), end_indices
 
-    def _clamp_interior_limits(pos_arr: np.ndarray) -> np.ndarray:
+    def _clamp_box_limits(pos_arr: np.ndarray) -> np.ndarray:
+        if not joint_limits_map:
+            return pos_arr
+        lo_arr = np.full(n_j, -math.inf, dtype=np.float64)
+        hi_arr = np.full(n_j, math.inf, dtype=np.float64)
+        any_finite = False
+        for j_idx, j_name in enumerate(names):
+            bounds = joint_limits_map.get(j_name)
+            if bounds is None or len(bounds) < 2:
+                continue
+            lo_v, hi_v = float(bounds[0]), float(bounds[1])
+            if not (math.isfinite(lo_v) and math.isfinite(hi_v) and hi_v > lo_v):
+                continue
+            lo_arr[j_idx] = lo_v
+            hi_arr[j_idx] = hi_v
+            any_finite = True
+        if not any_finite:
+            return pos_arr
+        return np.clip(pos_arr, lo_arr[None, :], hi_arr[None, :])
+
+    def _clamp_interior_limits(pos_arr: np.ndarray, zero_va_mask: np.ndarray | None = None) -> np.ndarray:
         if not joint_limits_map:
             return pos_arr
         lo_arr = np.full(n_j, -math.inf, dtype=np.float64)
@@ -930,10 +952,19 @@ def build_bvh_plan(
             any_finite = True
         if not any_finite:
             return pos_arr
-        return np.clip(pos_arr, lo_arr[None, :], hi_arr[None, :])
+        clamped = np.clip(pos_arr, lo_arr[None, :], hi_arr[None, :])
+        if zero_va_mask is not None and np.any(zero_va_mask):
+            box_clamped = _clamp_box_limits(pos_arr)
+            clamped[zero_va_mask] = box_clamped[zero_va_mask]
+        return clamped
 
-    def _fit_and_scale(pos_arr: np.ndarray, raw_rel_ns_arr: list[int], t_sec_arr: np.ndarray):
-        pos_arr = _clamp_interior_limits(pos_arr)
+    def _fit_and_scale(
+        pos_arr: np.ndarray,
+        raw_rel_ns_arr: list[int],
+        t_sec_arr: np.ndarray,
+        zero_va_mask: np.ndarray | None = None,
+    ):
+        pos_arr = _clamp_interior_limits(pos_arr, zero_va_mask=zero_va_mask)
         cnt = pos_arr.shape[0]
         vel_arr = np.zeros((cnt, n_j), dtype=np.float64)
         acc_arr = np.zeros((cnt, n_j), dtype=np.float64)
@@ -945,6 +976,9 @@ def build_bvh_plan(
             vel_arr[-1, :] = 0.0
             acc_arr[0, :] = 0.0
             acc_arr[-1, :] = 0.0
+            if zero_va_mask is not None and np.any(zero_va_mask):
+                vel_arr[zero_va_mask, :] = 0.0
+                acc_arr[zero_va_mask, :] = 0.0
         min_scale = 0.0
         seg_req = None
         vl_arr = np.asarray(vel_limits, dtype=np.float64)[None, :]
@@ -998,6 +1032,9 @@ def build_bvh_plan(
                 v_cand[-1, :] = 0.0
                 a_cand[0, :] = 0.0
                 a_cand[-1, :] = 0.0
+                if zero_va_mask is not None and np.any(zero_va_mask):
+                    v_cand[zero_va_mask, :] = 0.0
+                    a_cand[zero_va_mask, :] = 0.0
                 pv_w, pa_w = _quintic_peak_vel_and_acc(
                     pos_arr[:-1], v_cand[:-1], a_cand[:-1],
                     pos_arr[1:], v_cand[1:], a_cand[1:],
@@ -1056,10 +1093,13 @@ def build_bvh_plan(
             pt_pos = _ease_bvh_boundaries(pt_pos, ft, vel_limits, float(accel_limit_factor))
         t_sec = np.asarray(raw_rel_ns, dtype=np.float64) * 1e-9
 
+        collision_clamped = False
         if collision_pusher is not None:
             lim_map = dict(joint_limits_map or {})
             verified = False
             worst_d = math.inf
+            best_worst_d = -math.inf
+            best_pushed: np.ndarray | None = None
             adaptive_bvh = base_pose is not None
             for attempt_margin in (float(l2_margin_m), float(l2_margin_m) + 0.005):
                 if rounds_per_chunk > 1:
@@ -1112,16 +1152,135 @@ def build_bvh_plan(
                     adaptive_subset=adaptive_bvh,
                     min_margin_m=float(l1_margin_m),
                     sample_hz=200.0,
+                    ignore_static=True,
                 )
+                if worst_d > best_worst_d:
+                    best_worst_d = worst_d
+                    best_pushed = pushed_pos
                 if pushed_ok and ok_dense:
                     pt_pos = pushed_pos
                     verified = True
                     break
             if not verified:
-                raise PlannerError(
-                    f'BVH 轨迹存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < {l1_margin_m * 1000.0:.0f} mm），已拒绝播放',
-                    code='self_collision',
+                cand = _clamp_interior_limits(best_pushed if best_pushed is not None else pt_pos)
+                has_full_base = bool(base_pose) and all(
+                    n in base_pose and math.isfinite(float(base_pose[n])) for n in names
                 )
+                start_vec = np.array(
+                    [
+                        float(base_pose[n])
+                        if (base_pose and n in base_pose and math.isfinite(float(base_pose[n])))
+                        else float(cand[0, j])
+                        for j, n in enumerate(names)
+                    ],
+                    dtype=np.float64,
+                )
+                cand, held_mask, floor, _ = collision_pusher.ratchet_hold_sequence(
+                    cand,
+                    names,
+                    start=start_vec,
+                    base_pose=base_pose,
+                    adaptive_subset=adaptive_bvh,
+                    min_margin_m=float(l1_margin_m),
+                    allow_buffer_floor=has_full_base,
+                    check_joints=names,
+                )
+                # Allow tiny compliance nudge (<= 1mm, staying > 1mm clear) when a live joint
+                # sits fractions of a milliradian outside [lo, hi] (encoder noise / gravity droop).
+                start_box = _clamp_box_limits(start_vec[None, :])[0]
+                if np.any(start_box != start_vec) and floor < float(l1_margin_m):
+                    box_pose = dict(base_pose or {})
+                    for j, n in enumerate(names):
+                        box_pose[n] = float(start_box[j])
+                    d_box = collision_pusher.min_distance(box_pose, adaptive_subset=adaptive_bvh)
+                    if math.isfinite(d_box) and d_box > 0.001 and (floor - d_box) <= 0.001:
+                        floor = min(floor, float(d_box))
+                verify_margin = (
+                    float(l1_margin_m)
+                    if floor >= float(l1_margin_m)
+                    else float(floor) + 3e-4 - 1e-9
+                )
+                clamped_ok = False
+                for _ in range(8):
+                    zero_va_mask = held_mask.copy()
+                    if n_pts > 1:
+                        zero_va_mask[:-1] |= held_mask[1:]
+                        zero_va_mask[1:] |= held_mask[:-1]
+                    cand_clamped = _clamp_interior_limits(cand, zero_va_mask=zero_va_mask)
+                    s_vel, s_acc, nanoseconds, time_scale, limit_clamped = _fit_and_scale(
+                        cand_clamped, raw_rel_ns, t_sec, zero_va_mask=zero_va_mask,
+                    )
+                    scaled_t = np.asarray(nanoseconds, dtype=np.float64) * 1e-9
+                    ok_c, _, bad_seg = collision_pusher.verify_quintic_clearance(
+                        cand_clamped,
+                        s_vel,
+                        s_acc,
+                        scaled_t,
+                        names,
+                        base_pose=base_pose,
+                        adaptive_subset=adaptive_bvh,
+                        min_margin_m=verify_margin,
+                        sample_hz=200.0,
+                        ignore_static=True,
+                    )
+                    if ok_c:
+                        pt_pos = cand_clamped
+                        clamped_ok = True
+                        break
+                    if bad_seg <= 0:
+                        cand[0] = start_vec
+                        held_mask[0] = True
+                    else:
+                        idx_hi = min(n_pts - 1, int(bad_seg))
+                        idx_lo = max(0, idx_hi - 1)
+                        hold_row = start_vec if idx_lo == 0 else cand[idx_lo - 1].copy()
+                        cand[idx_lo] = hold_row
+                        cand[idx_hi] = hold_row
+                        held_mask[idx_lo] = True
+                        held_mask[idx_hi] = True
+                    cand, r_held, floor_next, _ = collision_pusher.ratchet_hold_sequence(
+                        cand,
+                        names,
+                        start=start_vec,
+                        base_pose=base_pose,
+                        adaptive_subset=adaptive_bvh,
+                        min_margin_m=float(l1_margin_m),
+                        allow_buffer_floor=has_full_base,
+                        check_joints=names,
+                    )
+                    held_mask = held_mask | r_held
+                    floor = min(floor, floor_next)
+                    verify_margin = (
+                        float(l1_margin_m)
+                        if floor >= float(l1_margin_m)
+                        else float(floor) + 3e-4 - 1e-9
+                    )
+                if not clamped_ok:
+                    all_zero = np.ones(n_pts, dtype=bool)
+                    cand_hold = _clamp_box_limits(np.broadcast_to(start_vec, (n_pts, n_j)).copy())
+                    s_vel, s_acc, nanoseconds, time_scale, limit_clamped = _fit_and_scale(
+                        cand_hold, raw_rel_ns, t_sec, zero_va_mask=all_zero,
+                    )
+                    scaled_t = np.asarray(nanoseconds, dtype=np.float64) * 1e-9
+                    ok_hold, hold_d, _ = collision_pusher.verify_quintic_clearance(
+                        cand_hold,
+                        s_vel,
+                        s_acc,
+                        scaled_t,
+                        names,
+                        base_pose=base_pose,
+                        adaptive_subset=adaptive_bvh,
+                        min_margin_m=verify_margin,
+                        sample_hz=200.0,
+                        ignore_static=True,
+                    )
+                    if not ok_hold:
+                        raise PlannerError(
+                            f'BVH 轨迹起始姿态或限位约束下无法安全钳制（最小间隙 {hold_d * 1000.0:.1f} mm），已拒绝播放',
+                            code='self_collision',
+                        )
+                    pt_pos = cand_hold
+                collision_clamped = True
         else:
             if rounds_per_chunk > 1:
                 pt_pos = _ease_bvh_boundaries(pt_pos, ft, vel_limits, float(accel_limit_factor))
@@ -1176,4 +1335,5 @@ def build_bvh_plan(
         rounds_per_chunk=int(rounds_per_chunk),
         round_end_ms=round_end_ms,
         chunk_wrap_ms=int(chunk_wrap_ms),
+        collision_clamped=collision_clamped,
     )

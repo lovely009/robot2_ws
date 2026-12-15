@@ -1,7 +1,7 @@
 #ifndef FIRMWARE_CONFIG_H
 #define FIRMWARE_CONFIG_H
 
-// 编译期固定容量与频率；不接受运行期设置或 Flash 覆盖。
+// 容量为编译期固定值；以下频率宏为上电默认值（可在运行期通过 firmware_runtime_config 调整，不持久化到 Flash）。
 #define FIRMWARE_MAX_MOTORS 37U
 #define FIRMWARE_CAN4_INDEX 3U  // CAN1..3 为片内 FDCAN，CAN4 为 SPI3 外设
 #define FIRMWARE_CAN_BUS_COUNT (FIRMWARE_CAN4_INDEX + 1U)

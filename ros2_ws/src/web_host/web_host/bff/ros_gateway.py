@@ -1,4 +1,4 @@
-"""Dedicated MultiThreadedExecutor rclpy gateway + MockRosGateway for the BFF."""
+"""Dedicated SingleThreadedExecutor rclpy gateway + MockRosGateway for the BFF."""
 from __future__ import annotations
 
 import array

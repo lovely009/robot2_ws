@@ -277,8 +277,7 @@ typedef struct {
 #define MOTOR_PROTOCOL_PARAM_SLOT_COUNT 12U
 
 // 有厂家保存码（0x2539）的槽位：位置上下限（码 4/2）+ 速度、力矩限值与 p_max/v_max/t_max/kp_max/kd_max（码 1）。
-// 保护开关与方向**不在内**——易失对象，厂家没给保存码，靠上电归一从记录重建
-// （见 docs/plans/active/boot-normalize-design.md）。
+// 保护开关与方向**不在内**——易失对象，厂家没给保存码，靠上电归一从记录重建。
 #define MOTOR_PROTOCOL_PARAM_SAVE_SLOTS_MASK \
   ((uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_POS_MIN) |  \
   (1U << MOTOR_PROTOCOL_PARAM_SLOT_POS_MAX) |  \

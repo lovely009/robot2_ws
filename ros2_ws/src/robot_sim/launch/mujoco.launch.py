@@ -1,11 +1,12 @@
 """启动 MuJoCo 仿真（自写力矩直通桥）+ 关节状态发布。
 
 模型由 `model:=` 选择，需要 `models/<模型名>/mujoco/<模型名>.xml`
-（用 `models/<模型名>/tools/build_mujoco_model.py` 生成）。
+（由 `models/<模型名>/tools/sync_robot2_assets.py` 生成）。
 
 使用 `scripts/mujoco_effort_bridge.py`，与 Gazebo 保持相同话题契约：
 
-  订阅 /arm_effort_controller/commands（Float64MultiArray，18 个数 = 物理关节顺序）
+  订阅 /arm_effort_controller/commands（Float64MultiArray，命令个数 = 模型
+  arm_effort_controller 的关节数；robot2 为 40）
   发布 /joint_states 与 /clock
 
 MJCF 声明 robot_sim_control_mode=viewer_position 时，关节状态和 /clock 使用同一仿真时间。
@@ -15,10 +16,10 @@ MJCF 声明 robot_sim_control_mode=viewer_position 时，关节状态和 /clock 
 `simulation.launch.py` 的 `backend:=mujoco` 会传拓扑顺序的关节名，避免依赖
 「MJCF 关节顺序恰好等于拓扑顺序」这个巧合。留空则按 MJCF 顺序（手工操作时用）。
 
-控制方式（命令 18 个数，顺序 = joint_link1..9 → joint_link1.1..9.9）：
+控制方式（数组长度与顺序由 `joint_names` 决定；留空时按 MJCF 关节顺序）：
 
   ros2 topic pub -r 50 /arm_effort_controller/commands \\
-    std_msgs/msg/Float64MultiArray "{data: [1.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}"
+    std_msgs/msg/Float64MultiArray "{data: [1.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}"
 
 参数：model / mujoco_model / joint_names / headless / control_hz / sim_speed_factor /
 command_timeout_s。

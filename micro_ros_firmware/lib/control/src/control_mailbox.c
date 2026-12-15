@@ -91,9 +91,9 @@ static bool agent_is_connected_or_unknown(const control_mailbox_t *mailbox) {
   return control_mailbox_session_authorized(mailbox);
 }
 
-// 在线输入（命令/轨迹/策略）的公共门：未授权或会话不可信即拒，并按通道计入
+// 在线输入（命令/策略）的公共门：未授权或会话不可信即拒，并按通道计入
 // 各自的拒绝计数。**门先于数据校验**——断链期的非法载荷统一归因到会话门，
-// 三条通道诊断口径一致。config 走另一条门（不受 authorization_requested
+// 两条通道诊断口径一致。config 走另一条门（不受 authorization_requested
 // 约束，见 control_mailbox_submit_config），故不共用本函数。
 static bool live_input_allowed(control_mailbox_t *mailbox,
     uint32_t *rejected_count) {
@@ -241,7 +241,7 @@ void control_mailbox_clear_config(control_mailbox_t *mailbox) {
 // **仅供测试**的直接入口。生产路径不经过它：授权电平由
 // control_mailbox_request_agent_connected() 依会话状态派生。
 // 注意它与 revoke_authorization() 的**清空集不同**——后者额外清 policy，
-// 本函数的 false 分支只清 command/trajectory。两者不可互换，别顺手合并。
+// 本函数的 false 分支只清 command。两者不可互换，别顺手合并。
 void control_mailbox_request_authorization(control_mailbox_t *mailbox,
     bool authorized) {
   if (mailbox == NULL) {

@@ -25,8 +25,8 @@
 static const uint32_t kMicroRosTaskStack = 8192U;
 static const UBaseType_t kMicroRosTaskPriority = 2U;
 
-// 32 KiB 任务栈静态放入 RAM_D1 的 .bss，避免占用 pvPortMalloc/malloc
-// 共用的 120 KiB DTCM 堆；motor_rt 动态栈仍位于 DTCM。
+// 32 KiB 任务栈静态放入 RAM_D1 的 .bss，避免占用位于 RAM_D1 的动态堆；
+// motor_rt 任务栈静态分配在 .dtcm_noinit。
 static StackType_t g_micro_ros_task_stack[kMicroRosTaskStack];
 static StaticTask_t g_micro_ros_task_tcb;
 

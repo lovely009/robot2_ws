@@ -17,13 +17,13 @@ from scipy.ndimage import gaussian_filter1d
 DEFAULT_L1_MARGIN_M = 0.020  # 20 mm (2 cm) L1 RT elastic layer
 DEFAULT_L2_MARGIN_M = 0.025  # 25 mm (2.5 cm) L2 planning/follow cushion (> L1 to avoid chatter)
 DEFAULT_HYSTERESIS_M = 0.002
-RECOVERY_WORSEN_TOL_M = 0.0015  # 1.5 mm non-worsening slack when escaping from <1cm buffer
+RECOVERY_WORSEN_TOL_M = 0.0015  # 1.5 mm non-worsening slack when escaping from <20mm (L1) buffer
 RECOVERY_CONTACT_FLOOR_M = 0.001  # Never allow physical contact when starting >1mm clear
 REQUIRED_COLLISION_MODELS = frozenset({'robot2'})
 
 
 def _escape_recovery_floor(d_start: float) -> float:
-    """Strict non-worsening clearance floor when live pose already sits inside the 1cm buffer."""
+    """Strict non-worsening clearance floor when live pose already sits inside the 20mm (L1) buffer."""
     if d_start > RECOVERY_CONTACT_FLOOR_M:
         return max(RECOVERY_CONTACT_FLOOR_M, d_start - RECOVERY_WORSEN_TOL_M)
     return d_start - RECOVERY_WORSEN_TOL_M
@@ -1496,7 +1496,7 @@ class SelfCollisionPusher:
         pair_d_prev_end: np.ndarray | None = None
 
         # Segment 0: measured start -> P[0] (when times_s[0] > 0); allow non-worsening escape recovery
-        # if live pose already drifted inside the 1cm cushion (e.g. gravity droop while disabled).
+        # if live pose already drifted inside the 20mm (L1) cushion (e.g. gravity droop while disabled).
         if float(times_s[0]) > 0.0:
             ok0, d0, pair_d_p0 = self._verify_segment_with_view(
                 start_pos, start_vel, zero_a if has_accel else None,

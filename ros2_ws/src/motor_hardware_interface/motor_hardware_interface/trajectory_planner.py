@@ -64,7 +64,7 @@ TRAJECTORY_MAX_POINTS = 8192  # 与网页一致，按展开后的电机路点计
 HOLD_COMPLIANCE_RAD = 0.02  # 软停/重力顺从导致未指令关节或起点轻微越过耦合箱式限位的容差。
 UNCONTROLLED_CACHE_TOL_RAD = 2e-3  # 轨迹缓存复用时未受控关节允许的最大编码器微抖（仍受利普希茨间隙界约束）。
 COMPLIANCE_BULGE_RAD = 0.002  # 三次 Hermite 首段因实测初速度产生的轻微减速凸起容差。
-RECOVERY_MAX_VEL_RAD_S = 0.25  # 处于 1cm 缓冲层内缓慢拉回脱离时的最大首段关节速度（约 14°/s）。
+RECOVERY_MAX_VEL_RAD_S = 0.25  # 处于 20mm (L1) 缓冲层内缓慢拉回脱离时的最大首段关节速度（约 14°/s）。
 RECOVERY_MIN_DURATION_S = 1.0  # 缓冲层脱离拉回首段的最短平滑时长。
 GRAVITY_KD_SCALE = 0.3
 VAXOR_KP_TO_WIRE = 0.001115 / (50.0 * 0.042 * 50.0 * 0.65)
@@ -1172,7 +1172,7 @@ class WorkbenchModel:
             self.model.joint_to_actuator(
                 {name: Axis(float(P[i, j]), float(V[i, j])) for j, name in enumerate(self.joint_names)})
 
-        # If live robot posture already sits inside the 1cm self-collision cushion, gently stretch
+        # If live robot posture already sits inside the 20mm (L1) self-collision cushion, gently stretch
         # segment 0 so escape pull-back runs slowly (<= RECOVERY_MAX_VEL_RAD_S, >= 1.0s).
         # Skip stretching a zero-displacement braking hold when m_vel != 0 (stretching increases
         # Hermite coasting excursion 4/27 * |v0| * dt).

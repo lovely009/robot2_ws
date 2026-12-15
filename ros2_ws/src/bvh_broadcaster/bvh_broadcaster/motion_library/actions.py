@@ -1,8 +1,9 @@
 """动作库：`action_library/*.json` 的枚举、读取与保存（动作屏播放的数据源）。
 
-文件是 MotorTrajectory 话题载荷（`{target_ids, points:[{time_from_start_ms,
+文件是动作轨迹载荷（`{target_ids, points:[{time_from_start_ms,
 motor_id, position, velocity, torque|effort}]}`）。本模块只管文件层；播放入口
-位于前端 `js/panels/actionLibrary.js`，通过受监督的主机控制路径执行。
+位于前端 `components/ActionLibraryPanel.vue`，经 `core/playback.ts` 调用 BFF 的
+`/api/playback/*`，通过受监督的主机控制路径执行。
 
 工作区读写统一使用源码 `action_library/`，与 BVH 目录同步；
 独立部署或自定义 web_root 使用其兄弟目录 `action_library/`。
@@ -65,7 +66,7 @@ def _checked_bvh_path(directory: Path, name) -> Path:
 
 
 def action_summary(document) -> dict:
-    """MotorTrajectory 载荷 → 列表用摘要；不是该格式就抛 ValueError。"""
+    """动作轨迹载荷 → 列表用摘要；不是该格式就抛 ValueError。"""
     if not isinstance(document, dict):
         raise ValueError("不是 JSON 对象")
     ids = document.get("target_ids")

@@ -30,7 +30,7 @@ ros2 param set /mujoco_effort_bridge position_servo.right_ankle_roll '[48.0, 1.2
 
 ## 多路模拟电机后端
 
-工作台「仿真 → CAN 接口」选择“多路 CAN（含创芯 USB-CAN FD）”，在电机后端中启用 MCU CAN1～CAN3，逐路选择端点和节点 ID。节点可填 `1-9,12`，只加载填写的模型节点，未分配的节点不创建；`*` 加载其他路未显式分配的模型节点，留空只开通道。同一节点不能跨路重复，填写的 ID 必须属于所选模型。
+工作台「仿真 → CAN 接口」选择“多路 CAN（含创芯 USB-CAN FD）”，在电机后端中启用 MCU CAN1～CAN4，逐路选择端点和节点 ID。节点可填 `1-9,12`，只加载填写的模型节点，未分配的节点不创建；`*` 加载其他路未显式分配的模型节点，留空只开通道。同一节点不能跨路重复，填写的 ID 必须属于所选模型。
 
 创芯双通道示例（全身模型仅加载 18 个节点，1～9 走 CAN1、10～18 走 CAN2，19～37 不加载）：
 
@@ -41,7 +41,7 @@ ros2 launch robot_sim simulation.launch.py \
   'sim_channels_json:=[{"bus":0,"transport":"usbcanfd","device":0,"channel":0,"ids":"1-9"},{"bus":1,"transport":"usbcanfd","device":0,"channel":1,"ids":"10-18"}]'
 ```
 
-`bus` 是 MCU 总线索引 0～2；`channel` 是分析仪通道索引 0～1；`device` 对应设备枚举中的索引。SocketCAN/SLCAN 通道分别使用 `transport: "socketcan"` / `"slcan"` 和 `endpoint` 字段，可以混用。它们是模拟后端的接线配置，不会改写模型的硬件标定。
+`bus` 是 MCU 总线索引 0～3（CAN1～CAN4）；`channel` 是分析仪通道索引 0～1；`device` 对应设备枚举中的索引。SocketCAN/SLCAN 通道分别使用 `transport: "socketcan"` / `"slcan"` 和 `endpoint` 字段，可以混用。它们是模拟后端的接线配置，不会改写模型的硬件标定。
 
 创芯采用原厂 Linux SDK，仲裁 1 Mbps、数据 5 Mbps、ISO FD、BRS，启用分析仪的 120 Ω 终端。将适配本机平台的原厂 `libcontrolcanfd.so` 放到 `~/.local/lib/robot2/`，或在命令行通过 `ROBOT2_CONTROLCANFD_LIB` / `--usbcanfd-library` 指定；原厂二进制不纳入仓库。可安装本包 `config/99-robot2-usbcanfd.rules` 到 `/etc/udev/rules.d/`，重载 udev 后重插设备，为 plugdev 用户提供读写权限并关闭该设备的自动挂起。
 
@@ -72,4 +72,3 @@ ros2 launch robot_sim simulation.launch.py \
 ```
 
 无硬件端到端闭环测试：`python3 -m pytest -v ros2_ws/src/robot_sim/test/test_mujoco_mit_torque_loop.py`。
-

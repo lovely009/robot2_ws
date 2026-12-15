@@ -40,6 +40,7 @@ if ! $DRY_RUN && ! git -C "$MAIN_REPO" diff --quiet; then
 fi
 
 echo "=== Syncing shared packages: $DEV_SRC -> $MAIN_SRC ==="
+rsync "${RSYNC_OPTS[@]}" "$DEV_REPO/AGENTS.md" "$MAIN_REPO/AGENTS.md"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/bench_msgs/" "$MAIN_SRC/bench_msgs/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/firmware_msgs/" "$MAIN_SRC/firmware_msgs/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/micro_ros_msgs/" "$MAIN_SRC/micro_ros_msgs/"
@@ -49,12 +50,30 @@ rsync "${RSYNC_OPTS[@]}" \
   "$DEV_SRC/micro_ros_agent/" "$MAIN_SRC/micro_ros_agent/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/motor_hardware_interface/" "$MAIN_SRC/motor_hardware_interface/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_dynamics/" "$MAIN_SRC/robot_dynamics/"
+rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_bringup/action_player/" "$MAIN_SRC/robot_bringup/action_player/"
+rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_bringup/neck_controller/" "$MAIN_SRC/robot_bringup/neck_controller/"
+if [[ -d "$DEV_SRC/robot_bringup/test/neck" ]]; then
+  rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_bringup/test/neck/" "$MAIN_SRC/robot_bringup/test/neck/"
+fi
+if [[ -f "$DEV_SRC/robot_bringup/README.md" ]]; then
+  rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_bringup/README.md" "$MAIN_SRC/robot_bringup/README.md"
+fi
+if [[ -f "$DEV_SRC/web_host/README.md" ]]; then
+  rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/web_host/README.md" "$MAIN_SRC/web_host/README.md"
+fi
+JOINTS_XLSX="$DEV_REPO/docs/机器人37自由度_关节命名与正方向.xlsx"
+if [[ -f "$JOINTS_XLSX" ]]; then
+  rsync "${RSYNC_OPTS[@]}" "$JOINTS_XLSX" "$MAIN_REPO/docs/机器人37自由度_关节命名与正方向.xlsx"
+fi
 rsync "${RSYNC_OPTS[@]}" \
   --exclude='robot_transmission/mujoco_positions.py' \
   --exclude='test/test_mujoco_joint_aliases.py' \
   "$DEV_SRC/robot_transmission/" "$MAIN_SRC/robot_transmission/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/bvh_broadcaster/" "$MAIN_SRC/bvh_broadcaster/"
 rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_description/config/" "$MAIN_SRC/robot_description/config/"
+if [[ -f "$DEV_SRC/robot_description/README.md" ]]; then
+  rsync "${RSYNC_OPTS[@]}" "$DEV_SRC/robot_description/README.md" "$MAIN_SRC/robot_description/README.md"
+fi
 for model_name in robot2; do
   if [[ -d "$DEV_SRC/robot_description/models/$model_name" ]]; then
     rsync "${RSYNC_OPTS[@]}" \
@@ -88,14 +107,16 @@ rsync "${RSYNC_OPTS[@]}" \
 
 echo "=== Checking intentionally board-divergent files ==="
 DIVERGENT=(
-  "web_host/frontend/src/App.vue"
-  "web_host/frontend/src/components/MotionWorkbench.vue"
-  "robot_bringup/bench_manager/node.py"
-  "robot_bringup/bench_manager/feedback_manager.py"
-  "robot_bringup/launch/bench.launch.py"
+  "ros2_ws/src/web_host/frontend/src/App.vue"
+  "ros2_ws/src/web_host/frontend/src/components/MotionWorkbench.vue"
+  "ros2_ws/src/robot_bringup/bench_manager/node.py"
+  "ros2_ws/src/robot_bringup/bench_manager/feedback_manager.py"
+  "ros2_ws/src/robot_bringup/launch/bench.launch.py"
+  "README.md"
+  "docs/README.md"
 )
 for rel in "${DIVERGENT[@]}"; do
-  if [[ -f "$DEV_SRC/$rel" && -f "$MAIN_SRC/$rel" && "$DEV_SRC/$rel" -nt "$MAIN_SRC/$rel" ]]; then
+  if [[ -f "$DEV_REPO/$rel" && -f "$MAIN_REPO/$rel" && "$DEV_REPO/$rel" -nt "$MAIN_REPO/$rel" ]]; then
     echo "  [NOTICE] dev is newer than main: $rel (review manually if non-sim changes were made)"
   fi
 done

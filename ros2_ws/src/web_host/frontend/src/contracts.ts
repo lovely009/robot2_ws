@@ -46,8 +46,17 @@ export interface WorkbenchSnapshot {
     lockedJoints: string[];
     returnMode: ReturnModeSnapshot | null;
   };
+  collision: {
+    enabled: boolean | null;
+    active: boolean;
+    available: boolean;
+    mode: 'off' | 'active' | 'armed';
+    blocked: string;
+    canDisable: boolean;
+  };
   motorEnable: {
     hidden: boolean;
+    label: string;
     checked: boolean;
     indeterminate: boolean;
     disabled: boolean;
@@ -57,6 +66,17 @@ export interface WorkbenchSnapshot {
     statusText: string;
     warn: boolean;
     anyEnabled: boolean;
+  };
+  neckSummary: {
+    available: boolean;
+    fresh: boolean;
+    onlineCount: number;
+    enabledCount: number;
+    total: number;
+    faultLatched: boolean;
+    ready: boolean;
+    text: string;
+    cls: 'ok' | 'warn' | 'err' | 'dim';
   };
   session: string;
   mappingError: string;

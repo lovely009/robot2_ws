@@ -361,6 +361,56 @@ def test_action_player_real_ros_json_play_cancel_and_gates(tmp_path: Path):
                     }
                     ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
                 threading.Thread(target=_run, daemon=True).start()
+            elif mode_kind == 'jtc_abort_broadcast_stop':
+                def _run():
+                    ctrl_state['mode'] = 'trajectory'
+                    ctrl_state['reject'] = ''
+                    ctrl_state['reason'] = 'JTC goal 已受理'
+                    ctrl_state['trajectory_state'] = {
+                        'trajectory_id': tid, 'active': True, 'completed': False,
+                        'elapsed_ms': 20, 'total_ms': total_ms,
+                    }
+                    ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+                    time.sleep(0.05)
+                    # Simulate worst-case DDS race: /control/stop arrives BEFORE /control/status carrying JTC error.
+                    arbiter._stop_pub.publish(Empty())
+                    time.sleep(0.015)
+                    jtc_err = 'JTC 中止/失败 -5: Aborted due to goal_time_tolerance exceeding by 1.003499 seconds'
+                    ctrl_state['mode'] = 'stopping'
+                    ctrl_state['reason'] = jtc_err
+                    ctrl_state['reject'] = jtc_err
+                    ctrl_state['stop_policy_request_id'] = int(ctrl_state.get('stop_policy_request_id', 0)) + 1
+                    ctrl_state['stop_reason'] = jtc_err
+                    ctrl_state['stop_explicit'] = False
+                    ctrl_state['trajectory_state'] = {
+                        'trajectory_id': tid, 'active': False, 'completed': False,
+                        'elapsed_ms': 20, 'total_ms': total_ms,
+                    }
+                    ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+                threading.Thread(target=_run, daemon=True).start()
+            elif mode_kind == 'external_estop':
+                def _run():
+                    ctrl_state['mode'] = 'trajectory'
+                    # Simulate an unrelated mid-trajectory reject BEFORE external /control/stop arrives,
+                    # and fast transition to 'stopped' ('控制器及旧 JTC goal 已确认停止').
+                    ctrl_state['reject'] = '不相关的并发输入拒绝'
+                    ctrl_state['reason'] = 'JTC goal 已受理'
+                    ctrl_state['trajectory_state'] = {
+                        'trajectory_id': tid, 'active': True, 'completed': False,
+                        'elapsed_ms': 20, 'total_ms': total_ms,
+                    }
+                    ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+                    time.sleep(0.05)
+                    arbiter._stop_pub.publish(Empty())
+                    time.sleep(0.01)
+                    ctrl_state['mode'] = 'stopped'
+                    ctrl_state['reason'] = '控制器及旧 JTC goal 已确认停止'
+                    ctrl_state['reject'] = ''
+                    ctrl_state['stop_policy_request_id'] = int(ctrl_state.get('stop_policy_request_id', 0)) + 1
+                    ctrl_state['stop_reason'] = ''
+                    ctrl_state['stop_explicit'] = True
+                    ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+                threading.Thread(target=_run, daemon=True).start()
 
         # Replace initial auto-complete callback with scenario-driven handler
         harness.destroy_subscription(traj_sub)
@@ -407,6 +457,38 @@ def test_action_player_real_ros_json_play_cancel_and_gates(tmp_path: Path):
             kind='action', action_name='wave.json', model='demo', source='ros', confirm_unprotected=True,
         ))
         assert r_preempt.ok is False and r_preempt.error_code == 'preempted_external'
+
+        # 8d) JTC abort triggers workbench_control._stop(broadcast=True): must surface real JTC error even if /control/stop arrives first
+        traj_behavior[0] = 'jtc_abort_broadcast_stop'
+        ctrl_state['mode'] = 'stopped'
+        ctrl_state['reject'] = ''
+        ctrl_state['reason'] = '等待新目标'
+        ctrl_state['trajectory_state'] = {
+            'trajectory_id': 0, 'active': False, 'completed': False, 'elapsed_ms': 0, 'total_ms': 0,
+        }
+        ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+        time.sleep(0.08)
+        r_jtc_abort = _send_and_wait(PlayAction.Goal(
+            kind='action', action_name='wave.json', model='demo', source='ros', confirm_unprotected=True,
+        ))
+        assert r_jtc_abort.ok is False and r_jtc_abort.error_code == 'stopped'
+        assert 'JTC 中止/失败 -5' in r_jtc_abort.error_message
+
+        # 8e) Genuine external /control/stop with generic '显式停止' still reports '/control/stop'
+        traj_behavior[0] = 'external_estop'
+        ctrl_state['mode'] = 'stopped'
+        ctrl_state['reject'] = ''
+        ctrl_state['reason'] = '等待新目标'
+        ctrl_state['trajectory_state'] = {
+            'trajectory_id': 0, 'active': False, 'completed': False, 'elapsed_ms': 0, 'total_ms': 0,
+        }
+        ctrl_pub.publish(String(data=json.dumps(ctrl_state)))
+        time.sleep(0.08)
+        r_estop = _send_and_wait(PlayAction.Goal(
+            kind='action', action_name='wave.json', model='demo', source='ros', confirm_unprotected=True,
+        ))
+        assert r_estop.ok is False and r_estop.error_code == 'stopped'
+        assert '/control/stop' in r_estop.error_message
     finally:
         stop_ev.set()
         pub_thread.join(timeout=2.0)

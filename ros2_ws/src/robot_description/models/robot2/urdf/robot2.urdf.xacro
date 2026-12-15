@@ -1,5 +1,22 @@
-<robot name="robot2">
-  <link name="world" />
+<?xml version="1.0" encoding="utf-8"?>
+<!-- robot2 Gazebo / ros2_control 仿真封装（由 tools/sync_robot2_assets.py 自动生成）。
+     fixed_base=true 时挂载 world -> waist_roll 固定关节；fixed_base=false 时移除 world 供自由基座仿真。
+     声明顺序严格对齐 urdf/robot2.urdf 全部 40 个可控关节。 -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="robot2">
+  <xacro:arg name="controllers_file"
+             default="$(find robot_description)/models/robot2/config/controllers.yaml"/>
+  <xacro:arg name="fixed_base" default="true"/>
+  <xacro:arg name="gravity" default="true"/>
+
+  <xacro:if value="$(arg fixed_base)">
+    <link name="world" />
+    <joint name="world_to_waist_roll" type="fixed">
+      <parent link="world" />
+      <child link="waist_roll" />
+      <origin xyz="0.0858307572718 1.59823150819e-13 1.11029848506" rpy="1.5707963268 1.4768572365e-08 1.57079632878" />
+    </joint>
+  </xacro:if>
+
   <link name="Base_link">
     <inertial>
       <origin xyz="0.043399386152 -8.62228566189e-05 -0.00791516587542" rpy="0 0 0" />
@@ -15,12 +32,6 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision name="Base_link_housing_collision">
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual_split/Base_link_housing.STL" />
-      </geometry>
-    </collision>
     <visual name="hips_plus_flange_vis">
       <origin xyz="0.04968676653 -0.07199933543 0.03000969432" rpy="0.229984758461 -0.0857466329586 0.711254831746" />
       <geometry>
@@ -30,12 +41,6 @@
         <color rgba="0.72 0.76 0.80 1" />
       </material>
     </visual>
-    <collision name="hips_plus_flange_vis_collision">
-      <origin xyz="0.04968676653 -0.07199933543 0.03000969432" rpy="0.229984758461 -0.0857466329586 0.711254831746" />
-      <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual_split/hips_plus_flange_vis.STL" />
-      </geometry>
-    </collision>
     <visual name="hips_plus_rod_vis">
       <origin xyz="0.076928025138 -0.0897470982841 0.0204966209392" rpy="-2.30075344827 -0.682531990996 -0.723074373684" />
       <geometry>
@@ -45,12 +50,6 @@
         <color rgba="0.72 0.76 0.80 1" />
       </material>
     </visual>
-    <collision name="hips_plus_rod_vis_collision">
-      <origin xyz="0.076928025138 -0.0897470982841 0.0204966209392" rpy="-2.30075344827 -0.682531990996 -0.723074373684" />
-      <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual_split/hips_plus_rod_vis.STL" />
-      </geometry>
-    </collision>
     <visual name="hips_minus_flange_vis">
       <origin xyz="0.04968676629 0.07199933543 0.03000969364" rpy="-0.229973941659 -0.085737346596 -0.711215020796" />
       <geometry>
@@ -60,12 +59,6 @@
         <color rgba="0.72 0.76 0.80 1" />
       </material>
     </visual>
-    <collision name="hips_minus_flange_vis_collision">
-      <origin xyz="0.04968676629 0.07199933543 0.03000969364" rpy="-0.229973941659 -0.085737346596 -0.711215020796" />
-      <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual_split/hips_minus_flange_vis.STL" />
-      </geometry>
-    </collision>
     <visual name="hips_minus_rod_vis">
       <origin xyz="0.0769284733718 0.0897487007132 0.0204964636449" rpy="2.30071835655 -0.682489472842 0.723097363337" />
       <geometry>
@@ -75,10 +68,10 @@
         <color rgba="0.72 0.76 0.80 1" />
       </material>
     </visual>
-    <collision name="hips_minus_rod_vis_collision">
-      <origin xyz="0.0769284733718 0.0897487007132 0.0204964636449" rpy="2.30071835655 -0.682489472842 0.723097363337" />
+    <collision name="Base_link_collision">
+      <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual_split/hips_minus_rod_vis.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_Base_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -97,24 +90,20 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="waist_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/waist_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_waist_yaw.STL" />
       </geometry>
     </collision>
   </link>
-  <joint name="world_to_waist_roll" type="fixed">
-    <parent link="world" />
-    <child link="waist_roll" />
-    <origin xyz="0.0858307572718 1.59823150819e-13 1.11029848506" rpy="1.5707963268 1.4768572365e-08 1.57079632878" />
-  </joint>
   <joint name="waist_yaw" type="revolute">
     <origin xyz="0 0 0" rpy="-3.14159265359 0.33597588101 -1.57079632679" />
     <parent link="waist_yaw" />
     <child link="waist_yaw_axis_frame" />
     <axis xyz="-0.329690645264 -1.61437530011e-12 -0.944089020392" />
-    <limit lower="-0.785398" upper="0.785398" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.78539816339744828" upper="0.78539816339744828" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <joint name="waist_yaw_axis_to_link" type="fixed">
     <parent link="waist_yaw_axis_frame" />
@@ -136,10 +125,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="waist_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/waist_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_waist_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -148,7 +137,8 @@
     <parent link="waist_pitch" />
     <child link="waist_pitch_axis_frame" />
     <axis xyz="1 -3.30291349826e-15 1.26114396704e-15" />
-    <limit lower="-0.104720" upper="0.785398" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.10471975511965978" upper="0.78539816339744828" effort="52.69" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <joint name="waist_pitch_axis_to_link" type="fixed">
     <parent link="waist_pitch_axis_frame" />
@@ -170,10 +160,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="waist_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/waist_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_waist_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -182,7 +172,8 @@
     <parent link="waist_roll" />
     <child link="waist_pitch" />
     <axis xyz="-3.21964677141e-15 -1 -1.98335003976e-09" />
-    <limit lower="-0.279253" upper="0.279253" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.27925268031909273" upper="0.27925268031909273" effort="66.7" velocity="2.9975" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_scapula_yaw">
     <inertial>
@@ -199,10 +190,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_scapula_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_scapula_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_scapula_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -211,7 +202,8 @@
     <parent link="waist_roll" />
     <child link="left_scapula_yaw" />
     <axis xyz="-0 -0 1" />
-    <limit lower="-0.401426" upper="0.401426" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.4014257279586958" upper="0.38397243543875248" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_scapula_roll">
     <inertial>
@@ -228,10 +220,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_scapula_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_scapula_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_scapula_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -240,7 +232,8 @@
     <parent link="left_scapula_yaw" />
     <child link="left_scapula_roll" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.331613" upper="0.349066" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.33161255787892263" upper="0.24434609527920614" effort="12.24" velocity="1.9972" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_shoulder_pitch">
     <inertial>
@@ -257,10 +250,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_shoulder_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_shoulder_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_shoulder_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -269,7 +262,8 @@
     <parent link="left_scapula_roll" />
     <child link="left_shoulder_pitch" />
     <axis xyz="0 0 -1" />
-    <limit lower="-2.879793" upper="0.872665" effort="45.0" velocity="3.1416" />
+    <limit lower="-2.8797932657906435" upper="0.87266462599716477" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_shoulder_roll">
     <inertial>
@@ -286,10 +280,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_shoulder_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_shoulder_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_shoulder_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -298,7 +292,8 @@
     <parent link="left_shoulder_pitch" />
     <child link="left_shoulder_roll" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.087266" upper="2.792527" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.087266462599716474" upper="2.7925268031909272" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_shoulder_yaw">
     <inertial>
@@ -315,10 +310,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_shoulder_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_shoulder_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_shoulder_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -327,7 +322,8 @@
     <parent link="left_shoulder_roll" />
     <child link="left_shoulder_yaw" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.483530" upper="1.483530" effort="11.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="1.4835298641951802" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_elbow_pitch">
     <inertial>
@@ -344,10 +340,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_elbow_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_elbow_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_elbow_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -356,7 +352,8 @@
     <parent link="left_shoulder_yaw" />
     <child link="left_elbow_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-2.356194" upper="0.000000" effort="11.0" velocity="3.1416" />
+    <limit lower="-2.3561944901923448" upper="0" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_forearm_yaw">
     <inertial>
@@ -373,10 +370,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_forearm_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_forearm_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_forearm_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -385,7 +382,8 @@
     <parent link="left_elbow_pitch" />
     <child link="left_forearm_yaw" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.483530" upper="1.483530" effort="11.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="1.4835298641951802" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_wrist_pitch">
     <inertial>
@@ -402,10 +400,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_wrist_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_wrist_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_wrist_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -414,7 +412,8 @@
     <parent link="left_forearm_yaw" />
     <child link="left_wrist_pitch" />
     <axis xyz="0 0 -1" />
-    <limit lower="-0.366519" upper="0.366519" effort="1.8" velocity="4.189" />
+    <limit lower="-0.36651914291880922" upper="0.36651914291880922" effort="5.14" velocity="2.0708" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="left_wrist_roll">
     <inertial>
@@ -431,10 +430,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_wrist_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_wrist_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_wrist_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -443,7 +442,8 @@
     <parent link="left_wrist_pitch" />
     <child link="left_wrist_roll" />
     <axis xyz="0 0 -1" />
-    <limit lower="-0.959931" upper="0.680678" effort="1.8" velocity="4.189" />
+    <limit lower="-0.95993108859688125" upper="0.68067840827778847" effort="2.66" velocity="3.9985" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="right_scapula_yaw">
     <inertial>
@@ -460,10 +460,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_scapula_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_scapula_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_scapula_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -472,7 +472,8 @@
     <parent link="waist_roll" />
     <child link="right_scapula_yaw" />
     <axis xyz="-0 -0 1" />
-    <limit lower="-0.401426" upper="0.401426" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.38397243543875248" upper="0.4014257279586958" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_scapula_roll">
     <inertial>
@@ -489,10 +490,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_scapula_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_scapula_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_scapula_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -501,7 +502,8 @@
     <parent link="right_scapula_yaw" />
     <child link="right_scapula_roll" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.349066" upper="0.331613" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.24434609527920614" upper="0.33161255787892263" effort="12.24" velocity="1.9972" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_shoulder_pitch">
     <inertial>
@@ -518,10 +520,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_shoulder_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_shoulder_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_shoulder_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -530,7 +532,8 @@
     <parent link="right_scapula_roll" />
     <child link="right_shoulder_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-2.879793" upper="0.872665" effort="45.0" velocity="3.1416" />
+    <limit lower="-2.8797932657906435" upper="0.87266462599716477" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="right_shoulder_roll">
     <inertial>
@@ -547,10 +550,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_shoulder_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_shoulder_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_shoulder_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -559,7 +562,8 @@
     <parent link="right_shoulder_pitch" />
     <child link="right_shoulder_roll" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.792527" upper="0.087266" effort="45.0" velocity="3.1416" />
+    <limit lower="-2.7925268031909272" upper="0.087266462599716474" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="right_shoulder_yaw">
     <inertial>
@@ -576,10 +580,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_shoulder_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_shoulder_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_shoulder_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -588,7 +592,8 @@
     <parent link="right_shoulder_roll" />
     <child link="right_shoulder_yaw" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.483530" upper="1.483530" effort="11.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="1.4835298641951802" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_elbow_pitch">
     <inertial>
@@ -605,10 +610,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_elbow_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_elbow_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_elbow_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -617,7 +622,8 @@
     <parent link="right_shoulder_yaw" />
     <child link="right_elbow_pitch" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.356194" upper="0.000000" effort="11.0" velocity="3.1416" />
+    <limit lower="-2.3561944901923448" upper="0" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_forearm_yaw">
     <inertial>
@@ -634,10 +640,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_forearm_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_forearm_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_forearm_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -646,7 +652,8 @@
     <parent link="right_elbow_pitch" />
     <child link="right_forearm_yaw" />
     <axis xyz="0 0 -1" />
-    <limit lower="-1.483530" upper="1.483530" effort="11.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="1.4835298641951802" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_wrist_pitch">
     <inertial>
@@ -663,10 +670,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_wrist_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_wrist_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_wrist_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -675,7 +682,8 @@
     <parent link="right_forearm_yaw" />
     <child link="right_wrist_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.366519" upper="0.366519" effort="1.8" velocity="4.189" />
+    <limit lower="-0.36651914291880922" upper="0.36651914291880922" effort="5.14" velocity="2.0708" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="right_wrist_roll">
     <inertial>
@@ -692,10 +700,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_wrist_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_wrist_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_wrist_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -704,7 +712,8 @@
     <parent link="right_wrist_pitch" />
     <child link="right_wrist_roll" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.680678" upper="0.959931" effort="1.8" velocity="4.189" />
+    <limit lower="-0.68067840827778847" upper="0.95993108859688125" effort="2.66" velocity="3.9985" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="pelvis_roll">
     <inertial>
@@ -721,10 +730,10 @@
         <color rgba="0.650980392156863 0.619607843137255 0.588235294117647 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="pelvis_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/pelvis_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_pelvis_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -733,7 +742,8 @@
     <parent link="Base_link" />
     <child link="pelvis_roll" />
     <axis xyz="0 0 -1" />
-    <limit lower="-0.174533" upper="0.174533" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.17453292519943295" upper="0.17453292519943295" effort="22.04" velocity="1.8039" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="pelvis_pitch">
     <inertial>
@@ -750,12 +760,6 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/pelvis_pitch.STL" />
-      </geometry>
-    </collision>
     <visual name="pelvis_pitch_platform_pins_vis">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
@@ -765,13 +769,20 @@
         <color rgba="0.72 0.76 0.80 1" />
       </material>
     </visual>
+    <collision name="pelvis_pitch_collision">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_pelvis_pitch.STL" />
+      </geometry>
+    </collision>
   </link>
   <joint name="pelvis_pitch" type="revolute">
     <origin xyz="0 0 0" rpy="1.57079632678 -1.4264830533 -1.57079632678" />
     <parent link="pelvis_roll" />
     <child link="pelvis_pitch" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.314159" upper="0.017453" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.31415926535897931" upper="0.017453292519943295" effort="170.21" velocity="0.7823" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_hip_pitch">
     <inertial>
@@ -788,10 +799,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_hip_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_hip_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_hip_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -800,7 +811,8 @@
     <parent link="pelvis_pitch" />
     <child link="left_hip_pitch" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.483530" upper="0.523599" effort="45.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="0.52359877559829882" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_hip_roll">
     <inertial>
@@ -817,10 +829,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_hip_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_hip_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_hip_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -829,7 +841,8 @@
     <parent link="left_hip_pitch" />
     <child link="left_hip_roll" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.139626" upper="0.785398" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.13962634015954636" upper="0.78539816339744828" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_hip_yaw">
     <inertial>
@@ -846,10 +859,10 @@
         <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_hip_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_hip_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_hip_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -858,7 +871,8 @@
     <parent link="left_hip_roll" />
     <child link="left_hip_yaw" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.785398" upper="0.785398" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.78539816339744828" upper="0.78539816339744828" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="left_knee_pitch">
     <inertial>
@@ -875,10 +889,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_knee_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_knee_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_knee_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -887,7 +901,8 @@
     <parent link="left_hip_yaw" />
     <child link="left_knee_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="0.000000" upper="2.181662" effort="11.0" velocity="3.1416" />
+    <limit lower="0" upper="2.1816615649929121" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_shank_yaw">
     <inertial>
@@ -904,10 +919,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_shank_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_shank_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_shank_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -916,7 +931,8 @@
     <parent link="left_knee_pitch" />
     <child link="left_shank_yaw" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.436332" upper="0.436332" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.43633231299858238" upper="0.43633231299858238" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_ankle_pitch">
     <inertial>
@@ -933,10 +949,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_ankle_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_ankle_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_ankle_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -945,7 +961,8 @@
     <parent link="left_shank_yaw" />
     <child link="left_ankle_pitch" />
     <axis xyz="0 0 -1" />
-    <limit lower="-0.436332" upper="0.610865" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.43633231299858238" upper="0.6108652381980153" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="left_ankle_roll">
     <inertial>
@@ -962,10 +979,10 @@
         <color rgba="1 0.811764705882353 0.56078431372549 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="left_ankle_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/left_ankle_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_left_ankle_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -974,7 +991,8 @@
     <parent link="left_ankle_pitch" />
     <child link="left_ankle_roll" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.436332" upper="0.436332" effort="1.8" velocity="4.189" />
+    <limit lower="-0.43633231299858238" upper="0.43633231299858238" effort="1.8" velocity="4.189" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="right_hip_pitch">
     <inertial>
@@ -991,10 +1009,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_hip_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_hip_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_hip_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -1003,7 +1021,8 @@
     <parent link="pelvis_pitch" />
     <child link="right_hip_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-1.483530" upper="0.523599" effort="45.0" velocity="3.1416" />
+    <limit lower="-1.4835298641951802" upper="0.52359877559829882" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="right_hip_roll">
     <inertial>
@@ -1020,10 +1039,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_hip_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_hip_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_hip_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -1032,7 +1051,8 @@
     <parent link="right_hip_pitch" />
     <child link="right_hip_roll" />
     <axis xyz="-0 -0 1" />
-    <limit lower="-0.785398" upper="0.139626" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.78539816339744828" upper="0.13962634015954636" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="right_hip_yaw">
     <inertial>
@@ -1049,10 +1069,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_hip_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_hip_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_hip_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -1061,7 +1081,8 @@
     <parent link="right_hip_roll" />
     <child link="right_hip_yaw" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.785398" upper="0.785398" effort="45.0" velocity="3.1416" />
+    <limit lower="-0.78539816339744828" upper="0.78539816339744828" effort="45" velocity="3.1416" />
+    <dynamics damping="1.42" friction="1.84" />
   </joint>
   <link name="right_knee_pitch">
     <inertial>
@@ -1078,10 +1099,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_knee_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_knee_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_knee_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -1090,7 +1111,8 @@
     <parent link="right_hip_yaw" />
     <child link="right_knee_pitch" />
     <axis xyz="0 0 -1" />
-    <limit lower="0.000000" upper="2.181662" effort="11.0" velocity="3.1416" />
+    <limit lower="0" upper="2.1816615649929121" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_shank_yaw">
     <inertial>
@@ -1107,10 +1129,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_shank_yaw_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_shank_yaw.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_shank_yaw.STL" />
       </geometry>
     </collision>
   </link>
@@ -1119,7 +1141,8 @@
     <parent link="right_knee_pitch" />
     <child link="right_shank_yaw" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.436332" upper="0.436332" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.43633231299858238" upper="0.43633231299858238" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_ankle_pitch">
     <inertial>
@@ -1136,10 +1159,10 @@
         <color rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_ankle_pitch_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_ankle_pitch.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_ankle_pitch.STL" />
       </geometry>
     </collision>
   </link>
@@ -1148,7 +1171,8 @@
     <parent link="right_shank_yaw" />
     <child link="right_ankle_pitch" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.436332" upper="0.610865" effort="11.0" velocity="3.1416" />
+    <limit lower="-0.43633231299858238" upper="0.6108652381980153" effort="11" velocity="3.1416" />
+    <dynamics damping="1.34" friction="0.64" />
   </joint>
   <link name="right_ankle_roll">
     <inertial>
@@ -1165,10 +1189,10 @@
         <color rgba="1 0.811764705882353 0.56078431372549 1" />
       </material>
     </visual>
-    <collision>
+    <collision name="right_ankle_roll_collision">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="package://robot_description/models/robot2/meshes/visual/native/right_ankle_roll.STL" />
+        <mesh filename="package://robot_description/models/robot2/meshes/collision/self/c_right_ankle_roll.STL" />
       </geometry>
     </collision>
   </link>
@@ -1179,7 +1203,8 @@
     <parent link="right_ankle_pitch" />
     <child link="right_ankle_roll" />
     <axis xyz="-0 -0 -1" />
-    <limit lower="-0.436332" upper="0.436332" effort="1.8" velocity="4.189" />
+    <limit lower="-0.43633231299858238" upper="0.43633231299858238" effort="1.8" velocity="4.189" />
+    <dynamics damping="0.1" friction="0.05" />
   </joint>
   <link name="neck_base_link">
     <inertial>
@@ -1196,8 +1221,8 @@
         <color rgba="0.65 0.62 0.59 1" />
       </material>
     </visual>
-    <collision>
-      <origin xyz="0.015 0.0 -0.08" rpy="0 0 0" />
+    <collision name="neck_base_col">
+      <origin xyz="0.015 0.0 -0.080" rpy="0 0 0" />
       <geometry>
         <box size="0.095 0.115 0.165" />
       </geometry>
@@ -1233,7 +1258,8 @@
     <parent link="neck_base_link" />
     <child link="neck_yaw_link" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.523599" upper="0.523599" effort="3.0" velocity="2.0" />
+    <limit lower="-0.52359877559829882" upper="0.52359877559829882" effort="4" velocity="1.5" />
+    <dynamics damping="0.15" friction="0.05" />
   </joint>
   <link name="neck_pitch_link">
     <inertial>
@@ -1260,7 +1286,8 @@
     <parent link="neck_yaw_link" />
     <child link="neck_pitch_link" />
     <axis xyz="0 1 0" />
-    <limit lower="-0.523599" upper="0.523599" effort="3.0" velocity="2.0" />
+    <limit lower="-0.52359877559829882" upper="0.52359877559829882" effort="4" velocity="1.5" />
+    <dynamics damping="0.15" friction="0.05" />
   </joint>
   <link name="neck_head_link">
     <inertial>
@@ -1296,6 +1323,172 @@
     <parent link="neck_pitch_link" />
     <child link="neck_head_link" />
     <axis xyz="1 0 0" />
-    <limit lower="-0.436332" upper="0.436332" effort="3.0" velocity="2.0" />
+    <limit lower="-0.43633231299858238" upper="0.43633231299858238" effort="4" velocity="1.5" />
+    <dynamics damping="0.15" friction="0.05" />
   </joint>
+  <link name="left_foot_sole" />
+  <joint name="left_foot_sole_joint" type="fixed">
+    <origin xyz="0.001389 -0.020527 0.037662" rpy="-0.905866 -1.51071 -0.654803" />
+    <parent link="left_ankle_roll" />
+    <child link="left_foot_sole" />
+  </joint>
+  <link name="right_foot_sole" />
+  <joint name="right_foot_sole_joint" type="fixed">
+    <origin xyz="0.001238 -0.018289 -0.071877" rpy="-1.5708 1.5708 0" />
+    <parent link="right_ankle_roll" />
+    <child link="right_foot_sole" />
+  </joint>
+  <link name="torso_imu_link" />
+  <joint name="torso_imu_link_joint" type="fixed">
+    <origin xyz="0 0.1 0" rpy="-1.5708 -1.5708 0" />
+    <parent link="waist_roll" />
+    <child link="torso_imu_link" />
+  </joint>
+  <link name="pelvis_imu_link" />
+  <joint name="pelvis_imu_link_joint" type="fixed">
+    <origin xyz="0.04 0 0" rpy="1.01869e-11 -4.89964e-12 4.41629e-12" />
+    <parent link="Base_link" />
+    <child link="pelvis_imu_link" />
+  </joint>
+  <link name="left_hand_tcp" />
+  <joint name="left_hand_tcp_joint" type="fixed">
+    <origin xyz="-8.84077e-10 -0.06 -1.29573e-10" rpy="-1.55117 1.5708 0.0196291" />
+    <parent link="left_wrist_roll" />
+    <child link="left_hand_tcp" />
+  </joint>
+  <link name="right_hand_tcp" />
+  <joint name="right_hand_tcp_joint" type="fixed">
+    <origin xyz="0.0583142 -0.0141227 2.47952e-13" rpy="-2.90398 1.5708 0" />
+    <parent link="right_wrist_roll" />
+    <child link="right_hand_tcp" />
+  </joint>
+  <link name="head_camera_link" />
+  <joint name="head_camera_link_joint" type="fixed">
+    <origin xyz="0.115 0 0.145" rpy="0 0 0" />
+    <parent link="neck_head_link" />
+    <child link="head_camera_link" />
+  </joint>
+  <link name="head_camera_optical_frame" />
+  <joint name="head_camera_optical_frame_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708" />
+    <parent link="head_camera_link" />
+    <child link="head_camera_optical_frame" />
+  </joint>
+
+  <xacro:macro name="torque_control_joint" params="name">
+    <joint name="${name}">
+      <command_interface name="effort"/>
+      <state_interface name="position">
+        <param name="initial_value">0.0</param>
+      </state_interface>
+      <state_interface name="velocity"/>
+      <state_interface name="effort"/>
+    </joint>
+  </xacro:macro>
+
+  <ros2_control name="robot2_system" type="system">
+    <hardware>
+      <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+    </hardware>
+    <xacro:torque_control_joint name="waist_yaw"/>
+    <xacro:torque_control_joint name="waist_pitch"/>
+    <xacro:torque_control_joint name="waist_roll"/>
+    <xacro:torque_control_joint name="left_scapula_yaw"/>
+    <xacro:torque_control_joint name="left_scapula_roll"/>
+    <xacro:torque_control_joint name="left_shoulder_pitch"/>
+    <xacro:torque_control_joint name="left_shoulder_roll"/>
+    <xacro:torque_control_joint name="left_shoulder_yaw"/>
+    <xacro:torque_control_joint name="left_elbow_pitch"/>
+    <xacro:torque_control_joint name="left_forearm_yaw"/>
+    <xacro:torque_control_joint name="left_wrist_pitch"/>
+    <xacro:torque_control_joint name="left_wrist_roll"/>
+    <xacro:torque_control_joint name="right_scapula_yaw"/>
+    <xacro:torque_control_joint name="right_scapula_roll"/>
+    <xacro:torque_control_joint name="right_shoulder_pitch"/>
+    <xacro:torque_control_joint name="right_shoulder_roll"/>
+    <xacro:torque_control_joint name="right_shoulder_yaw"/>
+    <xacro:torque_control_joint name="right_elbow_pitch"/>
+    <xacro:torque_control_joint name="right_forearm_yaw"/>
+    <xacro:torque_control_joint name="right_wrist_pitch"/>
+    <xacro:torque_control_joint name="right_wrist_roll"/>
+    <xacro:torque_control_joint name="pelvis_roll"/>
+    <xacro:torque_control_joint name="pelvis_pitch"/>
+    <xacro:torque_control_joint name="left_hip_pitch"/>
+    <xacro:torque_control_joint name="left_hip_roll"/>
+    <xacro:torque_control_joint name="left_hip_yaw"/>
+    <xacro:torque_control_joint name="left_knee_pitch"/>
+    <xacro:torque_control_joint name="left_shank_yaw"/>
+    <xacro:torque_control_joint name="left_ankle_pitch"/>
+    <xacro:torque_control_joint name="left_ankle_roll"/>
+    <xacro:torque_control_joint name="right_hip_pitch"/>
+    <xacro:torque_control_joint name="right_hip_roll"/>
+    <xacro:torque_control_joint name="right_hip_yaw"/>
+    <xacro:torque_control_joint name="right_knee_pitch"/>
+    <xacro:torque_control_joint name="right_shank_yaw"/>
+    <xacro:torque_control_joint name="right_ankle_pitch"/>
+    <xacro:torque_control_joint name="right_ankle_roll"/>
+    <xacro:torque_control_joint name="neck_yaw"/>
+    <xacro:torque_control_joint name="neck_pitch"/>
+    <xacro:torque_control_joint name="neck_roll"/>
+  </ros2_control>
+
+  <gazebo>
+    <self_collide>true</self_collide>
+  </gazebo>
+
+  <xacro:macro name="link_surface" params="link">
+    <gazebo reference="${link}">
+      <mu1>0.8</mu1>
+      <mu2>0.8</mu2>
+      <gravity>$(arg gravity)</gravity>
+    </gazebo>
+  </xacro:macro>
+  <xacro:link_surface link="Base_link"/>
+  <xacro:link_surface link="waist_yaw"/>
+  <xacro:link_surface link="waist_pitch"/>
+  <xacro:link_surface link="waist_roll"/>
+  <xacro:link_surface link="left_scapula_yaw"/>
+  <xacro:link_surface link="left_scapula_roll"/>
+  <xacro:link_surface link="left_shoulder_pitch"/>
+  <xacro:link_surface link="left_shoulder_roll"/>
+  <xacro:link_surface link="left_shoulder_yaw"/>
+  <xacro:link_surface link="left_elbow_pitch"/>
+  <xacro:link_surface link="left_forearm_yaw"/>
+  <xacro:link_surface link="left_wrist_pitch"/>
+  <xacro:link_surface link="left_wrist_roll"/>
+  <xacro:link_surface link="right_scapula_yaw"/>
+  <xacro:link_surface link="right_scapula_roll"/>
+  <xacro:link_surface link="right_shoulder_pitch"/>
+  <xacro:link_surface link="right_shoulder_roll"/>
+  <xacro:link_surface link="right_shoulder_yaw"/>
+  <xacro:link_surface link="right_elbow_pitch"/>
+  <xacro:link_surface link="right_forearm_yaw"/>
+  <xacro:link_surface link="right_wrist_pitch"/>
+  <xacro:link_surface link="right_wrist_roll"/>
+  <xacro:link_surface link="pelvis_roll"/>
+  <xacro:link_surface link="pelvis_pitch"/>
+  <xacro:link_surface link="left_hip_pitch"/>
+  <xacro:link_surface link="left_hip_roll"/>
+  <xacro:link_surface link="left_hip_yaw"/>
+  <xacro:link_surface link="left_knee_pitch"/>
+  <xacro:link_surface link="left_shank_yaw"/>
+  <xacro:link_surface link="left_ankle_pitch"/>
+  <xacro:link_surface link="left_ankle_roll"/>
+  <xacro:link_surface link="right_hip_pitch"/>
+  <xacro:link_surface link="right_hip_roll"/>
+  <xacro:link_surface link="right_hip_yaw"/>
+  <xacro:link_surface link="right_knee_pitch"/>
+  <xacro:link_surface link="right_shank_yaw"/>
+  <xacro:link_surface link="right_ankle_pitch"/>
+  <xacro:link_surface link="right_ankle_roll"/>
+  <xacro:link_surface link="neck_base_link"/>
+  <xacro:link_surface link="neck_yaw_link"/>
+  <xacro:link_surface link="neck_pitch_link"/>
+  <xacro:link_surface link="neck_head_link"/>
+
+  <gazebo>
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(arg controllers_file)</parameters>
+    </plugin>
+  </gazebo>
 </robot>

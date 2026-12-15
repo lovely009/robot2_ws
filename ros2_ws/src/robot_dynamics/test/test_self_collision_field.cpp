@@ -241,8 +241,8 @@ TEST(SelfCollisionFieldTest, Robot2Full40Dof150PairsAndZeroHeapAllocationRT) {
   robot_dynamics::ArmModel arm(urdf_main.string());
   robot_dynamics::SelfCollisionField field(
     arm.pinocchio_model(), urdf_rl.string(), srdf.string(), {}, 0.01);
-  EXPECT_EQ(field.geometry_count(), 19U);
-  EXPECT_EQ(field.active_pair_count(), 150U);
+  EXPECT_EQ(field.geometry_count(), 22U);
+  EXPECT_EQ(field.active_pair_count(), 204U);
 
   robot_dynamics::SelfCollisionConfig cfg;
   Eigen::VectorXd q = arm.current_q();

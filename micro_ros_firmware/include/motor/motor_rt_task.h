@@ -44,6 +44,7 @@ bool motor_rt_submit_control_lease(uint64_t session_id, uint64_t lease_id,
 void motor_rt_copy_control_lease(control_lease_state_t *out);
 void motor_rt_request_disable(uint64_t motor_mask);
 void motor_rt_set_clock_valid(bool valid);
+void motor_rt_note_command_rejected(void);
 bool motor_rt_any_motor_enabled(void);
 
 typedef struct {

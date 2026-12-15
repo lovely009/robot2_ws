@@ -5,7 +5,9 @@
 #include <string.h>
 
 static uint8_t chip[4096];
-static bool connected, corrupt_once, int_connected = true, int_stuck_low;
+static bool connected, int_connected = true, int_stuck_low;
+static unsigned corrupt_read_count = 0U;
+static int drop_write_crc_addr = -1; // >=0 时模拟该地址一次 MOSI WRITE_CRC 校验失败（芯片拒绝落盘）
 static bool unplug_on_ram_write, brownout_latched;
 static bool power_on = true;
 static bool ext_power_read_ok = true;
@@ -111,22 +113,33 @@ bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may
     ++resets;
     reset_registers();
     return true;
-  case 2:
-    assert(addr + length - 2 <= sizeof(chip));
-    if (addr >= 0x400 && addr < 0xc00 && fail_spi_write_once) {
+  case 10: {
+    // WRITE_CRC (0xA0): byte 2 对 RAM 为 32 位字数，对 SFR 为字节数；末尾 2 字节大端 CRC16。
+    const bool is_ram = addr >= 0x400U && addr < 0xc00U;
+    const unsigned size = is_ram ? 4U * tx[2] : tx[2];
+    assert(size > 0U && length == size + 5U && addr + size <= sizeof(chip));
+    const uint16_t expected_crc = crc(tx, size + 3U);
+    const uint16_t actual_crc = ((uint16_t)tx[size + 3U] << 8) | tx[size + 4U];
+    assert(actual_crc == expected_crc);
+    if (is_ram && fail_spi_write_once) {
       fail_spi_write_once = false;
       return false;
     }
-    if (addr >= 0x400 && addr < 0xc00 && unplug_on_ram_write) {
+    if (is_ram && unplug_on_ram_write) {
       connected = false;
       return true;
     }
-    memcpy(chip + addr, tx + 2, length - 2);
-    if (addr <= 3 && addr + length - 2 > 3) {
+    if (drop_write_crc_addr >= 0 && (unsigned)drop_write_crc_addr == addr) {
+      drop_write_crc_addr = -1;
+      return true; // 模拟 MOSI 位翻转导致芯片拒绝落盘
+    }
+    const uint8_t *payload = tx + 3;
+    memcpy(chip + addr, payload, size);
+    if (addr <= 3 && addr + size > 3) {
       chip[2] = (chip[2] & 31U) | ((chip[3] & 7U) << 5);
       if ((chip[3] & 7U) == 4) reset_fifos();
     }
-    if (addr == 0x5d && (tx[2] & 4U) != 0U) {
+    if (addr == 0x5d && (payload[0] & 4U) != 0U) {
       if (!freset_ignored && freset_delay_polls == 0U) {
         tx_pending = 0;
         chip[0x5d] &= ~4U; // 硬件自清 FRESET
@@ -136,7 +149,7 @@ bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may
       }
       // freset_ignored 或 freset_delay_polls > 0 时保留 chip[0x5d] bit2=1 模拟异步未完成/卡死
     }
-    if (addr == 0x5d && (tx[2] & 3U) == 3U) {
+    if (addr == 0x5d && (payload[0] & 3U) == 3U) {
       unsigned head = fifo_ua(0x64);
       if ((chip[2] >> 5) == 2) {
         assert(chip[0x1d0] == 0x82);
@@ -165,13 +178,14 @@ bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may
       }
     }
     if (addr == 0x6c && rx_pending) chip[0x6c] |= 1;
-    if (addr == 0x69 && (tx[2] & 1U)) {
+    if (addr == 0x69 && (payload[0] & 1U)) {
       assert(rx_pending);
       put32(0x70, SIM_TX_SLOTS * 72U +
           (fifo_ua(0x70) - SIM_TX_SLOTS * 72U + 72U) % (SIM_RX_SLOTS * 72U));
       if (--rx_pending == 0) chip[0x6c] &= ~1U;
     }
     return true;
+  }
   case 11: {
     unsigned size = (addr >= 0x400 && addr < 0xc00) ? 4U * tx[2] : tx[2];
     assert(length == size + 5 && addr + size <= sizeof(chip));
@@ -189,8 +203,9 @@ bool can4_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t length, bool may
     memcpy(rx + 3, chip + addr, size);
     uint16_t expected = crc(rx, size + 3);
     rx[size + 3] = expected >> 8;
-    rx[size + 4] = expected ^ corrupt_once;
-    corrupt_once = false;
+    const bool corrupt = corrupt_read_count > 0U;
+    if (corrupt) --corrupt_read_count;
+    rx[size + 4] = expected ^ (corrupt ? 1U : 0U);
     return true;
   }
   default: assert(false); return false;
@@ -202,7 +217,7 @@ int main(void) {
   assert(!mcp2518fd_init() && !mcp2518fd_ready());
   connected = true;
   chip[2] = 0; // 只复位了 MCU，外部控制器仍处在正常模式
-  corrupt_once = true;
+  corrupt_read_count = 1U;
   assert(mcp2518fd_init() && resets == 1 && normal_tx == 0);
   assert(mcp2518fd_ready() && (chip[2] >> 5) == 0);
   assert(chip[6] == 30 && chip[5] == 7 && chip[10] == 4 && chip[9] == 1);
@@ -213,7 +228,10 @@ int main(void) {
   uint32_t id = (frame.can_id >> 18) | ((frame.can_id & 0x3ffffU) << 11);
   for (unsigned i = 0; i < 4; ++i) assert(chip[0x400 + i] == (uint8_t)(id >> (8 * i)));
   assert(chip[0x404] == 0xdf && !memcmp(chip + 0x408, frame.data, 64));
+  can_rx_ring_t ring;
+  can_rx_ring_init(&ring);
   for (unsigned n = 1; n < 8; ++n) {
+    if (n == 5U) mcp2518fd_drain(&ring, 122); // 15MHz 空闲拍预算 560B 容纳 5 帧 64B(525B)，跨拍续发完成 8 槽回绕
     frame.data[0] = n;
     assert(mcp2518fd_transmit(&frame, 15) && chip[0x408 + n * 72] == n);
   }
@@ -221,8 +239,6 @@ int main(void) {
   chip[0x60] = 0;
   assert(!mcp2518fd_transmit(&frame, 15) && normal_tx == 8 && mcp2518fd_ready());
 
-  can_rx_ring_t ring;
-  can_rx_ring_init(&ring);
   const unsigned slot = 0x400 + 8 * 72;
   put32(slot, 0x456);
   put32(slot + 4, 0xc9); // 标准 CAN FD + BRS、12 字节
@@ -454,7 +470,8 @@ int main(void) {
   }
   assert(mcp2518fd_ready());
 
-  // 13) 12B 反馈走两段紧凑读（单帧 <=3 次 SPI 传输），单拍 500Hz 突发 14 帧（含 20B 状态帧）无溢出一次排空。
+  // 13) 12B 反馈走两段紧凑读（单帧 <=3 次 SPI 传输）；7.5MHz 单拍预算（450B）一次排空 9 轴 12B 突发，
+  //     14 帧混合突发（12×12B + 2×20B）跨 2 拍无溢出排空。
   {
     unsigned obj = 0x400U + fifo_ua(0x70);
     put32(obj, 0x450U);
@@ -469,6 +486,21 @@ int main(void) {
     assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
     assert(received.can_id == 0x450U && received.dlc == 12U);
     for (unsigned j = 0; j < 12U; ++j) assert(received.data[j] == (uint8_t)(0x20U + j));
+
+    // 9 轴 500Hz 12B 反馈突发（9×44B=396B <= 480B）：15MHz 空闲拍单拍零延迟排空
+    unsigned base9 = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
+    for (unsigned k = 0; k < 9U; ++k) {
+      unsigned slot_addr = 0x400U + (SIM_TX_SLOTS + ((base9 + k) % SIM_RX_SLOTS)) * 72U;
+      put32(slot_addr, 0x186U + k);
+      put32(slot_addr + 4U, 0xc9U);
+      for (unsigned j = 0; j < 12U; ++j) chip[slot_addr + 8U + j] = (uint8_t)(0x10U + k + j);
+    }
+    rx_pending = 9U;
+    chip[0x6c] = 1U;
+    t += 1U;
+    mcp2518fd_drain(&ring, t);
+    assert(rx_pending == 0U && can_rx_ring_pending(&ring) == 9U);
+    for (unsigned k = 0; k < 9U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
 
     unsigned base_idx = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
     for (unsigned k = 0; k < 14U; ++k) {
@@ -485,6 +517,9 @@ int main(void) {
     rx_pending = 14U;
     chip[0x6c] = 1U;
     uint32_t prev_ovf = mcp2518fd_rx_overflows();
+    t += 1U;
+    mcp2518fd_drain(&ring, t);
+    assert(can_rx_ring_pending(&ring) == 10U && rx_pending == 4U && mcp2518fd_rx_overflows() == prev_ovf);
     t += 1U;
     mcp2518fd_drain(&ring, t);
     assert((chip[0x6c] & 1U) == 0U && rx_pending == 0U && mcp2518fd_rx_overflows() == prev_ovf);
@@ -564,6 +599,8 @@ int main(void) {
 
   // 18) C1: 异步 FRESET 延迟自清期间阻断新提交（防复位抹掉新 P0）；确认自清与 FIFO 空后恢复提交。
   {
+    ++t;
+    mcp2518fd_drain(&ring, t); // 新拍刷新单拍 SPI 预算（3×105=315B <= 340B）
     nack_mode = true;
     freset_ignored = false;
     freset_delay_polls = 3U; // 第 3 次读 0x05C 时自清完成
@@ -689,9 +726,9 @@ int main(void) {
     assert(chip[0x3e] == 0U);
   }
 
-  // 21) 共享单拍 SPI 预算：
-  //     (a) 16 帧 64B RX 洪峰单拍限流 7 帧（686B），同拍仅余 <=214B，最多再发 2 帧 64B TX，第 3 帧推迟到下拍；
-  //     (b) 单次 SPI 读超时重试计入 850B 惩罚，同拍剩余 RX/TX 推迟到下拍而不掉线。
+  // 21) 15MHz 共享单拍 SPI 预算（空闲拍 RX 480B / 整拍 560B，预检不超额）：
+  //     (a) 16 帧 64B RX 洪峰（每帧 101B）单拍限流 5 帧（505B），同拍余 55B 推迟 64B TX(105B) 到下拍；
+  //     (b) 单次 SPI 读超时重试计入 750B 惩罚，同拍剩余 64B TX 推迟到下拍而不掉线。
   {
     unsigned base_idx = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
     for (unsigned k = 0; k < 16U; ++k) {
@@ -703,19 +740,20 @@ int main(void) {
     chip[0x6c] = 1U;
     t += 1U;
     mcp2518fd_drain(&ring, t);
-    assert(can_rx_ring_pending(&ring) == 7U && rx_pending == 9U);
-    // 同一拍再提交 64B TX：7×98=686B，余 164B，仅 1×99=99B 可过，第 2 帧被预算推迟且保持 ONLINE
-    assert(mcp2518fd_transmit(&frame, 15));
+    assert(can_rx_ring_pending(&ring) == 5U && rx_pending == 11U);
+    // 同一拍再提交 64B TX(105B)：5×101=505B，505+105>560，被预算推迟且保持 ONLINE
     assert(!mcp2518fd_transmit(&frame, 15) && mcp2518fd_ready());
-    for (unsigned k = 0; k < 7U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+    for (unsigned k = 0; k < 5U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+    for (int round = 0; round < 2; ++round) {
+      t += 1U;
+      mcp2518fd_drain(&ring, t);
+      assert(can_rx_ring_pending(&ring) == 5U);
+      for (unsigned k = 0; k < 5U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+    }
     t += 1U;
     mcp2518fd_drain(&ring, t);
-    assert(can_rx_ring_pending(&ring) == 7U && rx_pending == 2U);
-    for (unsigned k = 0; k < 7U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
-    t += 1U;
-    mcp2518fd_drain(&ring, t);
-    assert(can_rx_ring_pending(&ring) == 2U && rx_pending == 0U);
-    for (unsigned k = 0; k < 2U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+    assert(can_rx_ring_pending(&ring) == 1U && rx_pending == 0U);
+    assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
     assert(mcp2518fd_transmit(&frame, 15));
 
     // (b) 400us SPI 超时重试惩罚：CON 巡检触发单次 fail_spi_once 后，同拍禁止继续发 64B TX，下拍恢复。
@@ -728,21 +766,20 @@ int main(void) {
     mcp2518fd_drain(&ring, t);
     assert(mcp2518fd_transmit(&frame, 15));
 
-    // (c) 满载拍中途超时门控：已收 6 帧 64B RX（~588B）后，第 7 帧遇 SPI 超时不执行同拍第二次 400us 重试，
-    //     先保持 ONLINE 退避到下拍；若下拍继续超时则升级 IO_FAULT。
+    // (c) 满载拍中途超时门控：已收 2 帧 64B RX（202B）后，再发 64B TX 遇写超时：202+13+77+450=742 > 620，
+    //     不执行同拍第二次 400us 重试，保持 ONLINE 退避到下拍。
     unsigned base2 = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
-    for (unsigned k = 0; k < 6U; ++k) {
+    for (unsigned k = 0; k < 2U; ++k) {
       unsigned slot_addr = 0x400U + (SIM_TX_SLOTS + ((base2 + k) % SIM_RX_SLOTS)) * 72U;
       put32(slot_addr, 0x360U + k);
       put32(slot_addr + 4U, 0xcfU);
     }
-    rx_pending = 6U;
+    rx_pending = 2U;
     chip[0x6c] = 1U;
     ++t;
     mcp2518fd_drain(&ring, t);
-    assert(can_rx_ring_pending(&ring) == 6U);
-    for (unsigned k = 0; k < 6U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
-    // 此时本拍已用 ~588B，再发 1 帧 64B 并触发写入超时：588+13+74+750 > 950，不得同拍重试第 2 次
+    assert(can_rx_ring_pending(&ring) == 2U);
+    for (unsigned k = 0; k < 2U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
     const unsigned spi_before_timeout = spi_transfers;
     fail_spi_write_once = true;
     assert(!mcp2518fd_transmit(&frame, 15));
@@ -825,5 +862,88 @@ int main(void) {
     t += 250U; mcp2518fd_drain(&ring, t);
     t += 250U; mcp2518fd_drain(&ring, t);
     assert(!mcp2518fd_ready() && mcp2518fd_tx_flush_count() == flushes_before_poff + 1U);
+  }
+
+  // 24) WRITE_CRC 被芯片拒绝（如 FILTER_MASK 写丢）时，configure() 回读校验拦截上线；重试后正常恢复。
+  {
+    ext_power_mv = 24000U;
+    drop_write_crc_addr = 0x1f4; // FILTER_MASK
+    assert(!mcp2518fd_init() && !mcp2518fd_ready());
+    assert(mcp2518fd_init() && mcp2518fd_ready());
+  }
+
+  // 25) 连续 2 次瞬态 READ_CRC 错可在第 3 次重读自愈，不误触发 IO_FAULT / tx_flush。
+  {
+    const uint32_t flushes_before = mcp2518fd_tx_flush_count();
+    corrupt_read_count = 2U;
+    t += 500U;
+    mcp2518fd_drain(&ring, t);
+    assert(mcp2518fd_ready() && mcp2518fd_tx_flush_count() == flushes_before);
+  }
+
+  // 26) 重初始化首轮失败（例如回读/配置遇瞬态错误）时，第 2 轮仍走 20ms 短退避，总断联 <=100ms（不触发电机离线）。
+  {
+    unplug_on_ram_write = true;
+    assert(!mcp2518fd_transmit(&frame, 15) && !mcp2518fd_ready());
+    unplug_on_ram_write = false;
+    connected = true;
+    drop_write_crc_addr = 0x1f4; // 首轮 reinit 的 configure() 失败一次
+    const uint32_t recover_start = t;
+    for (int i = 0; i < 100 && !mcp2518fd_ready(); ++i) {
+      ++t;
+      mcp2518fd_drain(&ring, t);
+    }
+    assert(mcp2518fd_ready() && (t - recover_start) <= 100U);
+  }
+
+  // 27) 15MHz 500Hz 控制边界拍收紧预算（RX 140B / 整拍 460B）+ 空闲拍（RX 480B / 整拍 560B）：
+  //     真实右臂 Bus 3（2×64B 0x210 + 2×8B VAXOR = 308B TX 与 9×12B = 396B RX）在边界拍即使已积压 9 帧 RX，
+  //     也限流 3 帧 RX(132B) 并在同拍发完全部 4 帧 TX(308B，共 440B <= 460B)；下一空闲拍一次清完剩余 6 帧 RX；
+  //     RTR 洪峰同样受 140B 硬上限约束（最多 3 帧 RTR=132B）且同拍仍发完 4 帧 TX。
+  {
+    can_tx_frame_t tx64 = {.can_id = 0x210U, .is_fd = true, .is_brs = true, .size = 64U};
+    can_tx_frame_t tx8 = {.can_id = 0x120U, .is_fd = true, .is_brs = true, .size = 8U};
+    unsigned base = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
+    for (unsigned k = 0; k < 9U; ++k) {
+      unsigned slot_addr = 0x400U + (SIM_TX_SLOTS + ((base + k) % SIM_RX_SLOTS)) * 72U;
+      put32(slot_addr, 0x315U + k);
+      put32(slot_addr + 4U, 0xc9U);
+    }
+    rx_pending = 9U;
+    chip[0x6c] = 1U;
+    ++t;
+    mcp2518fd_drain_budget(&ring, t, 140U, 460U);
+    assert(can_rx_ring_pending(&ring) == 3U && rx_pending == 6U);
+    assert(mcp2518fd_transmit(&tx64, 15));
+    assert(mcp2518fd_transmit(&tx64, 15));
+    assert(mcp2518fd_transmit(&tx8, 8));
+    assert(mcp2518fd_transmit(&tx8, 8));
+    assert(!mcp2518fd_transmit(&tx8, 8) && mcp2518fd_ready()); // 440+49 > 460
+    for (unsigned k = 0; k < 3U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+    // 下一空闲拍清完剩余 6 帧
+    ++t;
+    mcp2518fd_drain(&ring, t);
+    assert(can_rx_ring_pending(&ring) == 6U && rx_pending == 0U);
+    for (unsigned k = 0; k < 6U; ++k) assert(can_rx_ring_pop(&ring, &received, 1) == 1U);
+
+    // 边界拍 RTR 洪峰受 140B 硬上限约束（最多消费 3 帧 RTR=132B），余 328B 仍可同拍发完 4 帧 TX(308B)
+    base = (fifo_ua(0x70) - SIM_TX_SLOTS * 72U) / 72U;
+    for (unsigned k = 0; k < 6U; ++k) {
+      unsigned slot_addr = 0x400U + (SIM_TX_SLOTS + ((base + k) % SIM_RX_SLOTS)) * 72U;
+      put32(slot_addr, 0x330U + k);
+      put32(slot_addr + 4U, 0x28U); // RTR
+    }
+    rx_pending = 6U;
+    chip[0x6c] = 1U;
+    ++t;
+    mcp2518fd_drain_budget(&ring, t, 140U, 460U);
+    assert(rx_pending == 3U && can_rx_ring_pending(&ring) == 0U);
+    assert(mcp2518fd_transmit(&tx64, 15));
+    assert(mcp2518fd_transmit(&tx64, 15));
+    assert(mcp2518fd_transmit(&tx8, 8));
+    assert(mcp2518fd_transmit(&tx8, 8));
+    ++t;
+    mcp2518fd_drain(&ring, t);
+    assert(rx_pending == 0U);
   }
 }

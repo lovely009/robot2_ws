@@ -15,7 +15,7 @@ from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Duration, Time
 from firmware_msgs.msg import (
     MotorMotionStateArray, MotorMotionStateTarget, MotorPolicyTarget,
-    MotorSystemState, NeckServoState,
+    MotorSystemState,
 )
 from firmware_msgs.srv import SubmitPolicy
 from control_msgs.action import FollowJointTrajectory
@@ -49,13 +49,14 @@ from .transmission_bridge import (
 
 
 from .control_mode_mixin import _ControlModeMixin, _default_spring_cap
+from .self_collision_pusher import DEFAULT_L1_MARGIN_M
 from .trajectory_assembly import Run, TrajectoryAssembly, TrajectoryStateSnapshot
 from .trajectory_planner import (
     ACTION, ASSEMBLY_TIMEOUT, CERB_KP_MAX, CHANNELS, COMPLIANCE_BULGE_RAD,
     DYNAMIC_LIMIT_EPS, DYNAMIC_STATUS_PERIOD, FRESH_NS, GRAVITY_KD_SCALE,
     HOLD_COMPLIANCE_RAD, POLICY_RETRY_DELAY_S, POLICY_RETRY_MAX,
     RELEASE_HOLD_FRAME_ID, RPC_TIMEOUT, TRAJECTORY_MAX_POINTS,
-    VAXOR_KP_MAX, VAXOR_KP_TO_WIRE, WorkbenchModel,
+    UNCONTROLLED_CACHE_TOL_RAD, VAXOR_KP_MAX, VAXOR_KP_TO_WIRE, WorkbenchModel,
     _bounds_close, fresh, stamp_ns,
 )
 
@@ -73,23 +74,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
         publish_states = self.declare_parameter('publish_joint_states', True, immutable).value
         self._publish_states = bool(publish_states)
         self.mapping = WorkbenchModel(self.config_file, self.urdf_file)
+        self._own_joint_names = frozenset(self.mapping.joint_names)
         self._full_model = None
         self._full_can_id_to_actuator: dict[int, str] = {}
-        self._full_neck_idx_to_actuator: dict[int, str] = {}
         if self.full_config_file and Path(self.full_config_file).is_file():
             try:
                 full_m = Model.load(self.full_config_file)
                 if not set(full_m.joint_names).issubset(self.mapping.joint_names):
-                    raw_full = yaml.safe_load(Path(self.full_config_file).read_text(encoding='utf-8')) or {}
-                    motors_cfg = (raw_full.get('motor_hardware') or {}).get('motors') or {}
-                    for act_name, spec in motors_cfg.items():
-                        if not isinstance(spec, dict) or act_name not in full_m.actuator_ids:
-                            continue
-                        nsid = spec.get('neck_servo_id')
-                        if nsid not in (None, ''):
-                            self._full_neck_idx_to_actuator[int(nsid) - 1] = act_name
-                        else:
-                            self._full_can_id_to_actuator[int(full_m.actuator_ids[act_name])] = act_name
+                    for act_name, mid in full_m.actuator_ids.items():
+                        self._full_can_id_to_actuator[int(mid)] = act_name
                     self._full_model = full_m
             except Exception as exc:
                 self.get_logger().warning(f'加载完整模型配置用于子集全身状态失败: {exc}')
@@ -116,12 +109,9 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._stop_policy_id = 0
         self._feedback = None
         self._feedback_received = 0.
-        self._ext_joint_states = None
-        self._ext_joint_states_received = 0.
+        self._ext_joint_positions: dict[str, tuple[float, int, float]] = {}
         self._ext_motion = None
         self._ext_motion_received = 0.
-        self._ext_neck = None
-        self._ext_neck_received = 0.
         self._pending_follow = None
         self._follow_targets = {}
         self._follow_commanded = set()
@@ -141,8 +131,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._enable_hold = False
         self._pending_enable_hold = False
         self._policy_mode = 'default'
+        self._policy_spring_limited = False
+        self._policy_sync_seq = 0
+        self._gravity_policy_sync_epoch = None
+        self._last_stop_reason = ''
+        self._last_stop_explicit = False
         self._mode, self._reason, self._reject, self._clamp_notice = 'stopped', '等待新目标', '', ''
         self._gravity_enabled = self._effort_gain = None
+        self._collision_enabled = None
+        self._collision_configured = None
         self._joint_effort_gains = {}
         self._locked_joints = []
         self._return_mode = {
@@ -183,21 +180,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self.create_subscription(
             JointState, '/host_control/joint_states', self._on_feedback,
             qos_profile_sensor_data, callback_group=self._feedback_group)
-        if not self._publish_states:
-            # In simulation / workbench HIL, MuJoCo or Gazebo publishes full-body /joint_states.
+        # 始终监听 /joint_states 以吸收独立子系统（如 neck_controller）或仿真发布的外部关节姿态，供自碰撞单向避让。
+        self.create_subscription(
+            JointState, '/joint_states', self._on_external_joint_states,
+            qos_profile_sensor_data, callback_group=self._feedback_group)
+        if self._full_model is not None and self._full_can_id_to_actuator:
+            # Under real-hardware motor_ids subsets, decode online uncontrolled CAN motors from bus feedback.
             self.create_subscription(
-                JointState, '/joint_states', self._on_external_joint_states,
+                MotorMotionStateArray, '/motor/motion', self._on_external_motion,
                 qos_profile_sensor_data, callback_group=self._feedback_group)
-        if self._full_model is not None:
-            # Under real-hardware motor_ids subsets, decode online uncontrolled motors/neck from bus feedback.
-            if self._full_can_id_to_actuator:
-                self.create_subscription(
-                    MotorMotionStateArray, '/motor/motion', self._on_external_motion,
-                    qos_profile_sensor_data, callback_group=self._feedback_group)
-            if self._full_neck_idx_to_actuator:
-                self.create_subscription(
-                    NeckServoState, '/neck/state', self._on_external_neck,
-                    qos_profile_sensor_data, callback_group=self._feedback_group)
         self.create_subscription(
             MotorSystemState, '/motor/state', self._locked(self._on_motor_state),
             qos_profile_sensor_data)
@@ -307,24 +298,22 @@ class WorkbenchControl(_ControlModeMixin, Node):
         return invoke
 
     def _collect_external_full_positions(self, now_ns):
-        """Assemble fresh uncontrolled joint positions from HIL /joint_states or real-HW /motor/motion + /neck/state."""
+        """Assemble fresh uncontrolled joint positions from /joint_states (incl. independent neck) or subset /motor/motion."""
         ext_pos: dict[str, float] = {}
         now_mono = time.monotonic()
         max_age_s = FRESH_NS / 10**9
         with self._feedback_lock:
-            ext_js, ext_js_rx = self._ext_joint_states, self._ext_joint_states_received
+            ext_joint_entries = dict(self._ext_joint_positions)
             ext_mot, ext_mot_rx = self._ext_motion, self._ext_motion_received
-            ext_neck, ext_neck_rx = self._ext_neck, self._ext_neck_received
 
-        if ext_js is not None and now_mono - ext_js_rx <= max_age_s:
+        for name, (pos, st_ns, rx_mono) in ext_joint_entries.items():
+            if now_mono - rx_mono > max_age_s:
+                continue
             try:
-                fresh(stamp_ns(ext_js.header.stamp), now_ns)
+                fresh(st_ns, now_ns)
             except ValueError:
-                ext_js = None
-            if ext_js is not None and len(ext_js.name) == len(ext_js.position):
-                for name, p in zip(ext_js.name, ext_js.position):
-                    if math.isfinite(p):
-                        ext_pos[name] = float(p)
+                continue
+            ext_pos[name] = pos
 
         if self._full_model is not None:
             act_axes: dict[str, Axis] = {}
@@ -353,25 +342,6 @@ class WorkbenchControl(_ControlModeMixin, Node):
                         if age_ms == 0xFFFFFFFF or mot_transport_ns + age_ms * 1_000_000 > FRESH_NS:
                             continue
                         act_axes[act] = Axis(float(st.position), float(st.velocity), float(st.effort))
-            if ext_neck is not None and now_mono - ext_neck_rx <= max_age_s:
-                try:
-                    fresh(stamp_ns(ext_neck.header.stamp), now_ns)
-                except ValueError:
-                    ext_neck = None
-                if ext_neck is not None:
-                    neck_transport_ns = max(
-                        0,
-                        now_ns - stamp_ns(ext_neck.header.stamp),
-                        int((now_mono - ext_neck_rx) * 1e9),
-                    )
-                    raw_per_rad = 4096.0 / (2.0 * math.pi)
-                    for idx, act in self._full_neck_idx_to_actuator.items():
-                        if 0 <= idx < 8 and ((int(ext_neck.position_valid_mask) >> idx) & 1):
-                            age_ms = int(ext_neck.position_age_ms[idx])
-                            if age_ms <= 300 and neck_transport_ns + age_ms * 1_000_000 <= FRESH_NS:
-                                pos_rad = (float(ext_neck.position_raw[idx]) - 2048.0) / raw_per_rad
-                                if math.isfinite(pos_rad):
-                                    act_axes[act] = Axis(pos_rad, 0.0, 0.0)
             if act_axes:
                 complete_groups = [
                     g for g in self._full_model.groups
@@ -415,24 +385,36 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._joint_pub.publish(message)
 
     def _on_external_joint_states(self, message):
+        if len(message.name) != len(message.position) or not message.name:
+            return
+        own = getattr(self, '_own_joint_names', None)
+        if own is None:
+            own = frozenset(self.mapping.joint_names)
+        if own.issuperset(message.name):
+            return
         now = time.monotonic()
+        st_ns = stamp_ns(message.header.stamp)
+        updates = {}
+        for name, pos in zip(message.name, message.position):
+            if name not in own and math.isfinite(pos):
+                updates[name] = (float(pos), st_ns, now)
+        if not updates:
+            return
         with self._feedback_lock:
-            self._ext_joint_states, self._ext_joint_states_received = message, now
+            self._ext_joint_positions.update(updates)
 
     def _on_external_motion(self, message):
         now = time.monotonic()
         with self._feedback_lock:
             self._ext_motion, self._ext_motion_received = message, now
 
-    def _on_external_neck(self, message):
-        now = time.monotonic()
-        with self._feedback_lock:
-            self._ext_neck, self._ext_neck_received = message, now
-
     def _on_motor_state(self, message):
         had_enabled = bool(self._policy_enabled_ids)
         seen_motor_state = self._motor_state_received > 0.0
-        configured_ids = set(self.mapping.ids.values())
+        configured_ids = getattr(self, '_configured_motor_ids', None)
+        if configured_ids is None:
+            configured_ids = frozenset(self.mapping.ids.values())
+            self._configured_motor_ids = configured_ids
         enabled_ids = {
             int(s.motor_id) for s in message.motors
             if int(s.motor_id) in configured_ids
@@ -450,13 +432,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._pending_enable_hold = False
             self._enable_hold = False
             self._policy_mode = 'default'
+            self._policy_spring_limited = False
+            self._gravity_policy_sync_epoch = None
             self._clear_return_mode_state()
             if self._gravity_enabled is True:
                 self._turn_off_gravity_param()
             if self._mode in ('gravity', 'follow', 'trajectory', 'return') and not self._stopping:
                 self._stop('电机已失能', broadcast=False)
             self._publish_status(only_if_changed=True)
-        else:
+        elif self._policy_enabled_ids or self._mode != 'stopped':
             self._try_enter_idle_mode()
 
     def _on_client_count(self, message):
@@ -566,6 +550,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
         if not message.joint_names and not message.points:
             if message.header.frame_id == RELEASE_HOLD_FRAME_ID:
                 self._release_hold('已释放保持')
+            elif message.header.frame_id.startswith('workbench-trajectory-cancel/'):
+                tail = message.header.frame_id.removeprefix('workbench-trajectory-cancel/')
+                if tail.isdigit():
+                    cancel_tid = int(tail)
+                    if any(
+                        run.state.trajectory_id == cancel_tid and run.epoch == self._epoch
+                        for run in self._runs
+                    ):
+                        self._cancel()
             else:
                 self._cancel()
             return
@@ -600,7 +593,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
         def build(measured, _now, *, dry_run=False):
             nonlocal cached, cached_notice, uncommanded_names
             if cached is not None:
-                output, first_point_values, first_point_accel, first_dt_s, cached_full_pose = cached
+                output, first_point_values, first_point_accel, first_dt_s, cached_col_cert = cached
                 cache_ok = set(measured) == set(self.mapping.joint_names)
                 if cache_ok:
                     for name in self.mapping.joint_names:
@@ -615,24 +608,58 @@ class WorkbenchControl(_ControlModeMixin, Node):
                             cache_ok = False
                             break
                 if cache_ok and self.mapping.collision_pusher is not None:
-                    # If any uncontrolled active-pair joint changed during controller switching,
-                    # invalidate cache so joint_trajectory() re-verifies ALL segments against live posture.
-                    controlled_set = set(self.mapping.joint_names)
-                    cur_full = self.mapping._last_measured_full
-                    for name in self.mapping.collision_pusher.active_pair_joints:
-                        if name in controlled_set:
-                            continue
-                        prev_v = cached_full_pose.get(name)
-                        cur_v = cur_full.get(name)
-                        if prev_v is None and cur_v is None:
-                            continue
-                        if (
-                            prev_v is None or cur_v is None
-                            or not math.isfinite(prev_v) or not math.isfinite(cur_v)
-                            or abs(cur_v - prev_v) > 1e-6
-                        ):
+                    # Lipschitz-bounded cache reuse for interior segments (1..N-1);
+                    # segment 0 is ALWAYS re-verified by _interval() below.
+                    if not isinstance(cached_col_cert, dict):
+                        cache_ok = False
+                    else:
+                        pusher = self.mapping.collision_pusher
+                        controlled_set = set(self.mapping.joint_names)
+                        cur_full = {
+                            **self.mapping._last_measured_full,
+                            **{n: float(measured[n].position) for n in self.mapping.joint_names},
+                        }
+                        cur_view_key = pusher.resolve_active_view_key(cur_full, adaptive_subset=True)
+                        if cur_view_key != cached_col_cert.get('view_key'):
                             cache_ok = False
-                            break
+                        else:
+                            # If live start entered the 1cm buffer, invalidate cache so joint_trajectory()
+                            # stretches segment 0 via RECOVERY_MAX_VEL_RAD_S.
+                            d_live_start = pusher.min_distance(
+                                cur_full, require_full_state=True, adaptive_subset=True,
+                            )
+                            if not math.isfinite(d_live_start) or d_live_start < DEFAULT_L1_MARGIN_M - 3e-4:
+                                cache_ok = False
+                        if cache_ok:
+                            cached_pose = cached_col_cert.get('full_pose') or {}
+                            lever_radius = cached_col_cert.get('lever_radius') or {}
+                            lipschitz_loss = 0.0
+                            for name in cur_view_key:
+                                if name in controlled_set:
+                                    continue
+                                prev_v = cached_pose.get(name)
+                                cur_v = cur_full.get(name)
+                                if (
+                                    prev_v is None or cur_v is None
+                                    or not math.isfinite(prev_v) or not math.isfinite(cur_v)
+                                ):
+                                    cache_ok = False
+                                    break
+                                dq = abs(cur_v - prev_v)
+                                if dq > UNCONTROLLED_CACHE_TOL_RAD:
+                                    cache_ok = False
+                                    break
+                                r_j = lever_radius.get(name)
+                                if r_j is None or not math.isfinite(r_j) or r_j < 0.0:
+                                    cache_ok = False
+                                    break
+                                lipschitz_loss += float(r_j) * dq
+                            if cache_ok:
+                                interior_worst_d = float(cached_col_cert.get('interior_worst_d', -math.inf))
+                                if math.isfinite(interior_worst_d) and (
+                                    interior_worst_d - lipschitz_loss < DEFAULT_L1_MARGIN_M - 3e-4
+                                ):
+                                    cache_ok = False
                 if cache_ok:
                     self.mapping._interval(
                         measured, first_point_values, first_dt_s, linear=False,
@@ -662,8 +689,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 first_dt_s = stamp_ns(pt0.time_from_start) / 10**9
                 uncommanded_names = tuple(
                     name for name in self.mapping.joint_names if name not in commanded_names)
-                cached_full_pose = dict(self.mapping._last_measured_full)
-                cached = (output, first_point_values, first_point_accel, first_dt_s, cached_full_pose)
+                cached_col_cert = getattr(self.mapping, 'last_trajectory_collision_cert', None)
+                cached = (output, first_point_values, first_point_accel, first_dt_s, cached_col_cert)
             return output
 
         self._pending_enable_hold = False
@@ -679,8 +706,9 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._clamp_notice = notice
             if self._clamp_notice:
                 self.get_logger().info(f'控制输入已钳位: {self._clamp_notice}')
-            if state:
+            if state and result.points:
                 state.total_ms = stamp_ns(result.points[-1].time_from_start) // 10**6
+                state.first_point_ms = stamp_ns(result.points[0].time_from_start) // 10**6
             if not self._list.service_is_ready() or not self._switch.service_is_ready():
                 raise RuntimeError('controller manager 服务不可达')
             if mode == 'trajectory' and not self._action.server_is_ready():
@@ -786,6 +814,9 @@ class WorkbenchControl(_ControlModeMixin, Node):
         else:
             if not self._action.server_is_ready():
                 raise ValueError('JTC action 服务不可达')
+            if run is not None and output.points:
+                run.state.total_ms = stamp_ns(output.points[-1].time_from_start) // 10**6
+                run.state.first_point_ms = stamp_ns(output.points[0].time_from_start) // 10**6
             run.submitted = True
             goal = FollowJointTrajectory.Goal(trajectory=output)
             if run.raw_linear:
@@ -1092,10 +1123,12 @@ class WorkbenchControl(_ControlModeMixin, Node):
     def _stop(self, reason, reject='', *, broadcast=True):
         self.get_logger().warning(f'停止控制: reason={reason} reject={reject} broadcast={broadcast}')
         self._pending_enable_hold = False
+        self._gravity_policy_sync_epoch = None
         self._clear_follow()
         self._clear_return_mode_state()
-        if self._policy_mode != 'default':
+        if self._policy_mode != 'default' or self._policy_spring_limited:
             self._policy_mode = 'unknown' if self._policy_enabled_ids else 'default'
+            self._policy_spring_limited = None if self._policy_enabled_ids else False
         if self._gravity_enabled is True:
             self._turn_off_gravity_param()
         self._input_floor_ns = self.get_clock().now().nanoseconds + 50_000_000
@@ -1103,10 +1136,9 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._stop_deadline = time.monotonic() + RPC_TIMEOUT
         self._stop_confirmed = False
         self._epoch += 1
-        if broadcast:
-            self._internal_stop_emitted = True
-            self._stop_pub.publish(Empty())
         self._stop_policy_id = self._epoch % 0xFFFFFFFF or 1
+        self._last_stop_explicit = bool(not broadcast and not reject and str(reason) == '显式停止')
+        self._last_stop_reason = '' if self._last_stop_explicit else str(reject or reason or '')
         self._busy = self._stopping = True
         self._mode, self._reason, self._reject, self._clamp_notice = 'stopping', reason, reject, ''
         for run in list(self._runs):
@@ -1116,6 +1148,9 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._finish(run, False, reason)
         self._request_stop()
         self._publish_status()
+        if broadcast:
+            self._internal_stop_emitted = True
+            self._stop_pub.publish(Empty())
 
     def _request_stop(self):
         if not self._stopping:
@@ -1252,27 +1287,37 @@ class WorkbenchControl(_ControlModeMixin, Node):
             joint_names = list(self.mapping.joint_names)
             param_names = ['enabled', 'effort_gain', 'locked_joints'] + [
                 f'joint_effort_gains.{j}' for j in joint_names
-            ]
+            ] + ['collision_enabled', 'collision_urdf_file']
             self._params_future = self._params.call_async(GetParameters.Request(names=param_names))
             def parameters(response):
                 prev_gravity = self._gravity_enabled
                 self._gravity_enabled = self._effort_gain = None
-                if len(response.values) >= 2:
-                    enabled, gain = response.values[0], response.values[1]
-                    if enabled.type == ParameterType.PARAMETER_BOOL:
-                        self._gravity_enabled = enabled.bool_value
-                    if gain.type == ParameterType.PARAMETER_DOUBLE and math.isfinite(gain.double_value):
-                        self._effort_gain = gain.double_value
-                if len(response.values) == 3 + len(joint_names):
-                    locked_val = response.values[2]
-                    if locked_val.type == ParameterType.PARAMETER_STRING_ARRAY:
-                        self._locked_joints = list(locked_val.string_array_value)
-                    overrides = {}
-                    for idx, jname in enumerate(joint_names):
-                        val = response.values[3 + idx]
+                self._collision_enabled = None
+                self._collision_configured = None
+                overrides = {}
+                saw_joint_gains = False
+                for pname, val in zip(param_names, response.values):
+                    if pname == 'enabled':
+                        if val.type == ParameterType.PARAMETER_BOOL:
+                            self._gravity_enabled = val.bool_value
+                    elif pname == 'effort_gain':
+                        if val.type == ParameterType.PARAMETER_DOUBLE and math.isfinite(val.double_value):
+                            self._effort_gain = val.double_value
+                    elif pname == 'locked_joints':
+                        if val.type == ParameterType.PARAMETER_STRING_ARRAY:
+                            self._locked_joints = list(val.string_array_value)
+                    elif pname.startswith('joint_effort_gains.'):
+                        saw_joint_gains = True
                         if (val.type == ParameterType.PARAMETER_DOUBLE
                                 and math.isfinite(val.double_value) and val.double_value >= 0.0):
-                            overrides[jname] = val.double_value
+                            overrides[pname[len('joint_effort_gains.'):]] = val.double_value
+                    elif pname == 'collision_enabled':
+                        if val.type == ParameterType.PARAMETER_BOOL:
+                            self._collision_enabled = val.bool_value
+                    elif pname == 'collision_urdf_file':
+                        if val.type == ParameterType.PARAMETER_STRING:
+                            self._collision_configured = bool(val.string_value)
+                if saw_joint_gains:
                     self._joint_effort_gains = overrides
                 if prev_gravity is not True and self._gravity_enabled is True:
                     self._reject = ''
@@ -1283,6 +1328,33 @@ class WorkbenchControl(_ControlModeMixin, Node):
                         self._release_hold('已关闭重力补偿')
                     else:
                         self._try_enter_idle_mode()
+                        want_spring = self._gravity_enabled is True
+                        cur_spring = getattr(self, '_policy_spring_limited', False)
+                        # Only sync spring cap while an active motion controller is running;
+                        # never send enabled=True policy requests from 'stopped' after an E-stop.
+                        need_spring_sync = (
+                            self._mode in ('follow', 'trajectory') and cur_spring != want_spring
+                        )
+                        sync_epoch = getattr(self, '_epoch', 0)
+                        if (
+                            not self._busy
+                            and not self._stopping
+                            and getattr(self, '_policy_enabled_ids', None)
+                            and getattr(self, '_motor_session_id', 0) > 0
+                            and self._gravity_enabled is not None
+                            and need_spring_sync
+                            and getattr(self, '_gravity_policy_sync_epoch', None) != sync_epoch
+                        ):
+                            self._gravity_policy_sync_epoch = sync_epoch
+                            def _done_sync(expected_epoch=sync_epoch):
+                                if getattr(self, '_gravity_policy_sync_epoch', None) == expected_epoch:
+                                    self._gravity_policy_sync_epoch = None
+                            def _err_sync(err, expected_epoch=sync_epoch):
+                                if getattr(self, '_gravity_policy_sync_epoch', None) == expected_epoch:
+                                    self._gravity_policy_sync_epoch = None
+                                self.get_logger().warning(f'同步重力弹簧限力策略失败: {err}')
+                            self._switch_policy_gains(
+                                'default', sync_epoch, _done_sync, on_error=_err_sync)
             self._watch(self._params_future, None, '读取重力配置', parameters,
                         on_error=lambda _: self._unknown_parameters())
         elif not self._params.service_is_ready():
@@ -1337,6 +1409,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
 
     def _unknown_parameters(self):
         self._gravity_enabled = self._effort_gain = None
+        self._collision_enabled = None
+        self._collision_configured = None
         self._joint_effort_gains = {}
         self._locked_joints = []
 
@@ -1347,6 +1421,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
             completed=state.completed,
             elapsed_ms=state.elapsed_ms,
             total_ms=state.total_ms,
+            first_point_ms=state.first_point_ms,
         )
 
     def _dynamic_limits_changed(self, limits):
@@ -1404,6 +1479,12 @@ class WorkbenchControl(_ControlModeMixin, Node):
             clamp_notice=getattr(self, '_clamp_notice', ''),
             output_topic='/motor/command', trajectory_output_topic=ACTION,
             gravity_enabled=self._gravity_enabled, effort_gain=self._effort_gain,
+            collision_enabled=getattr(self, '_collision_enabled', None),
+            collision_available=(
+                bool(self._collision_configured)
+                if getattr(self, '_collision_configured', None) is not None
+                else (getattr(self.mapping, 'collision_pusher', None) is not None)
+            ),
             joint_effort_gains=dict(getattr(self, '_joint_effort_gains', {})),
             locked_joints=list(getattr(self, '_locked_joints', ())),
             return_mode=return_summary,
@@ -1420,8 +1501,12 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 completed=traj.completed,
                 elapsed_ms=traj.elapsed_ms,
                 total_ms=traj.total_ms,
+                first_point_ms=traj.first_point_ms,
             ),
+            policy_sync_seq=getattr(self, '_policy_sync_seq', 0),
             stop_policy_request_id=self._stop_policy_id,
+            stop_reason=getattr(self, '_last_stop_reason', ''),
+            stop_explicit=bool(getattr(self, '_last_stop_explicit', False)),
             safety_note=('已请求主机停止；MCU 撤权由桥接层确认，恢复运动前需显式重新使能'
                          if self._stop_policy_id else ''))
         status_json = json.dumps(status, ensure_ascii=False)

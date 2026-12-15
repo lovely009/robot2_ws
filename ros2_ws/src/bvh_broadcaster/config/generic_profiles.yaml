@@ -1,5 +1,5 @@
 profiles:
-- urdf_sha256: b3f498f211d58188207d6ac3ab9c78033431d2050cd766aebfade8fb3ae23b97
+- urdf_sha256: 8d17fd523dbc8f1ecc8188fc01950cc4825ffd17ade6a4f037c6f2435456bce6
   source_root: Spine3
   source_to_robot: &id001
   - - 1
@@ -29,7 +29,7 @@ profiles:
     left_ankle_roll: LeftFoot
     neck_head_link: Head
   assembly: robot2 (robot2.urdf / standing)
-- urdf_sha256: 934dc301d3e9a4e847a0a65c0d01e3867699a399324c604865af44d8e4c89b3b
+- urdf_sha256: 36e2d395bd50db225862748ddb025f26ada5358faf4443093f043757d7712e80
   source_root: Spine3
   source_to_robot: *id001
   targets: *id003

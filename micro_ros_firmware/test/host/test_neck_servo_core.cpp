@@ -17,10 +17,16 @@ struct FakeBus {
   uint32_t now = 0U;
   FakeServo servos[NECK_SERVO_AXES]{};
   bool drop_next_tx = false;
+  uint8_t timeout_id = 0U;
+  uint32_t timeout_skip = 0U;
+  uint32_t timeout_count = 0U;
 
   void reset_defaults() {
     now = 0U;
     drop_next_tx = false;
+    timeout_id = 0U;
+    timeout_skip = 0U;
+    timeout_count = 0U;
     for (uint8_t idx = 0U; idx < NECK_SERVO_AXES; ++idx) {
       FakeServo &s = servos[idx];
       std::memset(s.regs, 0, sizeof(s.regs));
@@ -105,6 +111,15 @@ static neck_bus_result_t fake_transfer(
 
   const uint8_t id = frame->data[2];
   const uint8_t inst = frame->data[4];
+  if (require_reply && bus->timeout_count > 0U &&
+      (bus->timeout_id == 0U || bus->timeout_id == id)) {
+    if (bus->timeout_skip > 0U) {
+      --bus->timeout_skip;
+    } else {
+      --bus->timeout_count;
+      return NECK_BUS_TIMEOUT;
+    }
+  }
   const uint8_t param_len = static_cast<uint8_t>(frame->data[3] - 2U);
   const uint8_t *params = &frame->data[5];
 
@@ -402,10 +417,108 @@ static void test_mid_enable_estop_callback_preempts() {
   }
 }
 
+static void test_dfu_torque_gate_unconnected_vs_detected() {
+  // 1) 未接颈部舵机：开机自检中保守拦截；自检结束（detected_mask == 0）后放行 DFU。
+  FakeBus empty_bus;
+  empty_bus.reset_defaults();
+  for (uint8_t i = 0U; i < NECK_SERVO_AXES; ++i) {
+    empty_bus.servos[i].online = false;
+  }
+  neck_servo_bus_ops_t empty_ops = make_bus_ops(empty_bus);
+  neck_servo_core_t empty_core{};
+  neck_servo_core_init(&empty_core, &empty_ops);
+  neck_servo_state_snapshot_t snap{};
+  neck_servo_core_copy_state(&empty_core, &snap);
+  assert(snap.startup_state == NECK_STARTUP_CHECKING);
+  assert(!neck_servo_snapshot_is_safe_for_dfu(&snap));
+
+  for (int i = 0; i < 400; ++i) {
+    empty_bus.now += 20U;
+    neck_servo_core_tick(&empty_core);
+    neck_servo_core_copy_state(&empty_core, &snap);
+    if (snap.startup_state != NECK_STARTUP_CHECKING) break;
+  }
+  assert(snap.startup_state == NECK_STARTUP_FAULT);
+  assert(snap.detected_mask == 0U && snap.enabled_mask == 0U);
+  assert(!neck_servo_snapshot_has_active_torque(&snap));
+  assert(neck_servo_snapshot_is_safe_for_dfu(&snap));
+  // 模拟断链急停在无舵机总线上全轴广播卸力无 ACK，使 torque_unknown_mask 置为 0xFF 后仍须放行 DFU。
+  neck_servo_core_request_estop(&empty_core);
+  empty_bus.now += 20U;
+  neck_servo_core_tick(&empty_core);
+  neck_servo_core_copy_state(&empty_core, &snap);
+  assert(snap.detected_mask == 0U && snap.torque_unknown_mask == 0xFFU);
+  assert(!neck_servo_snapshot_has_active_torque(&snap));
+  assert(neck_servo_snapshot_is_safe_for_dfu(&snap));
+
+  // 2) 已检测到舵机在线：已确认卸力时放行；使能或已检测轴丢失卸力确认时严格拦截。
+  neck_servo_state_snapshot_t detected_snap{};
+  detected_snap.startup_state = NECK_STARTUP_READY;
+  detected_snap.detected_mask = 0x03U;
+  detected_snap.enabled_mask = 0U;
+  detected_snap.torque_unknown_mask = 0xFCU; // 仅未接入的高位轴未知，已接入轴均已确认卸力
+  assert(!neck_servo_snapshot_has_active_torque(&detected_snap));
+  assert(neck_servo_snapshot_is_safe_for_dfu(&detected_snap));
+
+  detected_snap.torque_unknown_mask = 0x02U; // 已接入的轴 2 卸力未确认 -> 必须拦截
+  assert(neck_servo_snapshot_has_active_torque(&detected_snap));
+  assert(!neck_servo_snapshot_is_safe_for_dfu(&detected_snap));
+
+  detected_snap.torque_unknown_mask = 0U;
+  detected_snap.enabled_mask = 0x01U; // 轴 1 仍使能 -> 必须拦截
+  assert(neck_servo_snapshot_has_active_torque(&detected_snap));
+  assert(!neck_servo_snapshot_is_safe_for_dfu(&detected_snap));
+}
+
+static void test_enable_transient_timeout_retry_and_persistent_fault() {
+  FakeBus bus;
+  bus.reset_defaults();
+  const neck_servo_bus_ops_t ops = make_bus_ops(bus);
+
+  neck_servo_core_t core{};
+  neck_servo_core_init(&core, &ops);
+  boot_until_ready(core, bus);
+
+  // 1) 使能阶段 7 号舵机发生 1 次瞬态读超时：有限重试后须平稳完成 8 轴使能。
+  bus.timeout_id = 7U;
+  bus.timeout_skip = 6U; // 跳过前段 config 检查，落在写目标位后的校验/稳态采样阶段
+  bus.timeout_count = 1U;
+  neck_servo_service_req_t req{};
+  neck_servo_service_res_t res{};
+  req.op = NECK_OP_ENABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_OK);
+  assert(res.enabled_mask == 0xFFU);
+  assert(bus.timeout_count == 0U);
+
+  // 卸载后测试 2 次连续超时：仍须保守报错并全部卸力。
+  req = neck_servo_service_req_t{};
+  req.op = NECK_OP_DISABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_OK);
+  assert(res.enabled_mask == 0x00U);
+
+  bus.timeout_id = 7U;
+  bus.timeout_skip = 6U;
+  bus.timeout_count = 2U;
+  req = neck_servo_service_req_t{};
+  req.op = NECK_OP_ENABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_FAILED);
+  assert(res.enabled_mask == 0x00U);
+  assert(res.fault_axis == 7U);
+  assert(res.fault_code == NECK_FAULT_ENABLE_FAIL);
+}
+
 int main() {
   test_startup_enable_hold_motion_and_estop();
   test_jam_protection_and_clear_fault();
   test_offsets_and_calibration_modes();
   test_mid_enable_estop_callback_preempts();
+  test_dfu_torque_gate_unconnected_vs_detected();
+  test_enable_transient_timeout_retry_and_persistent_fault();
   return 0;
 }

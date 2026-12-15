@@ -12,8 +12,14 @@ enum {
   NORMAL = 0, INTERNAL_LOOPBACK = 2, CONFIG = 4,
   TX_SLOTS = MCP2518FD_TX_SLOTS, RX_SLOTS = 20, OBJECT_BYTES = 8 + 64,
   RX_FAST_OBJECT_BYTES = 8 + 12, RX_BUDGET = 16,
-  RX_SPI_BYTE_BUDGET = 680, TICK_SPI_BYTE_BUDGET = 850,
-  SPI_TIMEOUT_PENALTY_BYTES = 750, RETRY_SPI_BYTE_CEILING = 950,
+  // 单帧 12B RX 最小 SPI 开销：RX_STA/UA(13B) + 20B RAM(25B) + UINC(6B) = 44B。
+  RX_MIN_FRAME_SPI_BYTES = 44,
+  // 15 MHz SPI（0.533 us/B + 事务 CS/CRC 开销）单拍硬上限：
+  // 空闲拍 RX 480B（单拍清完 9 轴 12B=396B + 20B 状态/17B 诊断，耗时 ~380us） / 整拍 560B（~440us）；
+  // 500Hz 边界拍由上层收紧至 RX 140B / 整拍 460B，同拍可容纳 3 帧 RX(132B) + 右臂 4 帧 TX(308B)=440B(~360us)，
+  // 叠加优化后 37 轴 control_boundary 稳居 1ms 内，杜绝超拍与锁死。
+  RX_SPI_BYTE_BUDGET = 480, TICK_SPI_BYTE_BUDGET = 560,
+  SPI_TIMEOUT_PENALTY_BYTES = 750, RETRY_SPI_BYTE_CEILING = 880,
   FIFO_AVAILABLE = 1, TX_FIFO_EMPTY = 4, RX_OVERFLOW = 8,
   UINC = 1, TXREQ = 2, FRESET = 4,
   IDE = 0x10, RTR = 0x20, BRS = 0x40, FDF = 0x80,
@@ -74,6 +80,7 @@ static bool g_bus_off_counted_in_episode;
 static uint8_t g_spi_deferred_errors;
 static uint32_t g_last_drain_ms;
 static uint32_t g_tick_spi_bytes;
+static uint32_t g_tick_spi_budget = TICK_SPI_BYTE_BUDGET;
 static bool g_ext_power_on;
 static bool g_ext_power_sampled;
 static bool g_spi_ready;
@@ -140,18 +147,19 @@ static bool read_bytes(unsigned addr, uint8_t *out, unsigned n) {
   tx[1] = (uint8_t)addr;
   bool message_ram = addr >= RAM && addr < RAM + RAM_SIZE;
   tx[2] = message_ram ? n / 4U : n;
-  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+  for (unsigned attempt = 0; attempt < 3; ++attempt) {
     g_tick_spi_bytes += n + 5U;
     if (!can4_spi_transfer(tx, rx, n + 5, message_ram)) {
       ++g_can4_diag.spi_errors;
       g_tick_spi_bytes += SPI_TIMEOUT_PENALTY_BYTES;
       // 本拍若已消耗较多时间，不再同拍连续打第二次 400us 超时；跨拍仍失败再判 IO_FAULT。
       if (attempt == 0 && g_can4_diag.stage == ONLINE &&
-          g_tick_spi_bytes > RETRY_SPI_BYTE_CEILING) {
+          g_tick_spi_bytes >= RETRY_SPI_BYTE_CEILING) {
         if (++g_spi_deferred_errors < 2U) return false;
         g_spi_deferred_errors = 0U;
         return io_fault(addr);
       }
+      if (attempt >= 1U) break; // SPI 超时最多同拍重试 1 次（防叠加 800us+ 阻塞）
       continue;
     }
     memcpy(rx, tx, 3);
@@ -169,23 +177,32 @@ static bool read_bytes(unsigned addr, uint8_t *out, unsigned n) {
   return io_fault(addr);
 }
 
+// 写通道统一使用 WRITE_CRC（0xA0）：MOSI 发生位翻转时芯片拒绝落盘，防止静默污染过滤器或 TX RAM。
 static bool write_bytes(unsigned addr, const uint8_t *data, unsigned n) {
-  uint8_t tx[OBJECT_BYTES + 2], rx[sizeof(tx)];
-  tx[0] = 0x20 | (addr >> 8);
+  uint8_t tx[OBJECT_BYTES + 5], rx[sizeof(tx)];
+  const bool message_ram = addr >= RAM && addr < RAM + RAM_SIZE;
+  if (n == 0U || n > OBJECT_BYTES || (message_ram && (n & 3U) != 0U)) {
+    return false;
+  }
+  tx[0] = 0xa0U | (addr >> 8);
   tx[1] = (uint8_t)addr;
-  memcpy(tx + 2, data, n);
+  tx[2] = message_ram ? (uint8_t)(n / 4U) : (uint8_t)n;
+  memcpy(tx + 3, data, n);
+  const uint16_t crc = crc16(tx, n + 3U);
+  tx[n + 3U] = (uint8_t)(crc >> 8);
+  tx[n + 4U] = (uint8_t)crc;
   // UINC 推进硬件 FIFO 指针不可重放；其余消息 RAM 与控制寄存器写均幂等，允许拍预算内单次瞬态 SPI 重试。
   const unsigned attempts = (addr != (TX_CTRL + 1U) && addr != (RX_CTRL + 1U)) ? 2U : 1U;
   for (unsigned attempt = 0; attempt < attempts; ++attempt) {
-    g_tick_spi_bytes += n + 2U;
-    if (can4_spi_transfer(tx, rx, n + 2, false)) {
+    g_tick_spi_bytes += n + 5U;
+    if (can4_spi_transfer(tx, rx, n + 5U, false)) {
       g_spi_deferred_errors = 0U;
       return true;
     }
     ++g_can4_diag.spi_errors;
     g_tick_spi_bytes += SPI_TIMEOUT_PENALTY_BYTES;
     if (attempt == 0 && attempts > 1U && g_can4_diag.stage == ONLINE &&
-        g_tick_spi_bytes > RETRY_SPI_BYTE_CEILING) {
+        g_tick_spi_bytes >= RETRY_SPI_BYTE_CEILING) {
       if (++g_spi_deferred_errors < 2U) return false;
       g_spi_deferred_errors = 0U;
       return io_fault(addr);
@@ -231,16 +248,46 @@ static bool configure(void) {
   // 仲裁 40 tq (1+31+8)、数据 8 tq (1+5+2)，BRP=1；寄存器编码减一。
   // 使用自动 TDC，按微芯 40 MHz / 5 Mbps 参考配置选 TDCO=5。
   const uint32_t payload64 = 7UL << 29;
-  return write_word(CON, ((uint32_t)CONFIG << 24) | (1U << 16) | (1U << 5)) &&
-      write_word(NBTCFG, (30U << 16) | (7U << 8) | 7U) &&
-      write_word(DBTCFG, (4U << 16) | (1U << 8) | 1U) &&
-      write_word(TDC, (2U << 16) | (5U << 8)) &&
+  const uint32_t nbtcfg = (30U << 16) | (7U << 8) | 7U;
+  const uint32_t dbtcfg = (4U << 16) | (1U << 8) | 1U;
+  const uint32_t tdc = (2U << 16) | (5U << 8);
+  const uint32_t tx_ctrl = payload64 | ((TX_SLOTS - 1U) << 24) | (3U << 21) | 0x80U;
+  const uint32_t rx_ctrl = payload64 | ((RX_SLOTS - 1U) << 24) | RX_OVERFLOW | FIFO_AVAILABLE;
+  const uint32_t filter_obj = 0U;
+  const uint32_t filter_mask = 1UL << 30;
+  const uint8_t filter_ctrl = 0x82U;
+  const uint8_t int_enable = 2U;
+  if (!write_word(CON, ((uint32_t)CONFIG << 24) | (1U << 16) | (1U << 5)) ||
+      !write_word(NBTCFG, nbtcfg) ||
+      !write_word(DBTCFG, dbtcfg) ||
+      !write_word(TDC, tdc) ||
       // 禁用 TEF/TXQ。TXAT=11（无限重发，与 FDCAN1..3 一致），仅冲刷/离线会丢帧且计入 tx_flushes。
-      write_word(TX_CTRL, payload64 | ((TX_SLOTS - 1U) << 24) | (3U << 21) | 0x80U) &&
-      write_word(RX_CTRL, payload64 | ((RX_SLOTS - 1U) << 24) | RX_OVERFLOW | FIFO_AVAILABLE) &&
-      write_word(FILTER_OBJ, 0) && write_word(FILTER_MASK, 1UL << 30) &&
-      write_byte(FILTER_CTRL, 0x82) && // 匹配全部标准 ID → FIFO2
-      write_byte(INT_ENABLE, 2);       // RXIE → H1.9；不启用 TX 非满中断
+      !write_word(TX_CTRL, tx_ctrl) ||
+      !write_word(RX_CTRL, rx_ctrl) ||
+      !write_word(FILTER_OBJ, filter_obj) || !write_word(FILTER_MASK, filter_mask) ||
+      !write_byte(FILTER_CTRL, filter_ctrl) || // 匹配全部标准 ID → FIFO2
+      !write_byte(INT_ENABLE, int_enable)) {   // RXIE → H1.9；不启用 TX 非满中断
+    return false;
+  }
+  // 关键寄存器带 CRC 回读确认：杜绝 WRITE_CRC 被芯片拒绝后带着残留过滤器/波特率进入 ONLINE。
+  uint8_t timing[12], tx_rb[4], rx_rb[4], flt[8], flt_ctrl = 0U, ie_rb = 0U;
+  if (!read_bytes(NBTCFG, timing, sizeof(timing)) ||
+      !read_bytes(TX_CTRL, tx_rb, sizeof(tx_rb)) ||
+      !read_bytes(RX_CTRL, rx_rb, sizeof(rx_rb)) ||
+      !read_bytes(FILTER_OBJ, flt, sizeof(flt)) ||
+      !read_bytes(FILTER_CTRL, &flt_ctrl, 1U) ||
+      !read_bytes(INT_ENABLE, &ie_rb, 1U)) {
+    return false;
+  }
+  return get_le32(timing) == nbtcfg &&
+      get_le32(timing + 4) == dbtcfg &&
+      (get_le32(timing + 8) & 0x00037F00U) == tdc &&
+      (get_le32(tx_rb) & 0xFFE00080U) == tx_ctrl &&
+      (get_le32(rx_rb) & 0xFF000009U) == rx_ctrl &&
+      get_le32(flt) == filter_obj &&
+      get_le32(flt + 4) == filter_mask &&
+      flt_ctrl == filter_ctrl &&
+      ie_rb == int_enable;
 }
 
 // 状态和对应 UA 连读。UA 是以字节计的 RAM 偏移，配置模式下不可用。
@@ -264,8 +311,8 @@ static bool sample_bus_and_count_bus_off(uint32_t now_ms, bool allow_early_flush
 
 static uint32_t tx_estimated_spi_bytes(uint8_t payload_size) {
   const uint32_t aligned = ((uint32_t)payload_size + 3U) & ~3U;
-  // TX_STA/UA(13B) + RAM write(10B + aligned) + UINC(3B) + UA readback(9B)
-  return 35U + aligned;
+  // TX_STA/UA(13B) + RAM WRITE_CRC(13B + aligned) + UINC WRITE_CRC(6B) + UA readback(9B)
+  return 41U + aligned;
 }
 
 static bool send_object(const can_tx_frame_t *f, uint8_t dlc) {
@@ -463,7 +510,8 @@ static void step_reinit(uint32_t now_ms) {
     uint32_t shift = g_power_cycle_streak > 4U ? 4U : g_power_cycle_streak;
     uint32_t backoff_ms = REINIT_BACKOFF_MS << shift;
     if (backoff_ms > REINIT_MAX_BACKOFF_MS) backoff_ms = REINIT_MAX_BACKOFF_MS;
-    if (g_fail_streak == 0U && g_power_cycle_streak == 0U) {
+    // 前两次软件重初始化保持 20ms 短退避，避免单次瞬态 CRC 错直接跌入 1000ms 退避触发 100ms 电机离线。
+    if (g_fail_streak < POWER_CYCLE_FAIL_THRESHOLD && g_power_cycle_streak == 0U) {
       backoff_ms = FIRST_REINIT_DELAY_MS;
     }
     if ((uint32_t)(now_ms - g_last_attempt_ms) < backoff_ms) return;
@@ -801,6 +849,7 @@ bool mcp2518fd_init(void) {
   g_can4_diag.stage = INIT_NORMAL;
   if (!set_mode(CONFIG) || !set_mode(NORMAL)) return false;
   g_tick_spi_bytes = 0U;
+  g_tick_spi_budget = TICK_SPI_BYTE_BUDGET;
   g_can4_diag.stage = ONLINE;
   return true;
 }
@@ -829,7 +878,7 @@ bool mcp2518fd_transmit(const can_tx_frame_t *frame, uint8_t dlc) {
       (!frame->is_fd && (frame->size > 8U || frame->is_brs)) ||
       frame->can_id > (frame->is_extended ? 0x1fffffffU : 0x7ffU)) return false;
   // 共享单拍 SPI 字节/时间预算：RX 与超时重试已耗尽预算时推迟到下一 1ms 拍，不计 TX 满拒绝。
-  if (g_tick_spi_bytes + tx_estimated_spi_bytes(frame->size) > TICK_SPI_BYTE_BUDGET) {
+  if (g_tick_spi_bytes + tx_estimated_spi_bytes(frame->size) > g_tick_spi_budget) {
     return false;
   }
   if (!send_object(frame, dlc)) {
@@ -846,9 +895,17 @@ bool mcp2518fd_transmit(const can_tx_frame_t *frame, uint8_t dlc) {
   return true;
 }
 
-void mcp2518fd_drain(can_rx_ring_t *ring, uint32_t now_ms) {
+void mcp2518fd_drain_budget(can_rx_ring_t *ring, uint32_t now_ms,
+    uint32_t rx_byte_budget, uint32_t tick_byte_budget) {
   g_last_drain_ms = now_ms;
   g_tick_spi_bytes = 0U;
+  g_tick_spi_budget = (tick_byte_budget > 0U && tick_byte_budget <= TICK_SPI_BYTE_BUDGET)
+      ? tick_byte_budget : TICK_SPI_BYTE_BUDGET;
+  uint32_t rx_limit = (rx_byte_budget > 0U && rx_byte_budget <= RX_SPI_BYTE_BUDGET)
+      ? rx_byte_budget : RX_SPI_BYTE_BUDGET;
+  if (rx_limit > g_tick_spi_budget) {
+    rx_limit = g_tick_spi_budget;
+  }
   if (!update_ext_power(now_ms, false)) return;
   if (!mcp2518fd_ready()) {
     step_reinit(now_ms);
@@ -858,7 +915,8 @@ void mcp2518fd_drain(can_rx_ring_t *ring, uint32_t now_ms) {
   if (!mcp2518fd_ready()) return;
   unsigned drained = 0U;
   for (unsigned guard = 0U;
-       guard < RX_SLOTS && drained < RX_BUDGET && g_tick_spi_bytes < RX_SPI_BYTE_BUDGET &&
+       guard < RX_SLOTS && drained < RX_BUDGET &&
+       g_tick_spi_bytes + RX_MIN_FRAME_SPI_BYTES <= rx_limit &&
        can4_irq_asserted();
        ++guard) {
     can_rx_frame_t f = {.bus_index = FIRMWARE_CAN4_INDEX, .rx_tick_ms = now_ms};
@@ -870,4 +928,8 @@ void mcp2518fd_drain(can_rx_ring_t *ring, uint32_t now_ms) {
     g_can4_diag.last_rx_id = f.can_id;
     (void)can_rx_ring_push_from_isr(ring, &f);
   }
+}
+
+void mcp2518fd_drain(can_rx_ring_t *ring, uint32_t now_ms) {
+  mcp2518fd_drain_budget(ring, now_ms, RX_SPI_BYTE_BUDGET, TICK_SPI_BYTE_BUDGET);
 }

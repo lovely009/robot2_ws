@@ -464,3 +464,35 @@ def test_firmware_multichannel_configuration_survives_manager_restart():
     assert json.loads(status['config']['sim_channels_json']) == rows
     assert any(x.startswith('sim_channels_json:=') for x in _exec_start(systemd))
     assert manager.start(request) == status
+
+
+def test_virtual_mcu_bypasses_can_and_launches_simulation_with_no_hardware() -> None:
+    systemd = _systemd()
+
+    def unexpected_device_access():
+        raise AssertionError('virtual_mcu must not touch CAN or serial devices')
+
+    manager = SimulationProcessManager(
+        can_provider=unexpected_device_access,
+        serial_provider=unexpected_device_access,
+        model_provider=lambda: ['robot2'],
+        mujoco_model_provider=lambda: ['robot2'],
+        viewer_model_provider=lambda: ['robot2'],
+        systemd=SystemdUnits(runner=systemd),
+    )
+    status = manager.start({
+        'backend': 'mujoco',
+        'transport': 'vcan',
+        'controller_mode': 'virtual_mcu',
+        'model': 'robot2',
+        'gravity': True,
+        'fixed_base': True,
+        'spawn_z': 0.0,
+    })
+    assert status['state'] == 'running'
+    assert status['config']['controller_mode'] == 'virtual_mcu'
+    argv = _exec_start(systemd)
+    assert argv[:4] == ['ros2', 'launch', 'robot_sim', 'simulation.launch.py']
+    assert 'controller_mode:=virtual_mcu' in argv
+    assert 'start_host_control:=false' in argv
+    assert 'start_fdcan_sim:=false' in argv

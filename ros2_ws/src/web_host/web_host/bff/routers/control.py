@@ -116,6 +116,7 @@ async def trigger_stop(
     body: StopRequest,
     ctx: BffContext = Depends(get_ctx),
 ) -> StopResponse:
+    ctx.metrics['last_stop_mono'] = time.monotonic()
     published = ctx.gateway.publish_stop()
     return StopResponse(
         accepted=True,

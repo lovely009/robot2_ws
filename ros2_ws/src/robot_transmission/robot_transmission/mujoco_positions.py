@@ -78,6 +78,18 @@ class JointPositionTargets:
             direction /= np.linalg.norm(direction)
             data.qpos[x] = math.atan2(-direction[1], direction[2])
             data.qpos[y] = math.asin(np.clip(direction[0], -1, 1))
+        # Propagate polynomial joint equality constraints (e.g. 3-segment flexible neck)
+        for eq in range(self.model.neq):
+            if self.model.eq_type[eq] != mujoco.mjtEq.mjEQ_JOINT:
+                continue
+            j1, j2 = int(self.model.eq_obj1id[eq]), int(self.model.eq_obj2id[eq])
+            if j1 < 0 or j2 < 0:
+                continue
+            q2 = float(data.qpos[self.model.jnt_qposadr[j2]])
+            c = self.model.eq_data[eq]
+            data.qpos[self.model.jnt_qposadr[j1]] = (
+                c[0] + q2 * (c[1] + q2 * (c[2] + q2 * (c[3] + q2 * c[4])))
+            )
         mujoco.mj_kinematics(self.model, data)
 
     _grid_indices = staticmethod(CoupledLimits.grid_indices)

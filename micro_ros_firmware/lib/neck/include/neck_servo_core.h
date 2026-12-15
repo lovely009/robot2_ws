@@ -2,7 +2,7 @@
 #define NECK_SERVO_CORE_H
 
 // 颈部 8 轴 HLS3640M 舵机安全状态机与调度核心（纯 C，零 HAL/FreeRTOS 依赖）。
-// 通过注入 neck_servo_bus_ops_t 支持主机全链路单测与 STM32 板级 UART7 运行。
+// 通过注入 neck_servo_bus_ops_t 支持主机全链路单测与 STM32 板级 UART9 运行。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -293,6 +293,13 @@ void neck_servo_core_execute_service(
     neck_servo_service_res_t *res);
 void neck_servo_core_copy_state(
     const neck_servo_core_t *core, neck_servo_state_snapshot_t *out);
+// 判定颈部快照是否存在已使能或已发现轴的未知力矩（用于断链急停与使能状态汇报）。
+bool neck_servo_snapshot_has_active_torque(
+    const neck_servo_state_snapshot_t *snap);
+// 判定颈部快照是否允许进入 DFU：须已完成开机自检且无激活/已发现轴的未知力矩；
+// 未接颈部舵机（detected_mask == 0）自检结束后放行，避免永久锁死 USB 软跳 DFU。
+bool neck_servo_snapshot_is_safe_for_dfu(
+    const neck_servo_state_snapshot_t *snap);
 
 #ifdef __cplusplus
 }

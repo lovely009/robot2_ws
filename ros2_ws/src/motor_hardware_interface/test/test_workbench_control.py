@@ -1774,7 +1774,7 @@ def _setup_zero_gravity_peer(peer, gateway):
     gateway.mapping.policy_defaults = {
         8: {'kp': 120.0, 'kd': 3.0},
         9: {'kp': 120.0, 'kd': 3.0},
-        10: {'kp': 120.0, 'kd': 2.5},
+        10: {'kp': 120.0, 'kd': 2.5, 'max_spring_torque_nm': 1.5},
     }
     peer.publish_motor_state = True
     peer.enabled_motor_ids = {8, 9, 10}
@@ -1784,32 +1784,71 @@ def _setup_zero_gravity_peer(peer, gateway):
 def test_ros_zero_gravity_auto_enters_switches_gains_and_exits_on_hold_and_release(graph):
     peer, gateway = graph
     _setup_zero_gravity_peer(peer, gateway)
+    # Before gravity is enabled, default policy request must keep spring torque UNLIMITED (0.0).
+    pre_req = gateway._build_policy_request('default')
+    assert {t.motor_id: t.max_spring_torque_nm for t in pre_req.targets} == {
+        8: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        9: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        10: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+    }
+    send_follow(peer, -.1)
+    assert wait_for(lambda: gateway._mode == 'follow' and peer.follow_targets)
+    assert not peer.policy_requests
+    msg = JointTrajectory()
+    msg.header.frame_id = wc.RELEASE_HOLD_FRAME_ID
+    peer.trajectory_pub.publish(msg)
+    assert wait_for(lambda: gateway._mode == 'stopped' and stopped(peer))
+
     peer.gravity_enabled = True
     peer.effort_gain = 1.0
     assert wait_for(lambda: gateway._mode == 'gravity' and peer.states['gravity_controller'] == 'active')
     assert peer.states['follow_controller'] == 'inactive'
     assert peer.states['trajectory_controller'] == 'inactive'
     assert peer.policy_requests
-    assert all(
-        t.confirm_unprotected
-        and t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_KEEP
-        for t in peer.policy_requests[-1].targets
-    )
+    assert all(t.confirm_unprotected for t in peer.policy_requests[-1].targets)
+    assert {t.motor_id: t.max_spring_torque_nm for t in peer.policy_requests[-1].targets} == pytest.approx({
+        8: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        9: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        10: 1.5,
+    })
     assert {t.motor_id: (t.kp, t.kd) for t in peer.policy_requests[-1].targets} == pytest.approx({
         8: (120.0, 3.0), 9: (120.0, 3.0), 10: (0.0, 0.75),
     })
 
-    # Moving a slider restores default kp/kd BEFORE activating follow_controller.
+    # Moving a slider restores default kp/kd BEFORE activating follow_controller and keeps spring cap while gravity is ON.
     send_follow(peer, -.2)
     assert wait_for(lambda: gateway._mode == 'follow' and peer.follow_targets)
     assert peer.states['follow_controller'] == 'active'
     assert peer.states['gravity_controller'] == 'active'
-    assert all(
-        t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_KEEP
-        for t in peer.policy_requests[-1].targets
-    )
+    assert {t.motor_id: t.max_spring_torque_nm for t in peer.policy_requests[-1].targets} == pytest.approx({
+        8: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        9: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        10: 1.5,
+    })
     assert {t.motor_id: (t.kp, t.kd) for t in peer.policy_requests[-1].targets} == pytest.approx({
         8: (120.0, 3.0), 9: (120.0, 3.0), 10: (120.0, 2.5),
+    })
+
+    # Turning gravity OFF while actively in follow immediately clears spring cap back to UNLIMITED (0.0).
+    req_before = len(peer.policy_requests)
+    peer.gravity_enabled = False
+    peer.effort_gain = 0.0
+    assert wait_for(lambda: len(peer.policy_requests) > req_before and gateway._policy_spring_limited is False)
+    assert {t.motor_id: t.max_spring_torque_nm for t in peer.policy_requests[-1].targets} == {
+        8: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        9: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        10: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+    }
+
+    # Turning gravity back ON while in follow re-applies spring cap (1.5 Nm on eligible motor 10).
+    req_before = len(peer.policy_requests)
+    peer.gravity_enabled = True
+    peer.effort_gain = 1.0
+    assert wait_for(lambda: len(peer.policy_requests) > req_before and gateway._policy_spring_limited is True)
+    assert {t.motor_id: t.max_spring_torque_nm for t in peer.policy_requests[-1].targets} == pytest.approx({
+        8: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        9: wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED,
+        10: 1.5,
     })
 
     # Releasing hold returns cleanly to zero-gravity without publishing /control/stop.
@@ -1864,15 +1903,21 @@ def test_ros_disabling_gravity_or_motors_or_estop_cleans_up_zero_gravity(graph):
     assert wait_for(lambda: gateway._mode == 'stopped' and stopped(peer))
     assert wait_for(lambda: peer.gravity_enabled is False and peer.effort_gain == 0.0)
 
-    # Re-enable motors + gravity, then trigger /control/stop -> turns off gravity params.
+    # Re-enable motors + gravity, then trigger /control/stop -> turns off gravity params
+    # and NEVER submits enabled=True policy requests after stopping even while stale motor_state lingers.
     peer.enabled_motor_ids = {8, 9, 10}
     assert wait_for(lambda: gateway._policy_enabled_ids == {8, 9, 10})
     peer.gravity_enabled = True
     peer.effort_gain = 1.0
     assert wait_for(lambda: gateway._mode == 'gravity')
+    req_before_stop = len(peer.policy_requests)
     peer.stop_pub.publish(Empty())
     assert wait_for(lambda: gateway._mode == 'stopped' and stopped(peer))
     assert wait_for(lambda: peer.gravity_enabled is False and peer.effort_gain == 0.0)
+    time.sleep(0.35)
+    assert len(peer.policy_requests) == req_before_stop
+    assert gateway._last_stop_explicit is True
+    assert gateway._last_stop_reason == ''
 
 
 def test_ros_zero_gravity_retries_transient_mailbox_busy_without_dropping_enable(graph):
@@ -2060,21 +2105,29 @@ def test_return_mode_policy_request_and_validation(coupled_files):
     for lid in locked_ids:
         assert hot_by_id[lid].max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
 
-    # Transitioning out of 'return' restores configured max_spring_torque_nm or UNLIMITED (0.0) when absent
+    # Transitioning out of 'return' restores UNLIMITED (0.0) when gravity is OFF,
+    # and restores configured max_spring_torque_nm ONLY for gravity-eligible motors when gravity is ON.
     exit_req = wc.WorkbenchControl._build_policy_request(policy_gateway, 'default')
     for t in exit_req.targets:
         assert t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
     for mid in motor_ids:
         model.policy_defaults[mid]['max_spring_torque_nm'] = 4.0 if mid == compliant_ids[0] else 10.0
+    # Gravity OFF -> default mode keeps ALL motors UNLIMITED (0.0)
+    policy_gateway._gravity_enabled = False
+    off_req = wc.WorkbenchControl._build_policy_request(policy_gateway, 'default')
+    for t in off_req.targets:
+        assert t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+    # Gravity ON -> eligible motors get configured cap, excluded/coupled motors remain UNLIMITED (0.0)
+    policy_gateway._gravity_enabled = True
     for target_mode in ('default', 'gravity'):
         restored = wc.WorkbenchControl._build_policy_request(policy_gateway, target_mode)
         for t in restored.targets:
-            expected_cap = 4.0 if t.motor_id == compliant_ids[0] else 10.0
+            expected_cap = 4.0 if t.motor_id in model.gravity_eligible_motor_ids else wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
             assert t.max_spring_torque_nm == pytest.approx(expected_cap)
     hot_with_defaults = wc.WorkbenchControl._build_policy_request(policy_gateway, 'return')
     for t in hot_with_defaults.targets:
         if t.motor_id in locked_ids:
-            expected_cap = 4.0 if t.motor_id == compliant_ids[0] else 10.0
+            expected_cap = 10.0 if t.motor_id in model.gravity_eligible_motor_ids else wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
             assert t.max_spring_torque_nm == pytest.approx(expected_cap)
     for mid in motor_ids:
         model.policy_defaults[mid].pop('max_spring_torque_nm', None)
@@ -2685,6 +2738,242 @@ def test_joint_trajectory_quintic_overshoot_damping_and_local_coupled_preservati
     assert abs(coupled_res.points[2].velocities[0]) < 0.5
     assert abs(coupled_res.points[3].velocities[0]) < 0.5
     assert '耦合关节已投影至可行域' in model.last_clamp_notice
+
+
+def test_poll_gravity_params_reads_and_publishes_collision_status(coupled_files):
+    model = wc.WorkbenchModel(*coupled_files)
+    measured = {name: wc.Axis(0.0) for name in model.joint_names}
+    published = []
+    captured_requests = []
+
+    class _FakeFuture:
+        def done(self):
+            return True
+
+    def _call_async(req):
+        captured_requests.append(list(req.names))
+        return _FakeFuture()
+
+    watch_callbacks = []
+
+    def _watch(_future, _epoch, _label, cb, **_kw):
+        watch_callbacks.append(cb)
+
+    gateway = SimpleNamespace(
+        mapping=model, _measured=lambda: measured, _follow_targets={},
+        model_name='robot2', _mode='stopped', _reason='', _reject='',
+        _gravity_enabled=None, _effort_gain=None, _collision_enabled=None,
+        _collision_configured=None, _joint_effort_gains={}, _locked_joints=[],
+        _active=[], _controllers_ready=True, _runs=[], _stop_policy_id=0,
+        _busy=False, _stopping=False, _params_future=None,
+        _last_status_json=None, _last_dynamic_limits=None,
+        _last_trajectory_state=wc.TrajectoryStateSnapshot(),
+        config_file=coupled_files[0], get_fully_qualified_name=lambda: '/workbench_control',
+        _params=SimpleNamespace(service_is_ready=lambda: True, call_async=_call_async),
+        _watch=_watch,
+        _try_enter_idle_mode=lambda: None,
+        _status_pub=SimpleNamespace(publish=lambda msg: published.append(json.loads(msg.data))),
+        _transmission_pub=SimpleNamespace(publish=lambda _msg: None),
+    )
+    gateway._publish_status = lambda *, only_if_changed=False: wc.WorkbenchControl._publish_status(
+        gateway, only_if_changed=only_if_changed
+    )
+
+    wc.WorkbenchControl._poll_gravity_params(gateway)
+    assert captured_requests == [[
+        'enabled', 'effort_gain', 'locked_joints',
+        *(f'joint_effort_gains.{j}' for j in model.joint_names),
+        'collision_enabled', 'collision_urdf_file',
+    ]]
+
+    resp_on = SimpleNamespace(values=[
+        ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=False),
+        ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=1.0),
+        ParameterValue(type=ParameterType.PARAMETER_STRING_ARRAY, string_array_value=[]),
+        *(ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=-1.0) for _ in model.joint_names),
+        ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=True),
+        ParameterValue(type=ParameterType.PARAMETER_STRING, string_value='/tmp/robot2.rl.urdf'),
+    ])
+    watch_callbacks[-1](resp_on)
+    assert gateway._collision_enabled is True
+    assert gateway._collision_configured is True
+    assert published[-1]['collision_enabled'] is True
+    assert published[-1]['collision_available'] is True
+
+    resp_no_urdf = SimpleNamespace(values=[
+        ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=False),
+        ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=1.0),
+        ParameterValue(type=ParameterType.PARAMETER_STRING_ARRAY, string_array_value=[]),
+        *(ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=-1.0) for _ in model.joint_names),
+        ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=False),
+        ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=''),
+    ])
+    watch_callbacks[-1](resp_no_urdf)
+    assert gateway._collision_enabled is False
+    assert gateway._collision_configured is False
+    assert published[-1]['collision_enabled'] is False
+    assert published[-1]['collision_available'] is False
+
+    wc.WorkbenchControl._unknown_parameters(gateway)
+    assert gateway._collision_enabled is None
+    assert gateway._collision_configured is None
+
+
+def test_trajectory_cache_lipschitz_reuse_and_invalidation(files):
+    model = wc.WorkbenchModel(*files)
+    measured = {name: wc.Axis(0.0) for name in model.joint_names}
+
+    class _FakePusher:
+        def __init__(self):
+            self.active_pair_joints = set(model.joint_names) | {'torso_ext', 'head_ext'}
+            self.lever_radius = {n: 0.5 for n in self.active_pair_joints}
+            self.interior_worst_d = 0.025  # 25 mm -> 5.3 mm slack above 19.7 mm threshold
+            self.live_d = 0.030
+            self.full_verify_calls = 0
+            self.seg_verify_calls = 0
+
+        def resolve_active_view_key(self, pose, *, adaptive_subset=True):
+            return frozenset(
+                n for n, v in pose.items()
+                if n in self.active_pair_joints and math.isfinite(v)
+            )
+
+        def min_distance(self, pose, *, require_full_state=False, adaptive_subset=False):
+            return self.live_d
+
+        def verify_segment_clearance(self, *args, **kwargs):
+            self.seg_verify_calls += 1
+            return True, self.live_d
+
+        def verify_trajectory_clearance_detailed(self, *args, **kwargs):
+            self.full_verify_calls += 1
+            base_pose = kwargs.get('base_pose') or {}
+            vkey = self.resolve_active_view_key(base_pose, adaptive_subset=True)
+            return True, min(self.live_d, self.interior_worst_d), 1, self.interior_worst_d, vkey, dict(self.lever_radius)
+
+    pusher = _FakePusher()
+    model.collision_pusher = pusher
+    model._last_measured_full = {'torso_ext': 0.10, 'head_ext': 0.0}
+
+    captured = {}
+
+    def _capture_submit(mode, build, state=None, *, raw_linear=False):
+        captured['build'] = build
+        return True
+
+    gateway = SimpleNamespace(
+        mapping=model,
+        _id=0,
+        _runs=[],
+        _input_floor_ns=0,
+        _pending_enable_hold=False,
+        _state=lambda tid: wc.TrajectoryStateSnapshot(trajectory_id=tid),
+        _reject_input=lambda *a, **kw: pytest.fail(f'unexpected reject: {a}'),
+        _submit=_capture_submit,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=NOW)),
+        get_logger=lambda: SimpleNamespace(warning=lambda _m: None),
+    )
+
+    msg = JointTrajectory(
+        joint_names=['elbow'],
+        points=[
+            JointTrajectoryPoint(positions=[0.1], velocities=[0.0], time_from_start=wc.Duration(sec=1)),
+            JointTrajectoryPoint(positions=[0.2], velocities=[0.0], time_from_start=wc.Duration(sec=2)),
+        ],
+    )
+    msg.header.frame_id = 'workbench-trajectory/42'
+    msg.header.stamp = wc.Time(sec=NOW // 10**9, nanosec=NOW % 10**9)
+
+    wc.WorkbenchControl._on_joint_trajectory(gateway, msg)
+    build = captured['build']
+
+    # Initial build populates cache (1 full verification)
+    out1 = build(measured, NOW, dry_run=True)
+    assert pusher.full_verify_calls == 1
+    assert pusher.seg_verify_calls == 0
+
+    # (a) 1e-4 rad encoder jitter on uncontrolled joint reuses cache (no full re-verify; segment 0 re-verified)
+    model._last_measured_full['torso_ext'] = 0.1001
+    out2 = build(measured, NOW, dry_run=True)
+    assert out2 is out1
+    assert pusher.full_verify_calls == 1
+    assert pusher.seg_verify_calls >= 1
+
+    # (b) Drift that eats remaining Lipschitz clearance budget invalidates cache
+    # Remaining budget = 10.05 mm - 9.7 mm = 0.35 mm; with R=0.5 m and dq=1e-3 rad -> 0.5 mm loss > 0.35 mm
+    pusher.interior_worst_d = 0.01005
+    model._last_measured_full['torso_ext'] = 0.12  # > 2e-3 rad forces refresh with tight 10.05 mm cert
+    build(measured, NOW, dry_run=True)
+    prev_full = pusher.full_verify_calls
+    model._last_measured_full['torso_ext'] = 0.1210  # within 2e-3 rad cap, but 0.5 mm Lipschitz loss exceeds budget
+    build(measured, NOW, dry_run=True)
+    assert pusher.full_verify_calls == prev_full + 1
+
+    # Refresh with comfortable margin for (c) and (d)
+    pusher.interior_worst_d = 0.020
+    model._last_measured_full = {'torso_ext': 0.10, 'head_ext': 0.0}
+    build(measured, NOW, dry_run=True)
+    prev_full = pusher.full_verify_calls
+
+    # (c) Active view key change (uncontrolled joint disappears) invalidates cache
+    model._last_measured_full = {'torso_ext': 0.10}
+    build(measured, NOW, dry_run=True)
+    assert pusher.full_verify_calls == prev_full + 1
+    prev_full = pusher.full_verify_calls
+
+    # (d) Live start entering 1cm cushion invalidates cache so segment-0 recovery stretch runs
+    pusher.live_d = 0.008
+    build(measured, NOW, dry_run=True)
+    assert pusher.full_verify_calls == prev_full + 1
+
+
+def test_execute_refreshes_run_total_ms_and_first_point_ms_after_stretch(files):
+    model = wc.WorkbenchModel(*files)
+    measured = {name: wc.Axis(0.0) for name in model.joint_names}
+    run = wc.Run(wc.TrajectoryStateSnapshot(trajectory_id=7, total_ms=2000, first_point_ms=1000), epoch=1)
+    sent_goals = []
+
+    def _stretched_build(_measured, _now, *, dry_run=False):
+        return JointTrajectory(
+            joint_names=list(model.joint_names),
+            points=[
+                JointTrajectoryPoint(positions=[0.0] * len(model.joint_names), time_from_start=wc.Duration(sec=4)),
+                JointTrajectoryPoint(positions=[0.1] * len(model.joint_names), time_from_start=wc.Duration(sec=6)),
+            ],
+        )
+
+    gateway = SimpleNamespace(
+        mapping=model,
+        motion_names=['trajectory_controller', 'gravity_controller', 'follow_controller'],
+        _controllers=lambda _resp, _mode: (
+            {
+                'trajectory_controller': SimpleNamespace(state='active'),
+                'gravity_controller': SimpleNamespace(state='active'),
+                'follow_controller': SimpleNamespace(state='inactive'),
+            },
+            ['trajectory_controller', 'gravity_controller'],
+        ),
+        _measured=lambda: measured,
+        _action=SimpleNamespace(
+            server_is_ready=lambda: True,
+            send_goal_async=lambda goal, feedback_callback=None: (sent_goals.append(goal) or object()),
+        ),
+        _locked=lambda fn: fn,
+        _watch=lambda *a, **kw: None,
+        _publish_status=lambda: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=NOW)),
+        _active=[],
+        _clamp_notice='',
+        _reason='',
+    )
+
+    wc.WorkbenchControl._execute(gateway, None, 'trajectory', _stretched_build, run, epoch=1)
+    assert len(sent_goals) == 1
+    assert run.state.first_point_ms == 4000
+    assert run.state.total_ms == 6000
+
+
+
 
 
 

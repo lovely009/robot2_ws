@@ -58,9 +58,8 @@ async function startLoad() {
 
   const simulationVisual = MODEL === "robot2";
   const modelUrl = `/robot_sim/models/${MODEL}`;
-  const urdfName = simulationVisual ? `${MODEL}.standing.urdf` : `${MODEL}.urdf`;
   armScene.init(canvas, {
-    urdfUrl: `${modelUrl}/urdf/${urdfName}`,
+    urdfUrl: `${modelUrl}/urdf/${MODEL}.urdf`,
     initialPositionsUrl: simulationVisual ? `${modelUrl}/config/standing.json` : undefined,
     packages: { robot_description: "/robot_sim" },
     onSelect: pickJoint,

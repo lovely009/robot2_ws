@@ -5,25 +5,25 @@
 #include "board_irq.h"
 #include "stm32h7xx_hal.h"
 
-#define NECK_BUS_TX_TIMEOUT_MS 5U
-#define NECK_BUS_QUERY_TIMEOUT_MS 10U
-#define NECK_BUS_WRITE_GUARD_MS 2U
+#define NECK_BUS_TX_TIMEOUT_MS 10U
+#define NECK_BUS_QUERY_TIMEOUT_MS 20U
+#define NECK_BUS_WRITE_GUARD_MS 5U
 #define NECK_BUS_RX_RING_SIZE 128U
 #define NECK_BUS_UART_IRQ_PRIO (BOARD_ISR_SYSCALL_THRESHOLD + 1U)
 
-#define UART7_DMA_ERRORS (DMA_LISR_TEIF2 | DMA_LISR_DMEIF2)
-#define UART7_DMA_CLEAR (DMA_LIFCR_CTCIF2 | DMA_LIFCR_CHTIF2 | DMA_LIFCR_CTEIF2 | \
+#define UART9_DMA_ERRORS (DMA_LISR_TEIF2 | DMA_LISR_DMEIF2)
+#define UART9_DMA_CLEAR (DMA_LIFCR_CTCIF2 | DMA_LIFCR_CHTIF2 | DMA_LIFCR_CTEIF2 | \
                          DMA_LIFCR_CDMEIF2 | DMA_LIFCR_CFEIF2)
 
 _Static_assert(NECK_BUS_UART_IRQ_PRIO > BOARD_ISR_SYSCALL_THRESHOLD,
-    "UART7 IRQ priority must stay below FDCAN/syscall threshold");
+    "UART9 IRQ priority must stay below FDCAN/syscall threshold");
 _Static_assert((NECK_BUS_RX_RING_SIZE & (NECK_BUS_RX_RING_SIZE - 1U)) == 0U,
     "NECK_BUS_RX_RING_SIZE must be a power of two");
 _Static_assert(NECK_BUS_RX_RING_SIZE > NECK_SERVO_STATUS_MAX_BYTES,
     "NECK_BUS_RX_RING_SIZE must exceed longest status packet");
 
-// DMA1 无法访问 DTCM：UART7 TX 暂存区固定位于非缓存 D2 SRAM（MPU Region 6）。
-static uint8_t g_uart7_dma_tx[NECK_SERVO_FRAME_MAX_BYTES]
+// DMA1 无法访问 DTCM：UART9 TX 暂存区固定位于非缓存 D2 SRAM（MPU Region 6）。
+static uint8_t g_uart9_dma_tx[NECK_SERVO_FRAME_MAX_BYTES]
     __attribute__((section(".dma_noinit"), aligned(32)));
 
 enum {
@@ -34,7 +34,7 @@ enum {
   NECK_TX_ERROR = 4U
 };
 
-static UART_HandleTypeDef g_huart7;
+static UART_HandleTypeDef g_huart9;
 static uint8_t g_rx_ring[NECK_BUS_RX_RING_SIZE];
 static volatile uint16_t g_rx_head = 0U;
 static volatile uint16_t g_rx_tail = 0U;
@@ -42,8 +42,8 @@ static volatile uint8_t g_tx_state = NECK_TX_IDLE;
 static bool g_tx_stream_faulted = false;
 static volatile neck_bus_stats_t g_bus_stats;
 static neck_servo_bus_sleep_fn g_sleep_1ms_fn = NULL;
-static bool g_uart7_msp_done = false;
-static bool g_uart7_ready = false;
+static bool g_uart9_msp_done = false;
+static bool g_uart9_ready = false;
 
 __attribute__((weak)) bool neck_servo_bus_wait_event(uint32_t timeout_ms) {
   if (timeout_ms > 0U && g_sleep_1ms_fn != NULL) {
@@ -66,60 +66,60 @@ static bool stop_tx_dma_stream(void) {
   return true;
 }
 
-static void uart7_msp_init(void) {
-  if (g_uart7_msp_done) {
+static void uart9_msp_init(void) {
+  if (g_uart9_msp_done) {
     return;
   }
-  g_uart7_msp_done = true;
+  g_uart9_msp_done = true;
 
   RCC_PeriphCLKInitTypeDef periph = {0};
-  periph.PeriphClockSelection = RCC_PERIPHCLK_UART7;
-  periph.Usart234578ClockSelection = RCC_USART234578CLKSOURCE_D2PCLK1;
+  periph.PeriphClockSelection = RCC_PERIPHCLK_UART9;
+  periph.Usart16ClockSelection = RCC_UART9CLKSOURCE_D2PCLK2;
   (void)HAL_RCCEx_PeriphCLKConfig(&periph);
 
-  __HAL_RCC_UART7_CLK_ENABLE();
-  __HAL_RCC_GPIOE_CLK_ENABLE();
+  __HAL_RCC_UART9_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
 
-  // PE7 = UART7_RX（上拉防外部转接板空闲浮空噪声），PE8 = UART7_TX（AF7）
+  // PD14 = UART9_RX（上拉防外部转接板空闲浮空噪声），PD15 = UART9_TX（AF11）
   GPIO_InitTypeDef gpio = {0};
-  gpio.Pin = GPIO_PIN_7;
+  gpio.Pin = GPIO_PIN_14;
   gpio.Mode = GPIO_MODE_AF_PP;
   gpio.Pull = GPIO_PULLUP;
   gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  gpio.Alternate = GPIO_AF7_UART7;
-  HAL_GPIO_Init(GPIOE, &gpio);
+  gpio.Alternate = GPIO_AF11_UART9;
+  HAL_GPIO_Init(GPIOD, &gpio);
 
-  gpio.Pin = GPIO_PIN_8;
+  gpio.Pin = GPIO_PIN_15;
   gpio.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOE, &gpio);
+  HAL_GPIO_Init(GPIOD, &gpio);
 }
 
 void HAL_UART_MspInit(UART_HandleTypeDef *huart) {
-  if (huart != NULL && huart->Instance == UART7) {
-    uart7_msp_init();
+  if (huart != NULL && huart->Instance == UART9) {
+    uart9_msp_init();
   }
 }
 
-static void uart7_irq_lock(void) {
-  NVIC_DisableIRQ(UART7_IRQn);
+static void uart9_irq_lock(void) {
+  NVIC_DisableIRQ(UART9_IRQn);
   __DSB();
   __ISB();
 }
 
-static void uart7_irq_unlock(void) {
+static void uart9_irq_unlock(void) {
   __DMB();
-  NVIC_EnableIRQ(UART7_IRQn);
+  NVIC_EnableIRQ(UART9_IRQn);
 }
 
 static void flush_rx(void) {
-  uart7_irq_lock();
+  uart9_irq_lock();
   g_rx_tail = g_rx_head;
-  __HAL_UART_SEND_REQ(&g_huart7, UART_RXDATA_FLUSH_REQUEST);
-  WRITE_REG(UART7->ICR,
+  __HAL_UART_SEND_REQ(&g_huart9, UART_RXDATA_FLUSH_REQUEST);
+  WRITE_REG(UART9->ICR,
             USART_ICR_IDLECF | USART_ICR_ORECF | USART_ICR_NECF |
             USART_ICR_FECF | USART_ICR_PECF);
-  NVIC_ClearPendingIRQ(UART7_IRQn);
-  uart7_irq_unlock();
+  NVIC_ClearPendingIRQ(UART9_IRQn);
+  uart9_irq_unlock();
 }
 
 static bool pop_rx(uint8_t *byte) {
@@ -134,7 +134,7 @@ static bool pop_rx(uint8_t *byte) {
 }
 
 static void neck_servo_bus_uart_irq(void) {
-  USART_TypeDef *instance = UART7;
+  USART_TypeDef *instance = UART9;
   const uint32_t status = READ_REG(instance->ISR);
   const uint32_t cr1 = READ_REG(instance->CR1);
   const uint32_t errors =
@@ -144,7 +144,7 @@ static void neck_servo_bus_uart_irq(void) {
   bool should_wake = false;
 
   // 两级完成链第二级：仅在 DMA1_Stream2 TCIF2（NDTR=0）打开 TCIE 后，
-  // 由 UART7 TC 确认最后一位停止位已移出线缆，避免前缀排空误判整帧完成。
+  // 由 UART9 TC 确认最后一位停止位已移出线缆，避免前缀排空误判整帧完成。
   if ((cr1 & USART_CR1_TCIE) != 0U && (status & USART_ISR_TC) != 0U) {
     CLEAR_BIT(instance->CR1, USART_CR1_TCIE);
     WRITE_REG(instance->ICR, USART_ICR_TCCF);
@@ -195,19 +195,19 @@ static void neck_servo_bus_uart_irq(void) {
   }
 }
 
-// 独占接管 UART7 中断（不再尾调 HAL_UART_IRQHandler，规避原工程双调与 EIE 误关缺陷）。
-void UART7_IRQHandler(void) {
+// 独占接管 UART9 中断（不再尾调 HAL_UART_IRQHandler，规避原工程双调与 EIE 误关缺陷）。
+void UART9_IRQHandler(void) {
   neck_servo_bus_uart_irq();
 }
 
 // 两级完成链第一级（DMA1 Stream2）：优先判错误，再判 TCIF2（NDTR=0）。
-// 全部字节搬入 UART TX FIFO 后关闭 DMAT 并打开 UART7 TCIE（不清除已置位的 TC）。
+// 全部字节搬入 UART TX FIFO 后关闭 DMAT 并打开 UART9 TCIE（不清除已置位的 TC）。
 void DMA1_Stream2_IRQHandler(void) {
   const uint32_t lisr = DMA1->LISR;
-  DMA1->LIFCR = UART7_DMA_CLEAR;
-  if ((lisr & UART7_DMA_ERRORS) != 0U) {
-    CLEAR_BIT(UART7->CR1, USART_CR1_TCIE);
-    CLEAR_BIT(UART7->CR3, USART_CR3_DMAT);
+  DMA1->LIFCR = UART9_DMA_CLEAR;
+  if ((lisr & UART9_DMA_ERRORS) != 0U) {
+    CLEAR_BIT(UART9->CR1, USART_CR1_TCIE);
+    CLEAR_BIT(UART9->CR3, USART_CR3_DMAT);
     CLEAR_BIT(DMA1_Stream2->CR, DMA_SxCR_EN);
     if (g_tx_state == NECK_TX_DMA_BUSY || g_tx_state == NECK_TX_WAIT_TC) {
       g_tx_state = NECK_TX_ERROR;
@@ -217,11 +217,11 @@ void DMA1_Stream2_IRQHandler(void) {
     return;
   }
   if ((lisr & DMA_LISR_TCIF2) != 0U && g_tx_state == NECK_TX_DMA_BUSY) {
-    CLEAR_BIT(UART7->CR3, USART_CR3_DMAT);
+    CLEAR_BIT(UART9->CR3, USART_CR3_DMAT);
     if (DMA1_Stream2->NDTR == 0U) {
       g_tx_state = NECK_TX_WAIT_TC;
       __DSB();
-      SET_BIT(UART7->CR1, USART_CR1_TCIE);
+      SET_BIT(UART9->CR1, USART_CR1_TCIE);
     } else {
       g_tx_state = NECK_TX_ERROR;
       __DSB();
@@ -242,24 +242,24 @@ static bool transmit_dma(const uint8_t *data, uint16_t length) {
     }
   }
 
-  memcpy(g_uart7_dma_tx, data, length);
+  memcpy(g_uart9_dma_tx, data, length);
   __DMB();
   (void)neck_servo_bus_wait_event(0U); // 武装前排空残留通知
 
-  DMA1->LIFCR = UART7_DMA_CLEAR;
+  DMA1->LIFCR = UART9_DMA_CLEAR;
   DMA1_Stream2->NDTR = length;
 
   const uint32_t primask = __get_PRIMASK();
   __disable_irq();
   g_tx_state = NECK_TX_DMA_BUSY;
-  CLEAR_BIT(UART7->CR1, USART_CR1_TCIE);
-  WRITE_REG(UART7->ICR, USART_ICR_TCCF);
+  CLEAR_BIT(UART9->CR1, USART_CR1_TCIE);
+  WRITE_REG(UART9->ICR, USART_ICR_TCCF);
   // ES0491 §2.5.1：STM32H723 UART DMA 必须置位 DMA_SxCR_TRBUFF（bit 20），
   // 防止与同控制器上 CAN4 SPI3 DMA 并发时发生 DMA 流锁死。
   DMA1_Stream2->CR = DMA_SxCR_TRBUFF | DMA_SxCR_MINC | DMA_SxCR_DIR_0 |
                      DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE |
                      DMA_SxCR_EN;
-  SET_BIT(UART7->CR3, USART_CR3_DMAT);
+  SET_BIT(UART9->CR3, USART_CR3_DMAT);
   __set_PRIMASK(primask);
 
   const uint32_t start = HAL_GetTick();
@@ -273,33 +273,33 @@ static bool transmit_dma(const uint8_t *data, uint16_t length) {
 
   const uint32_t cleanup_primask = __get_PRIMASK();
   __disable_irq();
-  CLEAR_BIT(UART7->CR1, USART_CR1_TCIE);
-  CLEAR_BIT(UART7->CR3, USART_CR3_DMAT);
+  CLEAR_BIT(UART9->CR1, USART_CR1_TCIE);
+  CLEAR_BIT(UART9->CR3, USART_CR3_DMAT);
   const bool ok = (g_tx_state == NECK_TX_DONE);
   g_tx_state = NECK_TX_IDLE;
   __set_PRIMASK(cleanup_primask);
 
   if (!stop_tx_dma_stream()) {
-    // 停流失败进入故障态：禁止后续帧复用 g_uart7_dma_tx 缓冲，直至重新初始化。
+    // 停流失败进入故障态：禁止后续帧复用 g_uart9_dma_tx 缓冲，直至重新初始化。
     g_tx_stream_faulted = true;
     return false;
   }
-  DMA1->LIFCR = UART7_DMA_CLEAR;
+  DMA1->LIFCR = UART9_DMA_CLEAR;
 
   if (!ok) {
     // 异常中止时排空 TX FIFO 并等待正在移出的最后字节发送完毕，防止污染下一帧。
-    __HAL_UART_SEND_REQ(&g_huart7, UART_TXDATA_FLUSH_REQUEST);
+    __HAL_UART_SEND_REQ(&g_huart9, UART_TXDATA_FLUSH_REQUEST);
     const uint32_t drain_start = HAL_GetTick();
-    while ((READ_REG(UART7->ISR) & USART_ISR_TC) == 0U) {
+    while ((READ_REG(UART9->ISR) & USART_ISR_TC) == 0U) {
       if ((uint32_t)(HAL_GetTick() - drain_start) >= 2U) {
         break;
       }
     }
-    WRITE_REG(UART7->ICR, USART_ICR_TCCF);
+    WRITE_REG(UART9->ICR, USART_ICR_TCCF);
     return false;
   }
 
-  WRITE_REG(UART7->ICR, USART_ICR_TCCF);
+  WRITE_REG(UART9->ICR, USART_ICR_TCCF);
   return true;
 }
 
@@ -330,27 +330,27 @@ static bool receive_status(
 
 bool neck_servo_bus_init(neck_servo_bus_sleep_fn sleep_1ms_fn) {
   g_sleep_1ms_fn = sleep_1ms_fn;
-  HAL_NVIC_DisableIRQ(UART7_IRQn);
-  uart7_msp_init();
+  HAL_NVIC_DisableIRQ(UART9_IRQn);
+  uart9_msp_init();
 
-  memset(&g_huart7, 0, sizeof(g_huart7));
-  g_huart7.Instance = UART7;
-  g_huart7.Init.BaudRate = 1000000U;
-  g_huart7.Init.WordLength = UART_WORDLENGTH_8B;
-  g_huart7.Init.StopBits = UART_STOPBITS_1;
-  g_huart7.Init.Parity = UART_PARITY_NONE;
-  g_huart7.Init.Mode = UART_MODE_TX_RX;
-  g_huart7.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  g_huart7.Init.OverSampling = UART_OVERSAMPLING_16;
-  g_huart7.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-  g_huart7.Init.ClockPrescaler = UART_PRESCALER_DIV1;
-  g_huart7.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  memset(&g_huart9, 0, sizeof(g_huart9));
+  g_huart9.Instance = UART9;
+  g_huart9.Init.BaudRate = 1000000U;
+  g_huart9.Init.WordLength = UART_WORDLENGTH_8B;
+  g_huart9.Init.StopBits = UART_STOPBITS_1;
+  g_huart9.Init.Parity = UART_PARITY_NONE;
+  g_huart9.Init.Mode = UART_MODE_TX_RX;
+  g_huart9.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  g_huart9.Init.OverSampling = UART_OVERSAMPLING_16;
+  g_huart9.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  g_huart9.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  g_huart9.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
 
-  if (HAL_UART_Init(&g_huart7) != HAL_OK ||
-      HAL_UARTEx_SetTxFifoThreshold(&g_huart7, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK ||
-      HAL_UARTEx_SetRxFifoThreshold(&g_huart7, UART_RXFIFO_THRESHOLD_1_2) != HAL_OK ||
-      HAL_UARTEx_EnableFifoMode(&g_huart7) != HAL_OK) {
-    g_uart7_ready = false;
+  if (HAL_UART_Init(&g_huart9) != HAL_OK ||
+      HAL_UARTEx_SetTxFifoThreshold(&g_huart9, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK ||
+      HAL_UARTEx_SetRxFifoThreshold(&g_huart9, UART_RXFIFO_THRESHOLD_1_2) != HAL_OK ||
+      HAL_UARTEx_EnableFifoMode(&g_huart9) != HAL_OK) {
+    g_uart9_ready = false;
     return false;
   }
 
@@ -359,31 +359,31 @@ bool neck_servo_bus_init(neck_servo_bus_sleep_fn sleep_1ms_fn) {
   g_tx_state = NECK_TX_IDLE;
   g_tx_stream_faulted = false;
   memset((void *)&g_bus_stats, 0, sizeof(g_bus_stats));
-  CLEAR_BIT(UART7->CR1, USART_CR1_TCIE);
-  CLEAR_BIT(UART7->CR3, USART_CR3_DMAT);
+  CLEAR_BIT(UART9->CR1, USART_CR1_TCIE);
+  CLEAR_BIT(UART9->CR3, USART_CR3_DMAT);
   if (!stop_tx_dma_stream()) {
-    g_uart7_ready = false;
+    g_uart9_ready = false;
     return false;
   }
-  DMA1->LIFCR = UART7_DMA_CLEAR;
+  DMA1->LIFCR = UART9_DMA_CLEAR;
   // DMA1 Stream2 对应 DMAMUX1 Channel2：字节宽、源地址自增、普通单次发送模式。
-  DMAMUX1_Channel2->CCR = DMA_REQUEST_UART7_TX;
-  DMA1_Stream2->PAR = (uintptr_t)&UART7->TDR;
-  DMA1_Stream2->M0AR = (uintptr_t)g_uart7_dma_tx;
+  DMAMUX1_Channel2->CCR = DMA_REQUEST_UART9_TX;
+  DMA1_Stream2->PAR = (uintptr_t)&UART9->TDR;
+  DMA1_Stream2->M0AR = (uintptr_t)g_uart9_dma_tx;
   DMA1_Stream2->FCR = 0U;
 
-  __HAL_UART_SEND_REQ(&g_huart7, UART_RXDATA_FLUSH_REQUEST);
-  WRITE_REG(UART7->ICR,
+  __HAL_UART_SEND_REQ(&g_huart9, UART_RXDATA_FLUSH_REQUEST);
+  WRITE_REG(UART9->ICR,
             USART_ICR_IDLECF | USART_ICR_TCCF | USART_ICR_ORECF |
             USART_ICR_NECF | USART_ICR_FECF | USART_ICR_PECF);
-  NVIC_ClearPendingIRQ(UART7_IRQn);
+  NVIC_ClearPendingIRQ(UART9_IRQn);
   NVIC_ClearPendingIRQ(DMA1_Stream2_IRQn);
-  SET_BIT(UART7->CR3, USART_CR3_RXFTIE | USART_CR3_EIE);
-  SET_BIT(UART7->CR1, USART_CR1_IDLEIE);
+  SET_BIT(UART9->CR3, USART_CR3_RXFTIE | USART_CR3_EIE);
+  SET_BIT(UART9->CR1, USART_CR1_IDLEIE);
 
-  HAL_NVIC_SetPriority(UART7_IRQn, NECK_BUS_UART_IRQ_PRIO, 0U);
-  HAL_NVIC_EnableIRQ(UART7_IRQn);
-  g_uart7_ready = true;
+  HAL_NVIC_SetPriority(UART9_IRQn, NECK_BUS_UART_IRQ_PRIO, 0U);
+  HAL_NVIC_EnableIRQ(UART9_IRQn);
+  g_uart9_ready = true;
   return true;
 }
 
@@ -391,15 +391,15 @@ void neck_servo_bus_get_stats(neck_bus_stats_t *stats) {
   if (stats == NULL) {
     return;
   }
-  uart7_irq_lock();
+  uart9_irq_lock();
   *stats = g_bus_stats;
-  uart7_irq_unlock();
+  uart9_irq_unlock();
 }
 
 void neck_servo_bus_reset_stats(void) {
-  uart7_irq_lock();
+  uart9_irq_lock();
   memset((void *)&g_bus_stats, 0, sizeof(g_bus_stats));
-  uart7_irq_unlock();
+  uart9_irq_unlock();
 }
 
 static neck_bus_result_t bus_transfer_impl(
@@ -407,7 +407,7 @@ static neck_bus_result_t bus_transfer_impl(
     neck_servo_status_packet_t *status,
     neck_servo_protocol_result_t *proto_result) {
   (void)ctx;
-  if (!g_uart7_ready || frame == NULL || frame->length == 0U) {
+  if (!g_uart9_ready || frame == NULL || frame->length == 0U) {
     return NECK_BUS_TX_ERROR;
   }
   flush_rx();

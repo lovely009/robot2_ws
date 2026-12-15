@@ -105,7 +105,7 @@ async def ws_endpoint(
                     'client_ts_ms': msg.get('client_ts_ms'),
                     'server_ts_ms': int(time.time() * 1000),
                 }))
-            elif op in ('control:joint_target', 'sim:joint_target'):
+            elif op in ('control:joint_target', 'neck:joint_target', 'sim:joint_target'):
                 if ctx.control_mode != 'bench' or not ctx.lease.is_owner(cid, msg.get('token')):
                     await ws.send_text(json.dumps({
                         'op': 'error',
@@ -113,18 +113,18 @@ async def ws_endpoint(
                         'detail': '未持有控制权或页面只读',
                     }))
                     continue
-                if op == 'control:joint_target' and ctx.is_playback_active():
+                if op in ('control:joint_target', 'neck:joint_target') and ctx.is_playback_active():
                     await ws.send_text(json.dumps({
                         'op': 'error',
                         'code': 'playback_active',
                         'detail': '动作正在播放中，请先取消播放再发送关节目标',
                     }))
                     continue
-                topic = (
-                    '/control/joint_target'
-                    if op == 'control:joint_target'
-                    else '/robot_sim/joint_position_target'
-                )
+                topic = {
+                    'control:joint_target': '/control/joint_target',
+                    'neck:joint_target': '/neck/joint_target',
+                    'sim:joint_target': '/robot_sim/joint_position_target',
+                }[op]
                 try:
                     names, positions, velocities, efforts, stamp_ns, frame_id = (
                         parse_ws_joint_target(msg)

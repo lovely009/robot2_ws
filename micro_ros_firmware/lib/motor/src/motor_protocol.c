@@ -46,10 +46,10 @@ uint32_t motor_protocol_float_to_uint(double value, double low, double high,
     return 0U;
   }
   value = clamp_double(value, low, high);
-  uint32_t maximum = (UINT32_C(1) << bits) - 1U;
-  // 指南要求四舍五入；先 round 再按 raw 位宽钳制（不走 double→无符号截断）。
-  const int64_t rounded =
-      (int64_t)llround((value - low) * (double)maximum / (high - low));
+  const uint32_t maximum = (UINT32_C(1) << bits) - 1U;
+  // 非负值四舍五入：直接走硬件 FPU 截断（避免 37 轴×5 字段热路径进 newlib llround 软调用）。
+  const double scaled = (value - low) * (double)maximum / (high - low);
+  const int64_t rounded = (int64_t)(scaled + 0.5);
   return (uint32_t)clamp_i64(rounded, 0, (int64_t)maximum);
 }
 
@@ -63,10 +63,29 @@ static int32_t read_be_i16(const uint8_t *data) {
 
 static uint32_t cerb_symmetric_float_to_uint(double value, double limit,
     unsigned bits) {
-  double normalized = (clamp_double(value / limit, -1.0, 1.0) + 1.0) * 0.5;
-  uint32_t maximum = (UINT32_C(1) << bits) - 1U;
-  const int64_t rounded = (int64_t)llround(normalized * (double)maximum);
+  const double normalized = (clamp_double(value / limit, -1.0, 1.0) + 1.0) * 0.5;
+  const uint32_t maximum = (UINT32_C(1) << bits) - 1U;
+  const int64_t rounded = (int64_t)(normalized * (double)maximum + 0.5);
   return (uint32_t)clamp_i64(rounded, 0, (int64_t)maximum);
+}
+
+static uint32_t cerb_symmetric_float_to_uint_f(float value, float limit,
+    unsigned bits) {
+  float ratio = value / limit;
+  if (ratio < -1.0f) ratio = -1.0f;
+  else if (ratio > 1.0f) ratio = 1.0f;
+  const uint32_t maximum = (UINT32_C(1) << bits) - 1U;
+  const int32_t rounded = (int32_t)((ratio + 1.0f) * 0.5f * (float)maximum + 0.5f);
+  return (uint32_t)clamp_i32(rounded, 0, (int32_t)maximum);
+}
+
+static uint32_t cerb_unsigned_float_to_uint_f(float value, float high,
+    unsigned bits) {
+  if (value < 0.0f) value = 0.0f;
+  else if (value > high) value = high;
+  const uint32_t maximum = (UINT32_C(1) << bits) - 1U;
+  const int32_t rounded = (int32_t)(value * (float)maximum / high + 0.5f);
+  return (uint32_t)clamp_i32(rounded, 0, (int32_t)maximum);
 }
 
 bool motor_protocol_cerb_node_valid(unsigned node) {
@@ -238,6 +257,52 @@ bool motor_protocol_pack_cerb_mit_frame(
   return true;
 }
 
+bool motor_protocol_pack_cerb_mit_frame_f(
+    float position_rad, float velocity_rad_s, float kp, float kd,
+    float feedforward_nm, float position_limit_rad, float velocity_limit_rad_s,
+    float torque_limit_nm, float kp_limit, float kd_limit,
+    bool enabled, uint8_t out[12]) {
+  if (out == NULL ||
+      !isfinite(position_limit_rad) || !isfinite(velocity_limit_rad_s) ||
+      !isfinite(torque_limit_nm) || !isfinite(kp_limit) || !isfinite(kd_limit) ||
+      !(position_limit_rad > 0.0f) || !(velocity_limit_rad_s > 0.0f) ||
+      !(torque_limit_nm > 0.0f) || !(kp_limit > 0.0f) || !(kd_limit > 0.0f) ||
+      !isfinite(2.0f * position_limit_rad) ||
+      !isfinite(2.0f * velocity_limit_rad_s) ||
+      !isfinite(2.0f * torque_limit_nm) ||
+      !isfinite(position_rad) || !isfinite(velocity_rad_s) ||
+      !isfinite(kp) || !isfinite(kd) || !isfinite(feedforward_nm)) {
+    return false;
+  }
+
+  const uint32_t position = cerb_symmetric_float_to_uint_f(
+      position_rad, position_limit_rad, 16U);
+  const uint32_t velocity = cerb_symmetric_float_to_uint_f(
+      velocity_rad_s, velocity_limit_rad_s, 12U);
+  const uint32_t kp_raw = cerb_unsigned_float_to_uint_f(kp, kp_limit, 12U);
+  const uint32_t kd_raw = cerb_unsigned_float_to_uint_f(kd, kd_limit, 12U);
+  const uint32_t torque = cerb_symmetric_float_to_uint_f(
+      feedforward_nm, torque_limit_nm, 12U);
+
+  if ((position | velocity | kp_raw | kd_raw | torque) == 0U) {
+    return false;
+  }
+
+  out[0] = (uint8_t)((enabled ? 0xc0U : 0x00U) | 0x0cU);
+  out[1] = (uint8_t)(position >> 8U);
+  out[2] = (uint8_t)position;
+  out[3] = (uint8_t)(velocity >> 4U);
+  out[4] = (uint8_t)((velocity << 4U) | (kp_raw >> 8U));
+  out[5] = (uint8_t)kp_raw;
+  out[6] = (uint8_t)(kd_raw >> 4U);
+  out[7] = (uint8_t)((kd_raw << 4U) | (torque >> 8U));
+  out[8] = (uint8_t)torque;
+  out[9] = 0U;
+  out[10] = 0U;
+  out[11] = 0U;
+  return true;
+}
+
 bool motor_protocol_unpack_cerb_feedback(
     const uint8_t *data, size_t size, motor_protocol_joint_state_t *state) {
   if (data == NULL || size != 12U || state == NULL ||
@@ -250,6 +315,23 @@ bool motor_protocol_unpack_cerb_feedback(
   return true;
 }
 
+bool motor_protocol_unpack_cerb_feedback_f(
+    const uint8_t *data, size_t size,
+    float *position_rad, float *motor_velocity_rad_s, float *current_a) {
+  if (data == NULL || size != 12U ||
+      position_rad == NULL || motor_velocity_rad_s == NULL || current_a == NULL ||
+      (data[11] & 0x20U) != 0U) {
+    return false;
+  }
+  static const float kPosScale = (float)(MOTOR_PROTOCOL_PI / 32768.0);
+  static const float kVelScale = (float)(2.0 * MOTOR_PROTOCOL_PI / 60.0);
+  static const float kCurScale = (float)MOTOR_PROTOCOL_CERB_CURRENT_CODE_A;
+  *position_rad = (float)read_be_i16(data) * kPosScale;
+  *motor_velocity_rad_s = (float)read_be_i16(data + 2U) * kVelScale;
+  *current_a = (float)read_be_i16(data + 4U) * kCurScale;
+  return true;
+}
+
 // data[8..9] 电机线圈温度：大端 int16，单位 0.1 °C。与运动量解码分开，
 // 因为故障帧（data[11] bit5）里运动量不可信而温度恰恰是故障时最该看的量。
 float motor_protocol_cerb_feedback_temperature_c(const uint8_t *data,
@@ -257,22 +339,23 @@ float motor_protocol_cerb_feedback_temperature_c(const uint8_t *data,
   if (data == NULL || size != 12U) {
     return NAN;
   }
-  return (float)(read_be_i16(data + 8U) / 10.0);
+  return (float)read_be_i16(data + 8U) * 0.1f;
 }
 
 // ===========================================================================
 // VAXOR：25/30 mm MIT 与自主状态反馈
 // ===========================================================================
 static uint16_t vaxor_velocity_to_code(double velocity_rad_s) {
-  const double raw =
-      velocity_rad_s * 60.0 / (2.0 * MOTOR_PROTOCOL_PI) * 10.0;
+  static const float kScale = (float)(60.0 / (2.0 * MOTOR_PROTOCOL_PI) * 10.0);
+  const float raw = (float)velocity_rad_s * kScale;
   int32_t rpm10 = 0;
-  if (raw <= (double)(-MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT)) {
+  if (raw <= (float)(-MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT)) {
     rpm10 = -MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT;
-  } else if (raw >= (double)MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT) {
+  } else if (raw >= (float)MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT) {
     rpm10 = MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT;
   } else if (isfinite(raw)) {
-    rpm10 = (int32_t)clamp_i64(llround(raw),
+    const int32_t rounded = (int32_t)(raw >= 0.0f ? raw + 0.5f : raw - 0.5f);
+    rpm10 = clamp_i32(rounded,
         -MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT,
         MOTOR_PROTOCOL_VAXOR_VELOCITY_CODE_LIMIT);
   }
@@ -305,14 +388,16 @@ static double vaxor_code_to_position(uint32_t code) {
 }
 
 static uint16_t vaxor_current_to_code(double current_a) {
-  const double raw_d = current_a / MOTOR_PROTOCOL_VAXOR_CURRENT_SCALE_A;
+  static const float kInvScale = (float)(1.0 / MOTOR_PROTOCOL_VAXOR_CURRENT_SCALE_A);
+  const float raw_f = (float)current_a * kInvScale;
   int32_t raw = 0;
-  if (raw_d <= -32768.0) {
+  if (raw_f <= -32768.0f) {
     raw = -32768;
-  } else if (raw_d >= 32767.0) {
+  } else if (raw_f >= 32767.0f) {
     raw = 32767;
-  } else if (isfinite(raw_d)) {
-    raw = (int32_t)clamp_i64(llround(raw_d), -32768, 32767);
+  } else if (isfinite(raw_f)) {
+    const int32_t rounded = (int32_t)(raw_f >= 0.0f ? raw_f + 0.5f : raw_f - 0.5f);
+    raw = clamp_i32(rounded, -32768, 32767);
   }
   return (uint16_t)(raw + 0x8000);
 }
@@ -345,14 +430,16 @@ void motor_protocol_pack_vaxor_command(const motor_protocol_joint_command_t *com
     uint8_t out[12]) {
   uint32_t position = vaxor_position_to_code(command->position);
   uint16_t velocity = vaxor_velocity_to_code(command->velocity);
-  const double kp_d = isfinite(command->kp)
-      ? clamp_double(command->kp / MOTOR_PROTOCOL_VAXOR_KP_SCALE, 0.0, 65535.0)
-      : 0.0;
-  const double kd_d = isfinite(command->kd)
-      ? clamp_double(command->kd / MOTOR_PROTOCOL_VAXOR_KD_SCALE, 0.0, 65535.0)
-      : 0.0;
-  uint16_t kp = (uint16_t)clamp_i64(llround(kp_d), 0, 0xffff);
-  uint16_t kd = (uint16_t)clamp_i64(llround(kd_d), 0, 0xffff);
+  float kp_f = isfinite((float)command->kp)
+      ? (float)command->kp * (float)(1.0 / MOTOR_PROTOCOL_VAXOR_KP_SCALE) : 0.0f;
+  if (kp_f < 0.0f) kp_f = 0.0f;
+  else if (kp_f > 65535.0f) kp_f = 65535.0f;
+  float kd_f = isfinite((float)command->kd)
+      ? (float)command->kd * (float)(1.0 / MOTOR_PROTOCOL_VAXOR_KD_SCALE) : 0.0f;
+  if (kd_f < 0.0f) kd_f = 0.0f;
+  else if (kd_f > 65535.0f) kd_f = 65535.0f;
+  uint16_t kp = (uint16_t)clamp_i32((int32_t)(kp_f + 0.5f), 0, 0xffff);
+  uint16_t kd = (uint16_t)clamp_i32((int32_t)(kd_f + 0.5f), 0, 0xffff);
   uint16_t current = vaxor_current_to_code(command->feedforward);
   write_le(out, position, 4U);
   write_le(out + 4U, velocity, 2U);

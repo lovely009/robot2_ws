@@ -1,8 +1,16 @@
-import { controlGroups, controlSessionError, jointControlError } from './joint_control';
+import {
+  controlGroups,
+  controlSessionError,
+  getNeckJointLimits,
+  hasNeckSubsystem,
+  jointControlError,
+  neckControlError,
+  neckJointNames,
+} from './joint_control';
 import { getJointLimits } from './joint_limits';
 import { policyControlError } from './motor_state';
 
-export type BodyRegion = 'left_arm' | 'right_arm' | 'waist_hips' | 'left_leg' | 'right_leg' | 'other';
+export type BodyRegion = 'left_arm' | 'right_arm' | 'waist_hips' | 'left_leg' | 'right_leg' | 'neck' | 'other';
 export type RegionPresetId = 'all' | 'upper' | 'arms' | 'legs';
 export type LiveFollowMode = 'host' | 'sim_external' | 'none';
 export type LiveFollowPhase = 'idle' | 'ramping' | 'tracking' | 'paused';
@@ -13,12 +21,13 @@ export const REGION_LABELS: Record<BodyRegion, string> = {
   waist_hips: '腰胯',
   left_leg: '左腿',
   right_leg: '右腿',
+  neck: '颈部',
   other: '其他',
 };
 
 export const REGION_PRESETS: { id: RegionPresetId; label: string; regions: BodyRegion[] }[] = [
-  { id: 'all', label: '全身', regions: ['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'other'] },
-  { id: 'upper', label: '上半身', regions: ['left_arm', 'right_arm', 'waist_hips', 'other'] },
+  { id: 'all', label: '全身', regions: ['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'neck', 'other'] },
+  { id: 'upper', label: '上半身', regions: ['left_arm', 'right_arm', 'waist_hips', 'neck', 'other'] },
   { id: 'arms', label: '双臂', regions: ['left_arm', 'right_arm'] },
   { id: 'legs', label: '双腿', regions: ['left_leg', 'right_leg'] },
 ];
@@ -49,6 +58,7 @@ export function classifyJointRegion(jointName: string): BodyRegion {
   if (/^(waist|pelvis|torso|spine|hips)_/i.test(jointName)) return 'waist_hips';
   if (/^left_(hip|knee|shank|ankle|leg|foot)/i.test(jointName)) return 'left_leg';
   if (/^right_(hip|knee|shank|ankle|leg|foot)/i.test(jointName)) return 'right_leg';
+  if (/^(neck|head)_/i.test(jointName)) return 'neck';
   return 'other';
 }
 
@@ -131,58 +141,86 @@ export function detectLiveFollowTarget(
   }
 
   const sessionErr = controlSessionError(state, activeModel, now);
-  if (sessionErr) {
-    return emptyTargetStatus(sessionErr);
-  }
-
-  const controlledSet = new Set<string>(state.transmissionStatus?.data?.joint_names || []);
   const liveSet = controlJointNames.length > 0 ? new Set(controlJointNames) : null;
-  const groups = controlGroups(state) || [];
-  const modelJointByName = new Map<string, any>(
-    (state.modelJoints || []).map((j: any) => [j.name, j]),
-  );
-
   const readyGroups: ReadyControlGroup[] = [];
   const readyJoints: string[] = [];
   const boundsByJoint: Record<string, JointBoundsRange> = {};
-  let firstFailureReason = '';
+  let firstFailureReason = sessionErr;
 
-  for (const group of groups) {
-    const joints: string[] = Array.isArray(group?.joints) ? group.joints : [];
-    if (!joints.length) continue;
-    if (!joints.every(j => controlledSet.has(j))) continue;
-    if (liveSet && !joints.every(j => liveSet.has(j))) continue;
+  if (!sessionErr) {
+    const controlledSet = new Set<string>(state.transmissionStatus?.data?.joint_names || []);
+    const groups = controlGroups(state) || [];
+    const modelJointByName = new Map<string, any>(
+      (state.modelJoints || []).map((j: any) => [j.name, j]),
+    );
 
-    const motorIds = (group.motors || []).map((m: any) => Number(m.id));
-    let groupError = policyControlError(state, motorIds);
-    const groupBounds: Record<string, JointBoundsRange> = {};
+    for (const group of groups) {
+      const joints: string[] = Array.isArray(group?.joints) ? group.joints : [];
+      if (!joints.length) continue;
+      if (!joints.every(j => controlledSet.has(j))) continue;
+      if (liveSet && !joints.every(j => liveSet.has(j))) continue;
 
-    if (!groupError) {
+      const motorIds = (group.motors || []).map((m: any) => Number(m.id));
+      let groupError = policyControlError(state, motorIds);
+      const groupBounds: Record<string, JointBoundsRange> = {};
+
+      if (!groupError) {
+        for (const j of joints) {
+          const err = jointControlError(state, activeModel, j, now);
+          if (err) {
+            groupError = err;
+            break;
+          }
+          const modelJoint = modelJointByName.get(j);
+          const bounds = modelJoint ? getJointLimits(state, activeModel, modelJoint) : { lower: null, upper: null, error: `关节 ${j} 限位未加载` };
+          if (bounds.error || bounds.lower === null || bounds.upper === null || bounds.lower > bounds.upper) {
+            groupError = bounds.error || `关节 ${j} 缺少有效限位`;
+            break;
+          }
+          groupBounds[j] = { lower: bounds.lower, upper: bounds.upper };
+        }
+      }
+
+      if (groupError) {
+        if (!firstFailureReason) firstFailureReason = groupError;
+        continue;
+      }
+
+      readyGroups.push({ name: String(group.name || joints.join('+')), joints: [...joints] });
       for (const j of joints) {
-        const err = jointControlError(state, activeModel, j, now);
-        if (err) {
-          groupError = err;
-          break;
-        }
-        const modelJoint = modelJointByName.get(j);
-        const bounds = modelJoint ? getJointLimits(state, activeModel, modelJoint) : { lower: null, upper: null, error: `关节 ${j} 限位未加载` };
-        if (bounds.error || bounds.lower === null || bounds.upper === null || bounds.lower > bounds.upper) {
-          groupError = bounds.error || `关节 ${j} 缺少有效限位`;
-          break;
-        }
-        groupBounds[j] = { lower: bounds.lower, upper: bounds.upper };
+        readyJoints.push(j);
+        boundsByJoint[j] = groupBounds[j]!;
       }
     }
+  }
 
-    if (groupError) {
-      if (!firstFailureReason) firstFailureReason = groupError;
-      continue;
-    }
-
-    readyGroups.push({ name: String(group.name || joints.join('+')), joints: [...joints] });
-    for (const j of joints) {
-      readyJoints.push(j);
-      boundsByJoint[j] = groupBounds[j]!;
+  // Independent neck subsystem (routes to /neck/joint_target)
+  if (hasNeckSubsystem(state, activeModel)) {
+    const neckJoints = neckJointNames(state, activeModel);
+    if (neckJoints.length && (!liveSet || neckJoints.every(j => liveSet.has(j)))) {
+      const neckErr = neckControlError(state, activeModel, undefined, now);
+      if (!neckErr) {
+        const neckBounds: Record<string, JointBoundsRange> = {};
+        let boundsOk = true;
+        for (const j of neckJoints) {
+          const b = getNeckJointLimits(state, activeModel, j);
+          if (b.error || b.lower === null || b.upper === null || b.lower > b.upper) {
+            boundsOk = false;
+            if (!firstFailureReason) firstFailureReason = b.error || `颈部关节 ${j} 缺少有效限位`;
+            break;
+          }
+          neckBounds[j] = { lower: b.lower, upper: b.upper };
+        }
+        if (boundsOk) {
+          readyGroups.push({ name: 'neck', joints: [...neckJoints] });
+          for (const j of neckJoints) {
+            readyJoints.push(j);
+            boundsByJoint[j] = neckBounds[j]!;
+          }
+        }
+      } else if (!firstFailureReason) {
+        firstFailureReason = neckErr;
+      }
     }
   }
 
@@ -296,13 +334,14 @@ export interface LiveFollowStepInput {
 }
 
 export interface LiveFollowPublishPayload {
-  topic: 'jointTarget' | 'simJointTarget';
+  topic: 'jointTarget' | 'neckJointTarget' | 'simJointTarget';
   message: Record<string, any>;
 }
 
 export interface LiveFollowStepResult {
   previewControlPositions: number[];
   publish: LiveFollowPublishPayload | null;
+  publishes: LiveFollowPublishPayload[];
   disarmed: boolean;
   shouldReleaseHold: boolean;
   disarmReason: string;
@@ -480,6 +519,7 @@ export class LiveFollowController {
       return {
         previewControlPositions: mirrored,
         publish: null,
+        publishes: [],
         disarmed: false,
         shouldReleaseHold: false,
         disarmReason: '',
@@ -491,6 +531,7 @@ export class LiveFollowController {
       return {
         previewControlPositions: mirrored,
         publish: null,
+        publishes: [],
         disarmed: true,
         shouldReleaseHold: res.shouldReleaseHold,
         disarmReason: res.reason,
@@ -502,6 +543,7 @@ export class LiveFollowController {
       return {
         previewControlPositions: mirrored,
         publish: null,
+        publishes: [],
         disarmed: true,
         shouldReleaseHold: res.shouldReleaseHold,
         disarmReason: res.reason,
@@ -559,42 +601,72 @@ export class LiveFollowController {
       return Number.isFinite(measured) ? measured! : 0;
     });
 
-    let publish: LiveFollowPublishPayload | null = null;
+    const publishes: LiveFollowPublishPayload[] = [];
     if (input.now - this._lastPublishMs >= this._publishIntervalMs) {
       this._lastPublishMs = input.now;
-      const positions = input.activeJoints.map(j => this.lastCommanded[j] ?? 0);
       if (this._mode === 'host') {
-        publish = {
-          topic: 'jointTarget',
-          message: {
-            header: {
-              stamp: {
-                sec: Math.floor(input.now / 1000),
-                nanosec: Math.floor((input.now % 1000) * 1e6),
-              },
-              frame_id: '',
-            },
-            name: [...input.activeJoints],
-            position: positions,
-            velocity: [],
-            effort: [],
+        const bodyJoints: string[] = [];
+        const bodyPositions: number[] = [];
+        const neckJoints: string[] = [];
+        const neckPositions: number[] = [];
+        for (const j of input.activeJoints) {
+          const val = this.lastCommanded[j] ?? 0;
+          if (classifyJointRegion(j) === 'neck') {
+            neckJoints.push(j);
+            neckPositions.push(val);
+          } else {
+            bodyJoints.push(j);
+            bodyPositions.push(val);
+          }
+        }
+        const header = {
+          stamp: {
+            sec: Math.floor(input.now / 1000),
+            nanosec: Math.floor((input.now % 1000) * 1e6),
           },
+          frame_id: '',
         };
+        if (bodyJoints.length) {
+          publishes.push({
+            topic: 'jointTarget',
+            message: {
+              header,
+              name: bodyJoints,
+              position: bodyPositions,
+              velocity: [],
+              effort: [],
+            },
+          });
+        }
+        if (neckJoints.length) {
+          publishes.push({
+            topic: 'neckJointTarget',
+            message: {
+              header,
+              name: neckJoints,
+              position: neckPositions,
+              velocity: [],
+              effort: [],
+            },
+          });
+        }
       } else if (this._mode === 'sim_external') {
-        publish = {
+        const positions = input.activeJoints.map(j => this.lastCommanded[j] ?? 0);
+        publishes.push({
           topic: 'simJointTarget',
           message: {
             header: { frame_id: input.sessionId },
             name: [...input.activeJoints],
             position: positions,
           },
-        };
+        });
       }
     }
 
     return {
       previewControlPositions,
-      publish,
+      publish: publishes[0] ?? null,
+      publishes,
       disarmed: false,
       shouldReleaseHold: false,
       disarmReason: '',

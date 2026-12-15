@@ -25,6 +25,8 @@ void bsp_can_init(void);
 void can_filter_init(void);
 bool can_bsp_bus_ready(uint8_t bus_index);
 void can_bsp_poll_can4(uint32_t now_ms);
+void can_bsp_poll_can4_budget(uint32_t now_ms, bool is_control_boundary,
+    uint32_t ctrl_period_ms);
 
 // 总线 RX ring 访问（任务侧批量弹出；ISR 在内部写入）。
 can_rx_ring_t *can_bsp_rx_ring(uint8_t bus_index);

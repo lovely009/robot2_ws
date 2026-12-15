@@ -187,6 +187,34 @@ static neck_bus_result_t set_torque(
   return result;
 }
 
+static neck_bus_result_t read_u8_retry(
+    neck_servo_core_t *core, uint8_t id, uint8_t address, uint8_t *value,
+    uint8_t attempts) {
+  neck_bus_result_t result = NECK_BUS_TIMEOUT;
+  for (uint8_t i = 0U; i < attempts; ++i) {
+    result = read_u8(core, id, address, value);
+    if (result != NECK_BUS_TIMEOUT || core->estop_requested ||
+        bus_estop_pending(core)) {
+      break;
+    }
+  }
+  return result;
+}
+
+static neck_bus_result_t read_u16_retry(
+    neck_servo_core_t *core, uint8_t id, uint8_t address, uint16_t *value,
+    uint8_t attempts) {
+  neck_bus_result_t result = NECK_BUS_TIMEOUT;
+  for (uint8_t i = 0U; i < attempts; ++i) {
+    result = read_u16(core, id, address, value);
+    if (result != NECK_BUS_TIMEOUT || core->estop_requested ||
+        bus_estop_pending(core)) {
+      break;
+    }
+  }
+  return result;
+}
+
 static bool safe_disable(neck_servo_core_t *core, uint8_t id) {
   if (!expected_id(id)) {
     return false;
@@ -195,7 +223,8 @@ static bool safe_disable(neck_servo_core_t *core, uint8_t id) {
   uint8_t state = 1U;
   const bool sent = set_torque(core, id, false) == NECK_BUS_OK;
   const bool confirmed =
-      read_u8(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &state) == NECK_BUS_OK &&
+      read_u8_retry(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &state, 2U) ==
+          NECK_BUS_OK &&
       state == 0U;
   axis->safe_enabled = 0U;
   axis->command_active = 0U;
@@ -308,17 +337,27 @@ static neck_fault_code_t read_encoder_position(
   return NECK_FAULT_NONE;
 }
 
+static neck_fault_code_t read_safe_position_retry(
+    neck_servo_core_t *core, uint8_t id, int16_t *position, uint8_t attempts) {
+  neck_fault_code_t code = NECK_FAULT_FEEDBACK_INVALID;
+  for (uint8_t i = 0U; i < attempts; ++i) {
+    bool io_err = false;
+    code = read_encoder_position(core, id, position, &io_err);
+    if (code == NECK_FAULT_NONE) {
+      return position_in_limits(&core->axes[id - 1U], *position)
+                 ? NECK_FAULT_NONE
+                 : NECK_FAULT_FEEDBACK_INVALID;
+    }
+    if (!io_err || core->estop_requested || bus_estop_pending(core)) {
+      return code;
+    }
+  }
+  return code;
+}
+
 static neck_fault_code_t read_safe_position(
     neck_servo_core_t *core, uint8_t id, int16_t *position) {
-  bool io_err = false;
-  const neck_fault_code_t code =
-      read_encoder_position(core, id, position, &io_err);
-  if (code != NECK_FAULT_NONE) {
-    return code;
-  }
-  return position_in_limits(&core->axes[id - 1U], *position)
-             ? NECK_FAULT_NONE
-             : NECK_FAULT_FEEDBACK_INVALID;
+  return read_safe_position_retry(core, id, position, 1U);
 }
 
 static neck_fault_code_t read_stable_position(
@@ -898,7 +937,8 @@ static neck_fault_code_t read_held_axis(
     neck_servo_core_t *core, uint8_t id, bool verify_torque) {
   neck_servo_axis_t *axis = &core->axes[id - 1U];
   int16_t position = 0;
-  const neck_fault_code_t code = read_safe_position(core, id, &position);
+  const neck_fault_code_t code =
+      read_safe_position_retry(core, id, &position, 2U);
   if (code != NECK_FAULT_NONE) {
     return code;
   }
@@ -909,7 +949,8 @@ static neck_fault_code_t read_held_axis(
   }
   uint8_t torque = 0U;
   if (verify_torque &&
-      (read_u8(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque) != NECK_BUS_OK ||
+      (read_u8_retry(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque, 2U) !=
+           NECK_BUS_OK ||
        torque != 1U)) {
     return NECK_FAULT_ENABLE_FAIL;
   }
@@ -935,8 +976,9 @@ static bool safe_enable(
   uint8_t torque = 1U;
 
   if (axis->safe_enabled != 0U) {
-    if (read_safe_position(core, id, &after) == NECK_FAULT_NONE &&
-        read_u8(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque) == NECK_BUS_OK &&
+    if (read_safe_position_retry(core, id, &after, 2U) == NECK_FAULT_NONE &&
+        read_u8_retry(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque, 2U) ==
+            NECK_BUS_OK &&
         torque == 1U) {
       remember_position(core, id, after);
       if (position_out != NULL) {
@@ -990,15 +1032,16 @@ static bool safe_enable(
     group_fault(core, id, NECK_FAULT_ENABLE_FAIL);
     return false;
   }
-  if (read_safe_position(core, id, &after) != NECK_FAULT_NONE ||
+  if (read_safe_position_retry(core, id, &after, 2U) != NECK_FAULT_NONE ||
       position_distance(position, after) > NECK_SERVO_ENABLE_DRIFT_LIMIT) {
     group_fault(core, id, NECK_FAULT_ENABLE_FAIL);
     return false;
   }
-  if (read_u16(core, id, NECK_SERVO_REG_GOAL_POSITION_L, &goal_encoded) !=
+  if (read_u16_retry(core, id, NECK_SERVO_REG_GOAL_POSITION_L, &goal_encoded, 2U) !=
           NECK_BUS_OK ||
       goal_encoded != (uint16_t)position ||
-      read_u8(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque) != NECK_BUS_OK ||
+      read_u8_retry(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque, 2U) !=
+          NECK_BUS_OK ||
       torque > 1U) {
     group_fault(core, id, NECK_FAULT_ENABLE_FAIL);
     return false;
@@ -1018,7 +1061,7 @@ static bool safe_enable(
       (void)disable_group(core, ALL_AXES_MASK);
       return false;
     }
-    if (read_safe_position(core, id, &after) != NECK_FAULT_NONE ||
+    if (read_safe_position_retry(core, id, &after, 2U) != NECK_FAULT_NONE ||
         position_distance(position, after) > NECK_SERVO_ENABLE_DRIFT_LIMIT) {
       group_fault(core, id, NECK_FAULT_ENABLE_FAIL);
       return false;
@@ -1038,7 +1081,8 @@ static bool safe_enable(
     bus_delay_ms(core, NECK_SERVO_ENABLE_SAMPLE_MS);
   }
 
-  if (read_u8(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque) != NECK_BUS_OK ||
+  if (read_u8_retry(core, id, NECK_SERVO_REG_TORQUE_ENABLE, &torque, 2U) !=
+          NECK_BUS_OK ||
       torque != 1U) {
     group_fault(core, id, NECK_FAULT_ENABLE_FAIL);
     return false;
@@ -1806,4 +1850,22 @@ void neck_servo_core_copy_state(
     out->uart_rx_overflows = stats.rx_overflow_count;
     out->uart_errors = stats.uart_error_count;
   }
+}
+
+bool neck_servo_snapshot_has_active_torque(
+    const neck_servo_state_snapshot_t *snap) {
+  if (snap == NULL) {
+    return true;
+  }
+  return snap->enabled_mask != 0U ||
+      ((snap->torque_unknown_mask & snap->detected_mask) != 0U);
+}
+
+bool neck_servo_snapshot_is_safe_for_dfu(
+    const neck_servo_state_snapshot_t *snap) {
+  if (snap == NULL ||
+      snap->startup_state == (uint8_t)NECK_STARTUP_CHECKING) {
+    return false;
+  }
+  return !neck_servo_snapshot_has_active_torque(snap);
 }

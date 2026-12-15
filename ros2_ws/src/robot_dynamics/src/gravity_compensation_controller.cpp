@@ -92,7 +92,7 @@ CallbackReturn GravityCompensationController::on_init() {
     auto_declare<std::string>("collision_urdf_file", "");
     auto_declare<std::string>("collision_srdf_file", "");
     auto_declare<bool>("collision_enabled", false);
-    auto_declare<double>("collision_margin_m", 0.01);
+    auto_declare<double>("collision_margin_m", 0.020);
     auto_declare<double>("collision_stiffness", 600.0);
     auto_declare<double>("collision_damping", 20.0);
     auto_declare<double>("collision_max_force_n", 12.0);

@@ -15,6 +15,7 @@ export interface ControlStateCache {
   session: number;
   sourceTimeNs: number;
   sequence: number;
+  stopGeneration?: number;
   byId: Map<number, any>;
 }
 
@@ -45,10 +46,11 @@ export function applyControlState(cache: ControlStateCache, message: any, now = 
     byId.set(s.motor_id, { ...s });
   }
   const sourceTimeNs = headerStampNs(message);
+  const stopGeneration = uint(message.stop_generation) ? Number(message.stop_generation) : undefined;
   Object.assign(cache, {
     valid: true, at: now, session: message.session_id,
     sourceTimeNs: sourceTimeNs > 0 ? sourceTimeNs : 0,
-    sequence: message.sequence, byId,
+    sequence: message.sequence, stopGeneration, byId,
   });
   return true;
 }

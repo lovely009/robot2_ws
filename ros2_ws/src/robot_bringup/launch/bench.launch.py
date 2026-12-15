@@ -74,6 +74,17 @@ def generate_launch_description():
         }],
     )
 
+    neck_controller = Node(
+        package='robot_bringup',
+        executable='neck_controller',
+        name='neck_controller',
+        output='screen',
+        parameters=[{
+            'model_dir': LaunchConfiguration('model_dir'),
+            'model': 'robot2',
+        }],
+    )
+
     return LaunchDescription([
         DeclareLaunchArgument('model_dir', default_value=model_dir,
                               description='模型包根目录（含 models/）：臂视图几何与'
@@ -96,6 +107,7 @@ def generate_launch_description():
                               description='固件实测 TF 的模型；空值不启动，仿真时保持为空。'),
 
         control_arbiter,
+        neck_controller,
         action_player,
 
         IncludeLaunchDescription(

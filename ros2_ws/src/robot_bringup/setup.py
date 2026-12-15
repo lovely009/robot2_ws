@@ -28,6 +28,7 @@ setup(
             'bench_manager = bench_manager.node:main',
             'control_arbiter = control_arbiter.node:main',
             'action_player = action_player.node:main',
+            'neck_controller = neck_controller.node:main',
         ],
     },
 )

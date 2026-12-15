@@ -32,7 +32,7 @@ def _display_nodes(context):
     gui = LaunchConfiguration("joint_state_gui").perform(context)
     publisher = "joint_state_publisher_gui" if gui == "true" or (gui == "auto" and not standing) \
         else "joint_state_publisher"
-    urdf_name = f"{model}.standing.urdf" if standing else f"{model}.urdf"
+    urdf_name = f"{model}.urdf"
     robot_description = ParameterValue((model_dir / "urdf" / urdf_name).read_text(), value_type=str)
     joint_parameters = {"robot_description": robot_description}
     rviz_arguments = ["-d", LaunchConfiguration("rviz_config")]

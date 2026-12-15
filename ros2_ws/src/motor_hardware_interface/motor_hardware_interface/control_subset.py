@@ -15,20 +15,14 @@ def materialize_control_subset(config_file, motor_ids, directory):
         raise ValueError('motor_ids 必须唯一且在 1..64 内')
     model = Model.load(str(source))
     configured = list(model.actuator_ids.values())
-    if (not 0 < len(configured) <= 48 or len(set(configured)) != len(configured)
+    if (not 0 < len(configured) <= 37 or len(set(configured)) != len(configured)
             or any(not 1 <= value <= 64 for value in configured)):
-        raise ValueError('模型 motor_id 必须唯一、在 1..64 内且最多 48 台')
+        raise ValueError('模型 motor_id 必须唯一、在 1..64 内且最多 37 台')
     wanted = set(ids)
     if not wanted <= set(model.actuator_ids.values()):
         raise ValueError('motor_ids 包含模型以外的电机')
     document = yaml.safe_load(source.read_text())
     hardware = document['motor_hardware']
-    can_motor_count = sum(
-        1 for spec in (hardware.get('motors') or {}).values()
-        if isinstance(spec, dict) and spec.get('neck_servo_id') in (None, '')
-    )
-    if can_motor_count > 37:
-        raise ValueError('CAN 电机总数不得超过 Schema 8 上限 37 台')
     disabled_groups = {
         str(g) for g in (hardware.get('disabled_groups') or [])
         if isinstance(g, str) and g

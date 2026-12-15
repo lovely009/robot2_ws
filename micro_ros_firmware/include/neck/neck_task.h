@@ -24,7 +24,7 @@ void neck_task_request_stop_all(void);
 // micro-ROS 新会话建立时清空遗留未发送命令，保持当前保持状态不变。
 void neck_task_on_session_reset(void);
 
-// 单槽异步服务邮箱：仅允许串行由 neck_servo 任务访问 UART7。
+// 单槽异步服务邮箱：仅允许串行由 neck_servo 任务访问 UART9。
 bool neck_task_submit_service(
     const neck_servo_service_req_t *req, uint32_t *out_req_id);
 bool neck_task_poll_service_result(

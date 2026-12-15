@@ -33,8 +33,6 @@ class FeedbackInventory:
     def __init__(self):
         self.message = None
         self.received = 0.
-        self._neck_message = None
-        self._neck_received = 0.
         self.last_reject_reason = ''
         self.last_reject_skew_ms = 0.0
 
@@ -72,25 +70,6 @@ class FeedbackInventory:
         self.message, self.received = message, now
         return True
 
-    def observe_neck(self, message, now_ns=None, now=None):
-        now_ns = time.time_ns() if now_ns is None else now_ns
-        now = time.monotonic() if now is None else now
-        if not message or not message.sequence:
-            return False
-        previous = self._neck_message
-        stamp_ns = _header_stamp_ns(message)
-        skew_ns = now_ns - stamp_ns
-        if skew_ns < -20_000_000 or skew_ns > 300_000_000:
-            return False
-        if previous and (
-            (message.session_id and previous.session_id and message.session_id < previous.session_id)
-            or (message.session_id == previous.session_id
-                and not 0 < (message.sequence - previous.sequence) % 2**32 < 2**31)
-        ):
-            return False
-        self._neck_message, self._neck_received = message, now
-        return True
-
     def current(self, now_ns=None, now=None):
         now_ns = time.time_ns() if now_ns is None else now_ns
         now = time.monotonic() if now is None else now
@@ -107,16 +86,6 @@ class FeedbackInventory:
                     and state.control_lifecycle not in (1, 10)
                     and state.state_age_ms + max(0, age) / 1_000_000 < 300
                 )
-        neck = self._neck_message
-        if neck:
-            neck_age = now_ns - _header_stamp_ns(neck)
-            if (0 <= now - self._neck_received <= .3 and -20_000_000 <= neck_age <= 300_000_000
-                    and (session_id == 0 or not neck.session_id or neck.session_id == session_id)):
-                if session_id == 0 and neck.session_id:
-                    session_id = neck.session_id
-                for bit in range(8):
-                    if (int(neck.online_mask) >> bit) & 1:
-                        ids.add(38 + bit)
         return sorted(ids), session_id
 
     def faulted(self, now_ns=None, now=None):
@@ -190,9 +159,9 @@ class FirmwareFeedbackManager:
             raise ValueError(f'模型 {model} 缺少电机配置或 URDF')
         transmission = Model.load(str(driver))
         ids = list(transmission.actuator_ids.values())
-        if (not 0 < len(ids) <= 48 or len(set(ids)) != len(ids)
+        if (not 0 < len(ids) <= 37 or len(set(ids)) != len(ids)
                 or any(not 1 <= mid <= 64 for mid in ids)):
-            raise ValueError('固件映射 motor_id 必须唯一、在 1..64 内且最多 48 台')
+            raise ValueError('固件映射 motor_id 必须唯一、在 1..64 内且最多 37 台')
         joints = {j.get('name'): j for j in ET.parse(urdf).getroot().findall('joint')}
         for name in transmission.joint_names:
             joint = joints.get(name)
@@ -282,24 +251,32 @@ class FirmwareFeedbackManager:
     def reconcile(self, model: str, agent_running: bool = False,
                   simulation_running: bool = False,
                   firmware_simulation: bool = False,
+                  virtual_mcu_simulation: bool = False,
                   external_publishers: list[str] | None = None,
                   motor_ids: list[int] | None = None, session_id: int = 0,
                   faulted_motor_ids: list[int] | None = None) -> None:
         self._desired = model
         self._error = ''
         hil = simulation_running and firmware_simulation
-        publish_states = not hil
+        virtual_mcu = simulation_running and virtual_mcu_simulation
+        sim_control = hil or virtual_mcu
+        publish_states = not sim_control
         source, reason = 'firmware', 'MCU 反馈与 ros2_control 控制会话'
-        if simulation_running and not hil:
+        if simulation_running and not sim_control:
             source, reason = 'simulation', '由仿真会话提供关节反馈'
         elif external_publishers:
             source, reason = 'external', '由外部关节源提供反馈'
         elif not model:
             source, reason = 'waiting', '等待选择模型'
-        elif not agent_running:
+        elif not agent_running and not virtual_mcu:
             source, reason = 'waiting', '等待 Agent'
-        self._source = 'simulation' if hil else source
-        self._reason = f'仿真关节反馈；{reason}' if hil else reason
+        self._source = 'simulation' if sim_control else source
+        if virtual_mcu:
+            self._reason = '虚拟 MCU 仿真关节反馈；ros2_control 控制会话'
+        elif hil:
+            self._reason = f'仿真关节反馈；{reason}'
+        else:
+            self._reason = reason
         if source != 'firmware':
             if self.status()['state'] != 'stopped':
                 self.stop()
@@ -321,7 +298,7 @@ class FirmwareFeedbackManager:
             ids = ','.join(map(str, selected)) if (motor_ids is not None or disabled_groups) else ''
             session = str(session_id)
             profile = self.models_root / model / 'config' / 'fastdds_udp.xml'
-            override_dds_profile = str(profile) if hil and profile.is_file() else ''
+            override_dds_profile = str(profile) if sim_control and profile.is_file() else ''
             inherited_dds_profile = getattr(self._systemd, '_environ', {}).get(
                 'FASTRTPS_DEFAULT_PROFILES_FILE', '')
             dds_profile = override_dds_profile or inherited_dds_profile
@@ -351,7 +328,7 @@ class FirmwareFeedbackManager:
                     self._inventory_since = now
                 if now - self._inventory_since < INVENTORY_SETTLE_S:
                     if status['state'] != 'running':
-                        self._source = 'simulation' if hil else 'waiting'
+                        self._source = 'simulation' if sim_control else 'waiting'
                     if status['state'] == 'running' and now - self._inventory_since < RUNNING_JITTER_GRACE_S:
                         return
                     detail = ''
@@ -373,7 +350,7 @@ class FirmwareFeedbackManager:
                     self._stop_control()
                 self._attempt = None
                 self._attempt_count = 0
-                self._source = 'simulation' if hil else 'waiting'
+                self._source = 'simulation' if sim_control else 'waiting'
                 self._reason = ('等待新鲜电机反馈' if not motor_ids
                                 else '等待完整传动组的电机反馈')
                 return
@@ -394,7 +371,7 @@ class FirmwareFeedbackManager:
                     return
             if status['state'] != 'running' and faulted_motor_ids and any(
                     mid in faulted_motor_ids for mid in selected):
-                self._source = 'simulation' if hil else 'waiting'
+                self._source = 'simulation' if sim_control else 'waiting'
                 self._reason = '等待电机故障清除'
                 return
             if self._attempt == key:
@@ -418,7 +395,7 @@ class FirmwareFeedbackManager:
             self._healthy_since = None
             self._unhealthy_since = None
             col_enabled_arg = 'false'
-            if hil:
+            if sim_control:
                 from motor_hardware_interface.self_collision_pusher import resolve_collision_assets
                 col_u, _ = resolve_collision_assets(urdf)
                 if col_u:

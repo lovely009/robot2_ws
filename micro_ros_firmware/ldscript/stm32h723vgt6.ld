@@ -5,7 +5,7 @@
  *   ITCM     64 KiB  @ 0x00000000  （中断向量表镜像 + 1kHz 硬实时热代码 + FreeRTOS 内核）
  *   DTCM    128 KiB  @ 0x20000000  （1kHz 硬实时数据 .dtcm_data/.dtcm_bss + 硬实时静态栈 + 顶部 MSP 栈）
  *   AXI SRAM 320 KiB @ 0x24000000  （micro-ROS / USB CDC / 低频数据 .data/.bss/.noinit + 尾部动态堆）
- *   SRAM1+2  32 KiB  @ 0x30000000  （.dma_noinit：DMA1/DMA2 非缓存缓冲池，CAN4 SPI3 + Neck UART7 TX）
+ *   SRAM1+2  32 KiB  @ 0x30000000  （.dma_noinit：DMA1/DMA2 非缓存缓冲池，CAN4 SPI3 + Neck UART9 TX）
  *   SRAM4    16 KiB  @ 0x38000000  （.bdma_noinit：BDMA 非缓存缓冲池，WS2812 SPI6）
  *
  * 4 KiB 备份 SRAM 有意不纳入常规分配器（DFU 魔数使用 RTC->BKP0R..3R）。
@@ -120,12 +120,16 @@ SECTIONS
     */motor_rt_task.cpp.o(.text .text.*)
     */motor_control.c.o(.text .text.*)
     *:motor_control.c.o(.text .text.*)
+    */motor_control_discovery.c.o(.text .text.*)
+    *:motor_control_discovery.c.o(.text .text.*)
     */motor_control_tx.c.o(.text .text.*)
     *:motor_control_tx.c.o(.text .text.*)
     */motor_tx_router.c.o(.text .text.*)
     *:motor_tx_router.c.o(.text .text.*)
     */motor_protocol.c.o(.text .text.*)
     *:motor_protocol.c.o(.text .text.*)
+    */motor_protocol_batch.c.o(.text .text.*)
+    *:motor_protocol_batch.c.o(.text .text.*)
     */cerb_adapter.c.o(.text .text.*)
     *:cerb_adapter.c.o(.text .text.*)
     */vaxor_adapter.c.o(.text .text.*)
@@ -150,7 +154,7 @@ SECTIONS
     */MahonyAHRS.c.o(.text .text.*)
     *:MahonyAHRS.c.o(.text .text.*)
 
-    /* 5. 颈部舵机 UART7 中断/DMA 总线与流式协议 */
+    /* 5. 颈部舵机 UART9 中断/DMA 总线与流式协议 */
     */neck_servo_bus.c.o(.text .text.*)
     *:neck_servo_bus.c.o(.text .text.*)
     */neck_servo_protocol.c.o(.text .text.*)

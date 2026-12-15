@@ -21,8 +21,12 @@ import type {
   MotionSourcesStatusResponse,
   MotionTrajectoryResponse,
   MotorSpecsResponse,
+  NeckConfigResponse,
+  NeckJointTargetRequest,
+  NeckPublishResponse,
   NeckServiceRequest,
   NeckStateResponse,
+  NeckStatusResponse,
   PlaybackActionsResponse,
   PlaybackCancelResponse,
   PlaybackReturnToZeroRequest,
@@ -214,8 +218,53 @@ export class BffClient {
     );
   }
 
+  getNeckConfig(model: string, signal?: AbortSignal): Promise<NeckConfigResponse> {
+    return this.requestJson<NeckConfigResponse>(
+      `/api/neck/config?model=${encodeURIComponent(model)}`,
+      { cache: "no-store", signal },
+    );
+  }
+
   getNeckState(signal?: AbortSignal): Promise<NeckStateResponse> {
     return this.requestJson<NeckStateResponse>("/api/neck/state", { cache: "no-store", signal });
+  }
+
+  getNeckStatus(signal?: AbortSignal): Promise<NeckStatusResponse> {
+    return this.requestJson<NeckStatusResponse>("/api/neck/status", { cache: "no-store", signal });
+  }
+
+  publishNeckJointTarget(
+    body: NeckJointTargetRequest,
+    signal?: AbortSignal,
+  ): Promise<NeckPublishResponse> {
+    return this.requestJson<NeckPublishResponse>("/api/neck/joint-target", {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({
+        names: body.names,
+        positions: body.positions,
+        frame_id: body.frame_id || "",
+      }),
+      signal,
+    });
+  }
+
+  publishNeckStop(signal?: AbortSignal): Promise<NeckPublishResponse> {
+    return this.requestJson<NeckPublishResponse>("/api/neck/stop", {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({}),
+      signal,
+    });
+  }
+
+  centerNeckRaw(signal?: AbortSignal): Promise<NeckPublishResponse> {
+    return this.requestJson<NeckPublishResponse>("/api/neck/center-raw", {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({}),
+      signal,
+    });
   }
 
   callNeckService(body: NeckServiceRequest, signal?: AbortSignal): Promise<ServiceCallResponse> {
@@ -678,11 +727,21 @@ export class BffClient {
         const sec = Number(request?.header?.stamp?.sec || 0);
         const nsec = Number(request?.header?.stamp?.nanosec || 0);
         const sourceTimeNs = (sec * 1_000_000_000) + nsec;
-        return post("/api/motor/policy", {
+        const body: Record<string, any> = {
           session_id: Number(request?.session_id || 0),
           source_time_ns: sourceTimeNs,
           targets: request?.targets || [],
-        });
+        };
+        if (request?.update_only === true) {
+          body.update_only = true;
+          if (Number.isInteger(request?.expected_stop_generation)) {
+            body.expected_stop_generation = request.expected_stop_generation;
+          }
+          if (Number.isInteger(request?.expected_stop_policy_id)) {
+            body.expected_stop_policy_id = request.expected_stop_policy_id;
+          }
+        }
+        return post("/api/motor/policy", body);
       }
       case "/motor/execute_config":
         return post("/api/motor/config", {
@@ -781,7 +840,7 @@ export class BffClient {
   }
 
   sendJointTarget(
-    op: "control:joint_target" | "sim:joint_target",
+    op: "control:joint_target" | "sim:joint_target" | "neck:joint_target",
     payload: {
       names: string[];
       positions: number[];
@@ -802,6 +861,14 @@ export class BffClient {
         stamp_ns: payload.stamp_ns ?? null,
         frame_id: payload.frame_id || "",
       });
+      return true;
+    }
+    if (op === "neck:joint_target") {
+      void this.publishNeckJointTarget({
+        names: payload.names,
+        positions: payload.positions,
+        frame_id: payload.frame_id || "",
+      }).catch(() => {});
       return true;
     }
     const topic = op === "sim:joint_target"

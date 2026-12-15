@@ -1,0 +1,99 @@
+# robot2（40 轴整机）gz_ros2_control 参数（由 tools/sync_robot2_assets.py 自动生成）。
+# joints 顺序严格对齐 urdf/robot2.urdf 与 urdf/robot2.urdf.xacro。
+/**/controller_manager:
+  ros__parameters:
+    update_rate: 100
+    use_sim_time: true
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    arm_position_controller:
+      type: forward_command_controller/ForwardCommandController
+    arm_effort_controller:
+      type: effort_controllers/JointGroupEffortController
+/**/arm_position_controller:
+  ros__parameters:
+    joints:
+    - waist_yaw
+    - waist_pitch
+    - waist_roll
+    - left_scapula_yaw
+    - left_scapula_roll
+    - left_shoulder_pitch
+    - left_shoulder_roll
+    - left_shoulder_yaw
+    - left_elbow_pitch
+    - left_forearm_yaw
+    - left_wrist_pitch
+    - left_wrist_roll
+    - right_scapula_yaw
+    - right_scapula_roll
+    - right_shoulder_pitch
+    - right_shoulder_roll
+    - right_shoulder_yaw
+    - right_elbow_pitch
+    - right_forearm_yaw
+    - right_wrist_pitch
+    - right_wrist_roll
+    - pelvis_roll
+    - pelvis_pitch
+    - left_hip_pitch
+    - left_hip_roll
+    - left_hip_yaw
+    - left_knee_pitch
+    - left_shank_yaw
+    - left_ankle_pitch
+    - left_ankle_roll
+    - right_hip_pitch
+    - right_hip_roll
+    - right_hip_yaw
+    - right_knee_pitch
+    - right_shank_yaw
+    - right_ankle_pitch
+    - right_ankle_roll
+    - neck_yaw
+    - neck_pitch
+    - neck_roll
+    interface_name: position
+/**/arm_effort_controller:
+  ros__parameters:
+    joints:
+    - waist_yaw
+    - waist_pitch
+    - waist_roll
+    - left_scapula_yaw
+    - left_scapula_roll
+    - left_shoulder_pitch
+    - left_shoulder_roll
+    - left_shoulder_yaw
+    - left_elbow_pitch
+    - left_forearm_yaw
+    - left_wrist_pitch
+    - left_wrist_roll
+    - right_scapula_yaw
+    - right_scapula_roll
+    - right_shoulder_pitch
+    - right_shoulder_roll
+    - right_shoulder_yaw
+    - right_elbow_pitch
+    - right_forearm_yaw
+    - right_wrist_pitch
+    - right_wrist_roll
+    - pelvis_roll
+    - pelvis_pitch
+    - left_hip_pitch
+    - left_hip_roll
+    - left_hip_yaw
+    - left_knee_pitch
+    - left_shank_yaw
+    - left_ankle_pitch
+    - left_ankle_roll
+    - right_hip_pitch
+    - right_hip_roll
+    - right_hip_yaw
+    - right_knee_pitch
+    - right_shank_yaw
+    - right_ankle_pitch
+    - right_ankle_roll
+    - neck_yaw
+    - neck_pitch
+    - neck_roll

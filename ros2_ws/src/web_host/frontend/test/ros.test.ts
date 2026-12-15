@@ -473,3 +473,29 @@ it('BFF 遥测通道正确写入运动、事件、传动与 IMU 状态', async (
   expect(data.store.imu.count).toBe(1);
   ros.disconnect();
 });
+
+it('关节快照的小数 age_ms 取整为整数毫秒时间戳且 ageText 只显示整数 ms', async () => {
+  const ros = await import('../src/core/ros.ts');
+  const data = await import('../src/core/store.ts');
+  const { ageText } = await import('../src/core/format.ts');
+  const fixedNow = 1797298237321;
+  vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+  ros.connect();
+  const socket = harness.Socket.instances[0]!;
+  socket.emitHello('bench');
+  data.store.bench.feedback = {
+    source: 'firmware', state: 'running',
+    model: data.MODEL, desired_model: data.MODEL,
+  };
+  socket.emitTelemetry(
+    'telemetry:joints',
+    { names: ['elbow'], positions: [0.1], velocities: [0], efforts: [0], ages_ms: [0.4] },
+    { age_ms: 4.321 },
+  );
+  expect(data.store.jointStates.byName.elbow.at).toBe(fixedNow - 5);
+  expect(Number.isInteger(data.store.jointStates.byName.elbow.at)).toBe(true);
+  expect(ageText(4.321044921875)).toBe('4 ms');
+  expect(ageText(999.6)).toBe('1.0 s');
+  expect(ageText(1540.2)).toBe('1.5 s');
+  ros.disconnect();
+});

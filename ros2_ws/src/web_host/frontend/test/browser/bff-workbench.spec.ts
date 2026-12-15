@@ -151,6 +151,18 @@ test("BFF 模式支持控制租约申请/释放、全员软停与诊断录播面
   await expect(unitBtn).toHaveText("rad");
   await unitBtn.click();
   await expect(unitBtn).toHaveText("deg");
+  // Observer starts collapsed; expanding reveals curve tools and horizontal resizer stays within left column
+  const observerFold = page.locator(".observer-fold");
+  await expect(observerFold).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("separator", { name: "调整观察区高度" })).toBeHidden();
+  await observerFold.click();
+  await expect(observerFold).toHaveAttribute("aria-expanded", "true");
+  const resizeObsBox = await page.getByRole("separator", { name: "调整观察区高度" }).boundingBox();
+  const expandedObsBox = await page.locator(".observer-area").boundingBox();
+  expect(resizeObsBox && expandedObsBox).toBeTruthy();
+  expect(resizeObsBox!.x).toBeGreaterThanOrEqual(expandedObsBox!.x - 1);
+  expect(resizeObsBox!.x + resizeObsBox!.width).toBeLessThanOrEqual(expandedObsBox!.x + expandedObsBox!.width + 1);
+  expect(resizeObsBox!.x + resizeObsBox!.width).toBeLessThanOrEqual(dockBox!.x + 1);
   await expect(page.getByRole("button", { name: "导出 CSV" })).toBeVisible();
   await expect(page.getByRole("button", { name: "保存图" })).toBeVisible();
 
@@ -297,6 +309,7 @@ test("切换工作场景与检查器标签时不会叠加或错乱布局", async
   await expect(compliancePanel).toBeHidden();
 
   // 4. Folding observer and switching to sim keeps sim-workspace single-row
+  await page.locator(".observer-head").getByRole("button", { name: "展开观察区", exact: true }).click();
   await page.locator(".observer-head").getByRole("button", { name: "收起观察区", exact: true }).click();
   await page.getByRole("button", { name: "仿真工作台" }).click();
   const simRowCount = await page.locator(".workspace-grid.sim-workspace").evaluate((el) => {

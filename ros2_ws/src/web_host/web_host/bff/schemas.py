@@ -177,6 +177,9 @@ class SubmitPolicyRequest(BaseModel):
     session_id: int = Field(ge=0)
     source_time_ns: int = Field(default=0, ge=0)
     targets: list[dict[str, Any]]
+    update_only: bool = False
+    expected_stop_generation: int | None = Field(default=None, ge=0)
+    expected_stop_policy_id: int | None = Field(default=None, ge=0)
 
 
 class ExecuteConfigRequest(BaseModel):
@@ -217,6 +220,43 @@ class NeckStateResponse(BaseModel):
     available: bool = False
     age_ms: float | None = None
     data: dict[str, Any] | None = None
+
+
+class NeckStatusResponse(BaseModel):
+    """Latest /neck/status snapshot cached by the BFF ROS gateway."""
+
+    available: bool = False
+    age_ms: float | None = None
+    data: dict[str, Any] | None = None
+
+
+class NeckConfigResponse(BaseModel):
+    """Independent neck configuration loaded from models/<model>/config/neck.yaml."""
+
+    model: str = ''
+    available: bool = False
+    joints: list[str] = Field(default_factory=list)
+    servos: list[dict[str, Any]] = Field(default_factory=list)
+    servo_ids: list[int] = Field(default_factory=list)
+    joint_limits: dict[str, list[float]] = Field(default_factory=dict)
+    coupled_limits: dict[str, Any] = Field(default_factory=dict)
+    bus: dict[str, Any] = Field(default_factory=dict)
+    motion_limits: dict[str, float] = Field(default_factory=dict)
+
+
+class NeckJointTargetRequest(BaseModel):
+    """Joint-space target for independent neck_controller (/neck/joint_target)."""
+
+    names: list[str] = Field(min_length=1, max_length=3)
+    positions: list[float] = Field(min_length=1, max_length=3)
+    frame_id: str = Field(default='', max_length=128)
+
+
+class NeckPublishResponse(BaseModel):
+    """Response wrapper for neck topic publishes (/neck/joint_target, /neck/stop)."""
+
+    ok: bool
+    published: bool
 
 
 class PlaybackStartRequest(BaseModel):
@@ -420,10 +460,8 @@ class ModelTransmissionsResponse(BaseModel):
     disabled_motor_ids: list[int] = Field(default_factory=list)
     gravity_excluded_groups: list[str] = Field(default_factory=list)
     gravity_excluded_motor_ids: list[int] = Field(default_factory=list)
-    neck_motor_ids: list[int] = Field(default_factory=list)
-    neck_servo_map: dict[str, int] = Field(default_factory=dict)
 
-    @field_validator('direct_joints', 'policy_defaults', 'neck_servo_map', mode='before')
+    @field_validator('direct_joints', 'policy_defaults', mode='before')
     @classmethod
     def _stringify_motor_id_keys(cls, value: Any) -> Any:
         if isinstance(value, dict):
@@ -489,6 +527,9 @@ class MotionLibraryItem(BaseModel):
     orientation_mean_deg: float | None = None
     direction_max_deg: float | None = None
     orientation_max_deg: float | None = None
+    collision_checked: bool = False
+    collision_ok: bool | None = None
+    collision_min_clearance_mm: float | None = None
     updated_at_ms: int = 0
 
 

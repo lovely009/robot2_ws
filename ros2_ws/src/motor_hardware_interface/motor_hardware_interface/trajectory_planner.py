@@ -40,7 +40,7 @@ from .helpers import (
     gravity_excluded_metadata, gravity_ignored_joints, resolve_gravity_urdf,
 )
 from .self_collision_pusher import (
-    FollowCollisionGuard, SelfCollisionPusher, resolve_collision_assets,
+    DEFAULT_L1_MARGIN_M, FollowCollisionGuard, SelfCollisionPusher, resolve_collision_assets,
 )
 from .topic_bridge import BridgeError
 from .transmission_bridge import (
@@ -62,7 +62,10 @@ DYNAMIC_STATUS_PERIOD = 0.2
 DYNAMIC_LIMIT_EPS = 1e-4
 TRAJECTORY_MAX_POINTS = 8192  # 与网页一致，按展开后的电机路点计数。
 HOLD_COMPLIANCE_RAD = 0.02  # 软停/重力顺从导致未指令关节或起点轻微越过耦合箱式限位的容差。
+UNCONTROLLED_CACHE_TOL_RAD = 2e-3  # 轨迹缓存复用时未受控关节允许的最大编码器微抖（仍受利普希茨间隙界约束）。
 COMPLIANCE_BULGE_RAD = 0.002  # 三次 Hermite 首段因实测初速度产生的轻微减速凸起容差。
+RECOVERY_MAX_VEL_RAD_S = 0.25  # 处于 1cm 缓冲层内缓慢拉回脱离时的最大首段关节速度（约 14°/s）。
+RECOVERY_MIN_DURATION_S = 1.0  # 缓冲层脱离拉回首段的最短平滑时长。
 GRAVITY_KD_SCALE = 0.3
 VAXOR_KP_TO_WIRE = 0.001115 / (50.0 * 0.042 * 50.0 * 0.65)
 CERB_KP_MAX = 500.0
@@ -93,10 +96,10 @@ class WorkbenchModel:
         self.joint_names = list(self.model.joint_names)
         self.ids = dict(self.model.actuator_ids)
         self.names_by_id = {value: key for key, value in self.ids.items()}
-        if (not self.joint_names or not 0 < len(self.ids) <= 48
+        if (not self.joint_names or not 0 < len(self.ids) <= 37
                 or len(self.names_by_id) != len(self.ids)
                 or any(not 1 <= value <= 64 for value in self.ids.values())):
-            raise ValueError('模型 motor_id 必须唯一、位于 1..64 且最多 48 台')
+            raise ValueError('模型 motor_id 必须唯一、位于 1..64 且最多 37 台')
         with open(config_file, encoding='utf-8') as handle:
             hardware = yaml.safe_load(handle)['motor_hardware']
         motors = hardware['motors']
@@ -218,6 +221,7 @@ class WorkbenchModel:
         self.collision_pusher = None
         self.follow_collision_guard = None
         self._last_measured_full: dict[str, float] = {}
+        self.last_trajectory_collision_cert: dict | None = None
         col_urdf, col_srdf = resolve_collision_assets(urdf_file)
         if col_urdf:
             self.collision_pusher = SelfCollisionPusher(urdf_file, col_urdf, col_srdf)
@@ -348,7 +352,7 @@ class WorkbenchModel:
         return overshoot
 
     @classmethod
-    def _quintic_peak_vel(cls, p0, v0, a0, p1, v1, a1, dt):
+    def _quintic_peak_vel(cls, p0, v0, a0, p1, v1, a1, dt, *, vel_limit=None):
         peak = np.maximum(np.abs(v0), np.abs(v1))
         b0, b1, b2, b3, b4, b5 = cls._quintic_bezier_1d(p0, v0, a0, p1, v1, a1, dt)
         inv_dt = 1.0 / dt
@@ -359,7 +363,8 @@ class WorkbenchModel:
             np.abs((b4 - b3) * 5.0 * inv_dt),
             np.abs((b5 - b4) * 5.0 * inv_dt),
         ])
-        need = vel_hull > peak + 1e-12
+        floor = peak if vel_limit is None else np.maximum(peak, vel_limit)
+        need = vel_hull > floor + 1e-12
         if not need.any():
             return peak
         c1, c2, c3, c4, c5 = cls._quintic_coeffs(p0, v0, a0, p1, v1, a1, dt)
@@ -623,7 +628,7 @@ class WorkbenchModel:
 
     def manual(self, message, measured, now_ns):
         fresh(stamp_ns(message.header.stamp), now_ns)
-        if not 0 < len(message.targets) <= 48:
+        if not 0 < len(message.targets) <= 37:
             raise ValueError('手动快照数量无效')
         events = self._new_clamp_events()
         values = self._complete(self._motors(message.targets, measured), measured, clamp_events=events)
@@ -667,10 +672,14 @@ class WorkbenchModel:
                 req_pose, movable, box_lim, workspace=self.workspace,
                 measured_pose=meas_pose, measured_vel=meas_vel,
                 velocity_limits=vel_lim, now_s=now_ns * 1e-9,
-                require_full_state=True, adaptive_subset=True, dry_run=dry_run)
+                require_full_state=True, adaptive_subset=True,
+                recovery_joints=self.joint_names, dry_run=dry_run)
             if modified:
                 values = {n: Axis(safe_pose[n], values[n].velocity, values[n].effort) for n in self.joint_names}
-                events['collision'] = '自碰撞保护已保持安全位置' if held else '自碰撞保护已平滑推离（1cm 膨胀层）'
+                events['collision'] = (
+                    '自碰撞保护已保持安全位置' if held
+                    else '自碰撞保护已缓慢拉回安全位置（1cm 膨胀层）'
+                )
         self.last_clamp_notice = self._format_clamp_notice(events)
         output = JointState(name=self.joint_names, position=[values[n].position for n in self.joint_names])
         # Stamp output directly with the exact certification timestamp now_ns (never via a mutable shared field)
@@ -680,6 +689,7 @@ class WorkbenchModel:
         return output
 
     def joint_trajectory(self, message, measured, now_ns, *, linear=False, _clamp_events=None):
+        self.last_trajectory_collision_cert = None
         if stamp_ns(message.header.stamp):
             fresh(stamp_ns(message.header.stamp), now_ns)
         names = list(message.joint_names)
@@ -1000,7 +1010,7 @@ class WorkbenchModel:
                 peak_vel = np.abs((p1 - p0) / dt)
             elif has_accel:
                 a0, a1 = A_prev_v[nz_v], A[nz_v]
-                peak_vel = self._quintic_peak_vel(p0, v0, a0, p1, v1, a1, dt)
+                peak_vel = self._quintic_peak_vel(p0, v0, a0, p1, v1, a1, dt, vel_limit=vl)
                 if start_idx == 0 and len(p0):
                     peak_vel[0] = np.maximum(
                         peak_vel[0], self._cubic_peak_vel(p0[:1], v0[:1], p1[:1], v1[:1], dt[:1])[0])
@@ -1075,6 +1085,36 @@ class WorkbenchModel:
             self.model.joint_to_actuator(
                 {name: Axis(float(P[i, j]), float(V[i, j])) for j, name in enumerate(self.joint_names)})
 
+        # If live robot posture already sits inside the 1cm self-collision cushion, gently stretch
+        # segment 0 so escape pull-back runs slowly (<= RECOVERY_MAX_VEL_RAD_S, >= 1.0s).
+        if self.collision_pusher is not None and times_ns[0] > 0:
+            full_base_start = {**self._last_measured_full, **{n: float(m_pos[j]) for j, n in enumerate(self.joint_names)}}
+            d_live_start = self.collision_pusher.min_distance(
+                full_base_start, require_full_state=True, adaptive_subset=True,
+            )
+            if d_live_start < DEFAULT_L1_MARGIN_M - 3e-4:
+                max_dp0 = float(np.max(np.abs(P[0] - m_pos)))
+                min_dt0_s = max(RECOVERY_MIN_DURATION_S, max_dp0 / RECOVERY_MAX_VEL_RAD_S)
+                cur_dt0_s = float(times_ns[0]) * 1e-9
+                if cur_dt0_s < min_dt0_s:
+                    if np.all(V[0] == 0.0) and (not has_accel or np.all(A[0] == 0.0)):
+                        extra_ns = int(math.ceil((min_dt0_s - cur_dt0_s) * 1e9))
+                        if int(times_ns[-1]) + extra_ns <= 0xFFFFFFFF * 10**6:
+                            times_ns = times_ns + extra_ns
+                    else:
+                        rec_scale = min_dt0_s / cur_dt0_s
+                        dt_ns_rec = np.diff(np.concatenate(([0], times_ns)))
+                        new_times_rec = np.cumsum(
+                            np.where(dt_ns_rec > 0, np.maximum(1, np.ceil(dt_ns_rec * rec_scale).astype(np.int64)), 0)
+                        )
+                        if int(new_times_rec[-1]) <= 0xFFFFFFFF * 10**6:
+                            times_ns = new_times_rec
+                            if not linear and start_idx < N:
+                                V[start_idx:] /= rec_scale
+                                if has_accel:
+                                    A[start_idx:] /= (rec_scale * rec_scale)
+                events['collision'] = '当前处于自碰撞缓冲层内，已降速缓慢拉回安全位置'
+
         P_prev = np.vstack([m_pos[None, :], P[:-1]])
         V_prev = np.vstack([m_vel[None, :], V[:-1]])
         A_prev = np.vstack([np.zeros((1, J), dtype=np.float64), A[:-1]])
@@ -1127,7 +1167,7 @@ class WorkbenchModel:
                     raise ValueError(f'{self.joint_names[j]} JTC 插值越过位置限位')
 
                 v_tol = vl + 1e-7
-                peak_v = self._quintic_peak_vel(p0, v0, a0, p1, v1, a1, dt)
+                peak_v = self._quintic_peak_vel(p0, v0, a0, p1, v1, a1, dt, vel_limit=v_tol)
                 if start_idx == 0 and len(p0):
                     peak_v[0] = np.maximum(
                         peak_v[0], self._cubic_peak_vel(p0[:1], v0[:1], p1[:1], v1[:1], dt[:1])[0])
@@ -1212,24 +1252,33 @@ class WorkbenchModel:
         # using full measured body posture so uncontrolled subset joints never fall back to 0.0.
         if self.collision_pusher is not None:
             full_base = {**self._last_measured_full, **{n: float(m_pos[j]) for j, n in enumerate(self.joint_names)}}
-            ok_col, worst_d, worst_seg = self.collision_pusher.verify_trajectory_clearance(
-                m_pos,
-                m_vel,
-                P,
-                V,
-                A if has_accel else None,
-                times_ns.astype(np.float64) * 1e-9,
-                self.joint_names,
-                linear=linear,
-                base_pose=full_base,
-                require_full_state=True,
-                adaptive_subset=True,
-                sample_hz=200.0,
+            ok_col, worst_d, worst_seg, interior_worst_d, view_key, lever_radius = (
+                self.collision_pusher.verify_trajectory_clearance_detailed(
+                    m_pos,
+                    m_vel,
+                    P,
+                    V,
+                    A if has_accel else None,
+                    times_ns.astype(np.float64) * 1e-9,
+                    self.joint_names,
+                    linear=linear,
+                    base_pose=full_base,
+                    require_full_state=True,
+                    adaptive_subset=True,
+                    sample_hz=200.0,
+                )
             )
             if not ok_col:
                 raise ValueError(
-                    f'轨迹第 {worst_seg} 段存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < 10 mm），已拒绝执行'
+                    f'轨迹第 {worst_seg} 段存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < '
+                    f'{DEFAULT_L1_MARGIN_M * 1000.0:.0f} mm），已拒绝执行'
                 )
+            self.last_trajectory_collision_cert = {
+                'interior_worst_d': float(interior_worst_d),
+                'view_key': view_key,
+                'lever_radius': dict(lever_radius),
+                'full_pose': dict(full_base),
+            }
 
         output = JointTrajectory(joint_names=self.joint_names)
         output.header.frame_id = message.header.frame_id
@@ -1345,7 +1394,8 @@ class WorkbenchModel:
                     p0_arr, v0_arr, a0_arr, p1_arr, v1_arr, a1_arr,
                     float(dt), self.joint_names, linear=linear,
                     base_pose=full_base, require_full_state=True,
-                    adaptive_subset=True, sample_hz=200.0,
+                    adaptive_subset=True, allow_escape_recovery=True,
+                    sample_hz=200.0,
                 )
                 if ok_col and use_quintic:
                     # Conservative cubic fallback check matching joint_trajectory() segment-0 guard.
@@ -1353,11 +1403,13 @@ class WorkbenchModel:
                         p0_arr, v0_arr, None, p1_arr, v1_arr, None,
                         float(dt), self.joint_names, linear=False,
                         base_pose=full_base, require_full_state=True,
-                        adaptive_subset=True, sample_hz=200.0,
+                        adaptive_subset=True, allow_escape_recovery=True,
+                        sample_hz=200.0,
                     )
                 if not ok_col:
                     raise ValueError(
-                        f'轨迹首段对齐存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < 10 mm），已拒绝执行'
+                        f'轨迹首段对齐存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < '
+                        f'{DEFAULT_L1_MARGIN_M * 1000.0:.0f} mm），已拒绝执行'
                     )
 
     def _workspace_interval(self, before, after, dt, *, linear, commanded=None,

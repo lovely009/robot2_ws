@@ -191,6 +191,8 @@ struct motor_control_context {
   // 禁止实现表项压缩/回收，否则必须同步重定义槽位映射。
   motor_control_entry_t entries[MOTOR_CONTROL_MAX_MOTORS];
   size_t entry_count;
+  // O(1) motor_id -> entry 下标缓存提示（按需自校回填，防测试直写 entries 失配），避免 45KB 表项抖动 M7 D-Cache。
+  uint8_t id_slot_hint[128];
 
   // 会话与授权（ARD §13.2/§33：断链即协议级停机并清授权；
   // 恢复需要 新授权 + 新完整快照）。
@@ -218,6 +220,8 @@ struct motor_control_context {
   // 待发送帧缓冲（collect_tx 消费；满则丢弃并计数）。
   motor_protocol_tx_frame_t tx_pending[MOTOR_CONTROL_MAX_TX_PENDING];
   size_t tx_count;
+  // tx_pending 中存在 P1 帧的槽位保守位图：位为 0 时 O(1) 跳过线性去重扫描，collect_tx 排空时清零。
+  uint64_t tx_p1_present_mask;
   // 停机时锁存；任务层先取消下游同槽旧 P0/P1，再路由新的安全帧。
   uint64_t tx_cancel_pending;
   uint64_t zero_tx_cancel_pending; // 只取消设零 P2，不能吞掉尚未送达的安全 P0。

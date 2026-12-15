@@ -92,16 +92,16 @@ motor_hardware:
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 60.0
+        kd: 2.0
     motor_07:
       id: 7
       joint: left_scapula_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 60.0
+        kd: 2.0
     motor_08:
       id: 8
       joint: left_shoulder_pitch
@@ -164,16 +164,16 @@ motor_hardware:
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 60.0
+        kd: 2.0
     motor_16:
       id: 16
       joint: right_scapula_yaw
       type: cerb_r48_101
       bus: arm
       command:
-        kp: 30.0
-        kd: 1.0
+        kp: 60.0
+        kd: 2.0
     motor_17:
       id: 17
       joint: right_shoulder_pitch

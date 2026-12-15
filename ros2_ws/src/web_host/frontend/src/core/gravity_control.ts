@@ -252,6 +252,78 @@ export async function clearAllJointGravityGains(joints: string[]): Promise<void>
   }
 }
 
+export function describeCollisionControl(state: any, model: string, now = Date.now()) {
+  const report = state.commandStatus, host = report?.data;
+  const known = state.conn.connected && report?.last > 0
+    && now - report.last >= 0 && now - report.last <= 2500 && host?.model === model
+    && typeof host.collision_enabled === 'boolean';
+  const available = known ? host.collision_available !== false : false;
+  let sessionBlocked = state.runtimeMode !== 'bench' ? '当前页面只读' : controlSessionError(state, model, now);
+  if (!sessionBlocked && !known) sessionBlocked = '主机碰撞配置未就绪';
+  if (!sessionBlocked && host.controllers_ready !== true) sessionBlocked = '主机控制器未就绪';
+  const blocked = sessionBlocked || (!available ? '当前模型未配置自碰撞几何体' : '');
+  const canDisable = !sessionBlocked;
+  const enabled = known ? host.collision_enabled : null;
+  const active = Boolean(
+    enabled === true && host.active_controllers?.includes('gravity_controller'),
+  );
+  const mode: 'off' | 'active' | 'armed' = enabled !== true
+    ? 'off'
+    : active ? 'active' : 'armed';
+  return {
+    enabled,
+    active,
+    available,
+    mode,
+    blocked,
+    canDisable,
+  };
+}
+
+let collisionBusy = false;
+
+export async function setCollisionEnabled(enabled: boolean): Promise<void> {
+  if (typeof enabled !== 'boolean') throw new Error('碰撞检测开关必须为布尔值');
+  if (collisionBusy) throw new Error('碰撞检测请求尚未完成');
+  if (!store.conn.connected || store.runtimeMode !== 'bench') throw new Error('未连接或当前页面只读');
+  const view = describeCollisionControl(store, MODEL);
+  if (view.enabled === null) throw new Error(view.blocked || '主机碰撞配置未就绪');
+  if (enabled && view.blocked) throw new Error(view.blocked);
+  if (!enabled && !view.canDisable) throw new Error(view.blocked || '当前状态无法修改碰撞检测开关');
+  const model = MODEL, generation = getConnectionGeneration();
+  const identity = JSON.stringify(store.commandStatus.data.joint_names);
+  const started = Date.now();
+  collisionBusy = true;
+  try {
+    const reply = await callService(
+      '/host_control/gravity_controller/set_parameters_atomically',
+      'rcl_interfaces/srv/SetParametersAtomically',
+      {
+        parameters: [{
+          name: 'collision_enabled',
+          value: { type: 1, bool_value: enabled },
+        }],
+      },
+    );
+    if (!reply?.result?.successful) {
+      throw new Error(reply?.result?.reason || '主机拒绝修改碰撞检测开关');
+    }
+    while (Date.now() - started < 4000) {
+      const report = store.commandStatus;
+      if (!store.conn.connected || generation !== getConnectionGeneration() || MODEL !== model
+          || report.data?.model !== model || JSON.stringify(report.data.joint_names) !== identity) {
+        throw new Error('控制会话已更换，未确认碰撞检测状态');
+      }
+      const current = describeCollisionControl(store, model);
+      if (report.last > started && current.enabled === enabled) {
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('等待主机确认碰撞检测状态超时，请核对主机状态');
+  } finally { collisionBusy = false; }
+}
+
 export async function applyReturnMode(config: ReturnModeConfig): Promise<void> {
   if (!store.conn.connected || store.runtimeMode !== 'bench') throw new Error('未连接或当前页面只读');
   if (!Number.isFinite(config.max_error_deg) || config.max_error_deg <= 0 || config.max_error_deg > 180) {

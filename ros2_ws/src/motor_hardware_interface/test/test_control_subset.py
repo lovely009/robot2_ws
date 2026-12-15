@@ -136,7 +136,7 @@ def test_full_body_gravity_excluded_motors_keep_default_high_stiffness():
         str(model_dir / 'config/motor_driver.yaml'),
         str(model_dir / 'urdf/robot2.urdf'),
     )
-    expected_excluded = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23, 38, 39, 40, 41, 42, 43, 44, 45}
+    expected_excluded = {1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 22, 23}
     assert mapping.gravity_excluded_motor_ids == expected_excluded
     assert 8 not in mapping.gravity_excluded_motor_ids
     assert 8 in mapping.gravity_eligible_motor_ids

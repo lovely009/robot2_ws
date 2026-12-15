@@ -196,7 +196,7 @@ static constexpr size_t kNeckResponseHeadroomBytes = 320U;
 static constexpr uint32_t kNeckServiceStepBudgetMs = 6U;
 static constexpr uint32_t kNeckReplyRetryTimeoutMs = 150U;
 
-// /neck/service 非阻塞状态机：绝不在 rclc_executor 回调中阻塞等待 UART7，
+// /neck/service 非阻塞状态机：绝不在 rclc_executor 回调中阻塞等待 UART9，
 // 防止 400–1200ms 舵机使能/标定冻结 /control/stop、躯干电机命令与 DFU 轮询。
 struct NeckServiceFsm {
   bool active = false;

@@ -2,6 +2,17 @@
 // 订阅由 Vue 工作台全局建立并写这里，与屏是否可见无关——所以切屏不丢曲线缓冲与事件列表。
 import { createControlStateCache, describeMotorState, type ControlStateCache } from './motor_state';
 import { bffClient } from '../api/bff_client';
+import type { BodyRegion } from './live_robot_follow';
+
+export const DEFAULT_SELECTED_REGIONS: readonly BodyRegion[] = [
+  'left_arm',
+  'right_arm',
+  'waist_hips',
+  'left_leg',
+  'right_leg',
+  'neck',
+  'other',
+];
 
 export function applyAgentWireStatus(
   state: any,
@@ -113,7 +124,19 @@ export interface WorkbenchStore {
   sysStatus: {
     seen: boolean;
   };
+  neckConfig: {
+    model: string;
+    available: boolean;
+    joints: string[];
+    servos: any[];
+    servo_ids: number[];
+    joint_limits: Record<string, number[]>;
+    coupled_limits: Record<string, any>;
+    bus: Record<string, any>;
+    motion_limits: Record<string, number>;
+  };
   neckState: { at: number; data: any | null };
+  neckStatus: { at: number; data: any | null };
   policy: Map<number, any>;
   springTorqueLimits: Map<number, number>;
   policyGainOverrides: Map<number, { kp: number; kd: number }>;
@@ -145,6 +168,7 @@ export interface WorkbenchStore {
   modelTransmissions: any;
   selectedGroup: string;
   selectedJoint: string;
+  selectedRegions: Set<BodyRegion>;
   commandStatus: { last: number; data: any };
   simPositionStatus: { last: number; data: any };
 }
@@ -163,7 +187,19 @@ export const store: WorkbenchStore = {
   sysStatus: {
     seen: false,
   },
+  neckConfig: {
+    model: '',
+    available: false,
+    joints: [],
+    servos: [],
+    servo_ids: [],
+    joint_limits: {},
+    coupled_limits: {},
+    bus: {},
+    motion_limits: {},
+  },
   neckState: { at: 0, data: null },
+  neckStatus: { at: 0, data: null },
   policy: new Map(),
   springTorqueLimits: loadSpringTorqueLimits(),
   policyGainOverrides: loadPolicyGainOverrides(),
@@ -198,12 +234,18 @@ export const store: WorkbenchStore = {
   },
   selectedGroup: '',
   selectedJoint: '',
+  selectedRegions: new Set<BodyRegion>(DEFAULT_SELECTED_REGIONS),
   commandStatus: { last: 0, data: null },
   simPositionStatus: { last: 0, data: null },
 };
 
 export function orderedMotorIds(): number[] {
   return [...store.motors.keys()].sort((a, b) => a - b);
+}
+
+export function setSelectedRegions(regions: Iterable<BodyRegion>): void {
+  store.selectedRegions = new Set<BodyRegion>(regions);
+  markDirty(DIRTY.STATUS, DIRTY.POLICY, DIRTY.NECK);
 }
 
 let dirty = new Set<string>();
@@ -432,11 +474,22 @@ export async function loadModelTransmissions(name = MODEL) {
     model: name, driver_file: '', groups: [], error: '',
     driverFile: '', directJoints: {}, direct_mapping: {},
   };
+  store.neckConfig = {
+    model: name,
+    available: false,
+    joints: [],
+    servos: [],
+    servo_ids: [],
+    joint_limits: {},
+    coupled_limits: {},
+    bus: {},
+    motion_limits: {},
+  };
   store.selectedGroup = '';
   store.selectedJoint = '';
   jointMapSource.kind = 'loading';
   jointMapSource.error = '';
-  markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY);
+  markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY, DIRTY.NECK);
   try {
     const data = await bffClient.getModelTransmissions(name);
     if (generation !== modelLoadGeneration || name !== MODEL) return store.modelTransmissions;
@@ -457,19 +510,35 @@ export async function loadModelTransmissions(name = MODEL) {
       disabled_motor_ids: Array.isArray(data.disabled_motor_ids) ? [...data.disabled_motor_ids] : [],
       gravity_excluded_groups: Array.isArray(data.gravity_excluded_groups) ? [...data.gravity_excluded_groups] : [],
       gravity_excluded_motor_ids: Array.isArray(data.gravity_excluded_motor_ids) ? [...data.gravity_excluded_motor_ids] : [],
-      neck_motor_ids: Array.isArray(data.neck_motor_ids) ? [...data.neck_motor_ids] : [],
-      neck_servo_map: data.neck_servo_map && typeof data.neck_servo_map === 'object' ? { ...data.neck_servo_map } : {},
     };
+    const neckCfg = typeof (bffClient as any)?.getNeckConfig === 'function'
+      ? await bffClient.getNeckConfig(name).catch(() => null)
+      : null;
+    if (generation !== modelLoadGeneration || name !== MODEL) return store.modelTransmissions;
+    if (neckCfg && typeof neckCfg === 'object' && neckCfg.available === true
+        && (!neckCfg.model || neckCfg.model === name)) {
+      store.neckConfig = {
+        model: name,
+        available: true,
+        joints: Array.isArray(neckCfg.joints) ? [...neckCfg.joints] : [],
+        servos: Array.isArray(neckCfg.servos) ? [...neckCfg.servos] : [],
+        servo_ids: Array.isArray(neckCfg.servo_ids) ? [...neckCfg.servo_ids] : [],
+        joint_limits: neckCfg.joint_limits && typeof neckCfg.joint_limits === 'object' ? { ...neckCfg.joint_limits } : {},
+        coupled_limits: neckCfg.coupled_limits && typeof neckCfg.coupled_limits === 'object' ? { ...neckCfg.coupled_limits } : {},
+        bus: neckCfg.bus && typeof neckCfg.bus === 'object' ? { ...neckCfg.bus } : {},
+        motion_limits: neckCfg.motion_limits && typeof neckCfg.motion_limits === 'object' ? { ...neckCfg.motion_limits } : {},
+      };
+    }
     store.selectedGroup = selectedForModel(groups);
     jointMapSource.kind = data.hardware_ready === false ? 'topology' : 'api';
-    markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY);
+    markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY, DIRTY.NECK);
   } catch (e: any) {
     if (generation !== modelLoadGeneration || name !== MODEL) return store.modelTransmissions;
     jointMapSource.kind = 'unavailable';
     jointMapSource.error = String((e && e.message) || e);
     store.modelTransmissions.error = jointMapSource.error;
     console.warn(`[web_host] ${name} 传动组读取失败：${jointMapSource.error}`);
-    markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY);
+    markDirty(DIRTY.MODEL, DIRTY.TOPOLOGY, DIRTY.NECK);
   }
   return store.modelTransmissions;
 }

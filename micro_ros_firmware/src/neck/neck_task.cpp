@@ -17,7 +17,7 @@ static const uint32_t kNeckHostHeartbeatMinTimeoutMs = 500U;
 static_assert(pdMS_TO_TICKS(5U) > 0U, "200Hz 舵机监控节拍需要 >=200Hz tick");
 
 // 4 KiB 任务栈放在 RAM_D1（.ram_d1_noinit），把 DTCM 留给 1kHz 硬实时内核与中断栈；
-// neck_task 自身运行态（g_neck_core/g_rx_ring/g_huart7）仍位于 .dtcm_bss。
+// neck_task 自身运行态（g_neck_core/g_rx_ring/g_huart9）仍位于 .dtcm_bss。
 static StackType_t g_neck_task_stack[kNeckTaskStackWords]
     __attribute__((section(".ram_d1_noinit"), aligned(8)));
 static StaticTask_t g_neck_task_tcb;
@@ -49,7 +49,7 @@ static void neck_sleep_1ms(void) {
   vTaskDelay(pdMS_TO_TICKS(1U));
 }
 
-// neck_task 的任务通知槽由 UART7 DMA TX 完成与 RXFT/IDLE 中断独占。
+// neck_task 的任务通知槽由 UART9 DMA TX 完成与 RXFT/IDLE 中断独占。
 extern "C" bool neck_servo_bus_wait_event(uint32_t timeout_ms) {
   return ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms)) > 0U;
 }
@@ -114,7 +114,7 @@ static void neck_task_fn(void *parameters) {
       do_estop = true;
     }
     if (!do_estop &&
-        (g_state_snapshot.enabled_mask != 0U || g_state_snapshot.torque_unknown_mask != 0U) &&
+        neck_servo_snapshot_has_active_torque(&g_state_snapshot) &&
         hb_seen &&
         static_cast<int32_t>(now_ms - last_hb_ms) >= static_cast<int32_t>(hb_timeout_ms)) {
       g_cmd_pending = false;
@@ -295,16 +295,14 @@ void neck_task_copy_state(neck_servo_state_snapshot_t *out) {
 
 bool neck_task_any_servo_enabled(void) {
   taskENTER_CRITICAL();
-  const bool enabled = (g_state_snapshot.enabled_mask != 0U ||
-                        g_state_snapshot.torque_unknown_mask != 0U);
+  const bool enabled = neck_servo_snapshot_has_active_torque(&g_state_snapshot);
   taskEXIT_CRITICAL();
   return enabled;
 }
 
 bool neck_task_is_safe_for_dfu(void) {
   taskENTER_CRITICAL();
-  const bool safe = (g_state_snapshot.enabled_mask == 0U) &&
-                    (g_state_snapshot.torque_unknown_mask == 0U) &&
+  const bool safe = neck_servo_snapshot_is_safe_for_dfu(&g_state_snapshot) &&
                     !g_srv_busy && !g_cmd_pending;
   taskEXIT_CRITICAL();
   return safe;

@@ -100,6 +100,8 @@ def test_registered_model_rejects_changed_urdf_and_invalidates_changed_constrain
     config = yaml.safe_load((model / 'config/coupled_limits.yaml').read_text())
     path = directory / 'config/coupled_limits.yaml'
     path.write_text(yaml.safe_dump(config))
+    if (model / 'config/neck.yaml').is_file():
+        (directory / 'config/neck.yaml').write_text((model / 'config/neck.yaml').read_text())
     jobs = MotionJobs(models_root=tmp_path)
     try:
         data = payload() | {'model': 'robot2', 'urdf_text': source}
@@ -649,7 +651,7 @@ def test_non_ascii_joint_names_survive_generic_import(tmp_path):
         jobs.close()
 
 
-@pytest.mark.parametrize('filename', ['robot2.urdf', 'robot2.standing.urdf'])
+@pytest.mark.parametrize('filename', ['robot2.urdf'])
 def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urdf(tmp_path, filename):
     root = Path(__file__).resolve().parents[2]
     path = root / 'robot_description/models/robot2/urdf' / filename

@@ -18,8 +18,6 @@ const NECK_OP = {
   DISABLE: 2,
   SCAN: 3,
   CLEAR_FAULT: 4,
-  OFFSET_GET: 5,
-  OFFSET_SET: 6,
   STATUS_SINGLE: 9,
   PING: 10,
 } as const;
@@ -59,7 +57,6 @@ const SRV_STATUS_LABELS: Record<number, string> = {
 };
 
 const selectedServoId = ref<number>(1);
-const offsetDraft = ref<number>(0);
 const busy = ref(false);
 const centering = ref(false);
 const statusNotice = ref<{ text: string; warn: boolean } | null>(null);
@@ -86,6 +83,12 @@ const neckSnapshot = computed(() => {
   void workbenchStore.neckRevision;
   void workbenchStore.statusRevision;
   return store.neckState;
+});
+
+const controllerStatus = computed(() => {
+  void workbenchStore.neckRevision;
+  void workbenchStore.statusRevision;
+  return store.neckStatus?.data ?? null;
 });
 
 const ageMs = computed(() => {
@@ -204,12 +207,9 @@ async function runService(label: string, req: NeckServiceRequest) {
     const statusText = SRV_STATUS_LABELS[code] || `status=${code}`;
     const ok = code === 0 || code === 1;
     statusNotice.value = {
-      text: `${label}：${statusText}${code === 0 && req.op === NECK_OP.OFFSET_GET ? ` (offset=${res.value ?? "--"}, raw=${res.raw_value ?? "--"})` : ""}`,
+      text: `${label}：${statusText}`,
       warn: !ok,
     };
-    if (req.op === NECK_OP.OFFSET_GET && code === 0 && Number.isFinite(Number(res.value))) {
-      offsetDraft.value = Number(res.value);
-    }
   } catch (err) {
     statusNotice.value = { text: `${label} 失败：${formatErr(err)}`, warn: true };
   } finally {
@@ -236,6 +236,23 @@ async function centerNeck() {
     return;
   }
   centering.value = true;
+  const offManifold = controllerStatus.value?.pose_fresh === false;
+  if (offManifold) {
+    statusNotice.value = { text: "颈部偏离流形：正在原始舵机空间慢速回中…", warn: false };
+    try {
+      const resp = await bffClient.centerNeckRaw();
+      if (resp.published) {
+        statusNotice.value = { text: "已触发 8 轴原始空间安全回中，等待舵机归位到 2048", warn: false };
+      } else {
+        statusNotice.value = { text: "颈部原始回中发布失败，请检查控制器连接", warn: true };
+      }
+    } catch (err) {
+      statusNotice.value = { text: `颈部回中失败：${formatErr(err)}`, warn: true };
+    } finally {
+      centering.value = false;
+    }
+    return;
+  }
   statusNotice.value = { text: "颈部 8 轴回中：正在平滑归零…", warn: false };
   try {
     await returnToZero({ jointNames: joints, label: "颈部回中" });
@@ -288,28 +305,6 @@ function statusSingleSelected() {
     servo_id: id,
   });
 }
-
-function readOffsetSelected() {
-  const id = selectedServoId.value;
-  void runService(`读取舵机 ${id} 偏移`, {
-    op: NECK_OP.OFFSET_GET,
-    servo_id: id,
-  });
-}
-
-function writeOffsetSelected() {
-  const id = selectedServoId.value;
-  const val = Math.trunc(Number(offsetDraft.value));
-  if (!Number.isFinite(val) || val < -2047 || val > 2047) {
-    statusNotice.value = { text: "偏移值必须在 -2047 ~ 2047 之间", warn: true };
-    return;
-  }
-  void runService(`写入舵机 ${id} 偏移 (${val})`, {
-    op: NECK_OP.OFFSET_SET,
-    servo_id: id,
-    value: val,
-  });
-}
 </script>
 
 <template>
@@ -317,14 +312,18 @@ function writeOffsetSelected() {
     <div class="card neck-card">
       <div class="neck-head">
         <div class="neck-title-row">
-          <strong>颈部 HLS3640M 舵机 (UART7 · ID 1..8)</strong>
+          <strong>颈部 HLS3640M 舵机 (UART9 · ID 1..8)</strong>
           <span class="neck-badge" :class="startupBadge.cls">{{ startupBadge.text }}</span>
         </div>
         <div class="micro neck-meta-row">
           <span>session: {{ data?.session_id ?? "--" }}</span>
           <span>seq: {{ data?.sequence ?? "--" }}</span>
           <span>{{ ageMs === null ? "无快照" : `${ageMs} ms` }}</span>
+          <span v-if="controllerStatus">控制器：{{ controllerStatus.mode || "idle" }}</span>
           <span v-if="data?.service_busy" class="neck-warn">服务执行中</span>
+        </div>
+        <div v-if="controllerStatus?.reject" class="neck-fault-alert" role="status">
+          控制器提示：{{ controllerStatus.reject }}
         </div>
         <div v-if="faultSummary" class="neck-fault-alert" role="alert">
           故障：{{ faultSummary }}
@@ -349,7 +348,7 @@ function writeOffsetSelected() {
           type="button"
           class="secondary compact"
           :disabled="!canCenter"
-          title="经 ros2_control 轨迹将颈部关节 (neck_yaw/pitch/roll) 平滑归零并保持"
+          title="经独立 neck_controller 平滑将颈部关节 (neck_yaw/pitch/roll) 归零并保持"
           @click="centerNeck"
         >
           {{ centering ? "回中中…" : "8 轴回中" }}
@@ -365,7 +364,7 @@ function writeOffsetSelected() {
         </button>
       </div>
       <p v-if="!leaseStore.isOwner" class="micro neck-warn">
-        未持有控制权：仅可查看状态及执行 Ping / 单轴状态 / 读偏移，写操作已锁定。
+        未持有控制权：仅可查看状态及执行 Ping / 单轴状态，写操作已锁定。
       </p>
       <p v-if="statusNotice" class="result" :class="statusNotice.warn ? 'err' : 'ok'" role="status">
         {{ statusNotice.text }}
@@ -394,7 +393,6 @@ function writeOffsetSelected() {
             >
               <td class="num">
                 S{{ row.id }}
-                <small class="muted">(m{{ 37 + row.id }})</small>
               </td>
               <td>
                 <span class="neck-pill" :class="row.online ? 'ok' : 'err'">{{ row.online ? "在线" : "离线" }}</span>
@@ -417,7 +415,7 @@ function writeOffsetSelected() {
         <label class="micro">
           目标舵机
           <select v-model.number="selectedServoId" aria-label="目标舵机 ID">
-            <option v-for="id in 8" :key="id" :value="id">ID {{ id }} (m{{ 37 + id }})</option>
+            <option v-for="id in 8" :key="id" :value="id">舵机 ID {{ id }}</option>
           </select>
         </label>
         <button type="button" class="secondary compact" :disabled="!canRead" @click="pingSelected">
@@ -431,27 +429,6 @@ function writeOffsetSelected() {
         </button>
         <button type="button" class="secondary compact" :disabled="!canMutate" @click="enableSingle(false)">
           单轴卸力
-        </button>
-      </div>
-
-      <div class="ctrl-row">
-        <label class="micro">
-          位置偏移
-          <input
-            v-model.number="offsetDraft"
-            type="number"
-            min="-2047"
-            max="2047"
-            step="1"
-            class="neck-num-input"
-            aria-label="舵机位置偏移"
-          />
-        </label>
-        <button type="button" class="secondary compact" :disabled="!canRead" @click="readOffsetSelected">
-          读偏移
-        </button>
-        <button type="button" class="secondary compact" :disabled="!canMutate || centering" @click="writeOffsetSelected">
-          写偏移
         </button>
       </div>
 

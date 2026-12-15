@@ -43,7 +43,7 @@ function readSaved(): Record<string, any> {
 const saved = readSaved();
 
 const backend = ref<string>(saved.backend || 'gazebo');
-const mode = ref<string>(['firmware', 'external'].includes(saved.controller_mode) ? saved.controller_mode : 'firmware');
+const mode = ref<string>(['firmware', 'external', 'virtual_mcu'].includes(saved.controller_mode) ? saved.controller_mode : 'firmware');
 const transport = ref<string>(saved.transport || 'vcan');
 const model = ref<string>('');
 const vcanName = ref<string>(saved.vcan_interface || 'robot_vcan0');
@@ -211,6 +211,9 @@ function saveOptions() {
 
 function syncFields(clearIsolated = true) {
   if (clearIsolated) busIsolated.value = false;
+  if (mode.value === 'virtual_mcu') {
+    transport.value = 'vcan';
+  }
   if (mode.value !== 'firmware' && transport.value === 'multi') {
     transport.value = 'vcan';
   }
@@ -297,6 +300,7 @@ watch(
 
 const gazebo = computed(() => backend.value === 'gazebo');
 const isHost = computed(() => mode.value === 'host');
+const isVirtualMcu = computed(() => mode.value === 'virtual_mcu');
 const modelSummary = computed(() => {
   if (!model.value) return '--';
   const parts = [model.value];
@@ -314,21 +318,34 @@ const modelHint = computed(() =>
 
 function describeConfig(config: any) {
   if (!config) return '';
-  const modeText = ({ host: '主机驱动', external: '软件回环', firmware: 'STM32 HIL' } as Record<string, string>)[config.controller_mode] || config.controller_mode;
+  const modeText = ({
+    host: '主机驱动',
+    external: '软件回环',
+    firmware: 'STM32 HIL',
+    virtual_mcu: '虚拟 MCU',
+  } as Record<string, string>)[config.controller_mode] || config.controller_mode;
   const backendText = backendLabels[config.backend] || config.backend || '';
-  const endpoint = config.vcan_interface || config.sim_interface || config.sim_tty || '';
+  const endpoint = config.controller_mode === 'virtual_mcu'
+    ? ''
+    : (config.vcan_interface || config.sim_interface || config.sim_tty || '');
+  const transportText = config.controller_mode === 'virtual_mcu' ? '' : config.transport;
   const params: string[] = [];
   if (config.gravity === false) params.push('无重力');
   if (config.fixed_base === false) params.push('浮动基座');
   if (typeof config.spawn_z === 'number' && config.spawn_z !== 0) params.push(`z ${config.spawn_z}`);
-  return [backendText, modeText, config.transport, endpoint, ...params].filter(Boolean).join(' · ');
+  return [backendText, modeText, transportText, endpoint, ...params].filter(Boolean).join(' · ');
 }
 
 const simSummary = computed(() => {
   const st = latestStatus.value;
   const state = st.state || 'stopped';
   const label = stateLabels[state] || state;
-  return st.config && simActive.value ? `${label} · ${st.config.transport}` : label;
+  if (st.config && simActive.value) {
+    return st.config.controller_mode === 'virtual_mcu'
+      ? `${label} · 虚拟 MCU`
+      : `${label} · ${st.config.transport}`;
+  }
+  return label;
 });
 
 const simStateText = computed(() => {
@@ -459,7 +476,7 @@ async function startSimulation() {
     };
     return;
   }
-  if (request.transport !== 'vcan' && !busIsolated.value) {
+  if (request.controller_mode !== 'virtual_mcu' && request.transport !== 'vcan' && !busIsolated.value) {
     simResult.value = { text: '请先确认物理总线上没有真机电机。', kind: 'err' };
     return;
   }
@@ -665,11 +682,12 @@ onBeforeUnmount(() => {
           </label>
           <label class="sim-field">控制端
             <select id="simMode" v-model="mode" :disabled="simActive" @change="syncFields(true)">
+              <option value="virtual_mcu">虚拟 MCU（全链路软仿真）</option>
               <option value="external">软件回环</option>
               <option value="firmware">STM32 固件 HIL</option>
             </select>
           </label>
-          <label class="sim-field">CAN 接口
+          <label class="sim-field" :hidden="isVirtualMcu">CAN 接口
             <select id="simTransport" v-model="transport" :disabled="simActive" @change="syncFields(true)">
               <option value="vcan" :disabled="mode === 'firmware'">vcan（纯软件）</option>
               <option value="socketcan">SocketCAN</option>
@@ -677,7 +695,7 @@ onBeforeUnmount(() => {
               <option value="multi" :disabled="mode !== 'firmware'">多路 CAN（含创芯 USB-CAN FD）</option>
             </select>
           </label>
-          <div id="simVcanFields" class="sim-field" :hidden="transport !== 'vcan'">
+          <div id="simVcanFields" class="sim-field" :hidden="isVirtualMcu || transport !== 'vcan'">
             <label for="simVcanName">vcan 接口名</label>
             <input id="simVcanName" v-model="vcanName" type="text" maxlength="15" spellcheck="false" :disabled="simActive" @input="saveOptions" />
           </div>
@@ -709,10 +727,13 @@ onBeforeUnmount(() => {
         <div id="simHostBusHint" class="sim-hint tiny muted" :hidden="transport === 'vcan' || !isHost">
           主机驱动闭环的驱动端与模拟器端要接在同一条 CAN 总线上。
         </div>
-        <label id="simPhysicalGuard" class="check sim-safety" :hidden="transport === 'vcan'" title="SocketCAN/SLCAN 会接入物理总线；启动前确认该总线上没有真实电机">
+        <label id="simPhysicalGuard" class="check sim-safety" :hidden="isVirtualMcu || transport === 'vcan'" title="SocketCAN/SLCAN 会接入物理总线；启动前确认该总线上没有真实电机">
           <input id="simBusIsolated" v-model="busIsolated" type="checkbox" :disabled="simActive" />
           物理 CAN 总线仅连接仿真器与控制端，没有真机电机
         </label>
+        <div id="simVirtualMcuHint" class="sim-hint tiny muted" :hidden="!isVirtualMcu">
+          纯软件全链路：无需 STM32 与 CAN 卡，自动启动 MuJoCo 力矩物理、虚拟 MCU 与主机控制栈；启动后可在顶栏直接使能电机，测试滑块、动作回放、重力补偿与自碰撞。
+        </div>
         <div id="simFirmwareHint" class="sim-hint tiny muted" :hidden="mode !== 'firmware'">
           启动后在顶栏选择 STM32 USB CDC 串口，再点「启动并连接」接入 micro-ROS Agent。
         </div>

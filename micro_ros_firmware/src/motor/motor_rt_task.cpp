@@ -75,6 +75,7 @@ static StaticTask_t g_motor_rt_task_tcb;
 static TaskHandle_t g_task_handle = nullptr;
 static bool g_task_started = false;
 static std::atomic<uint32_t> g_rt_overrun_count{0U};
+static std::atomic<uint32_t> g_bridge_rejected_command{0U};
 static std::atomic<bool> g_supervisor_stop_latched{false};
 
 // 轻量 DWT 1kHz 实时环诊断（32B，位于 .dtcm_noinit，供 SWD/GDB 在运行期直读；不改 ROS 消息）。
@@ -221,6 +222,10 @@ void motor_rt_set_clock_valid(bool valid) {
   taskEXIT_CRITICAL();
 }
 
+void motor_rt_note_command_rejected(void) {
+  g_bridge_rejected_command.fetch_add(1U, std::memory_order_relaxed);
+}
+
 void motor_rt_copy_link_status(motor_rt_link_status_t *out) {
   if (out == nullptr) return;
   agent_gate_status_t st = {};
@@ -348,9 +353,10 @@ void motor_rt_copy_diagnostics(motor_rt_diagnostics_t *out) {
   }
   taskENTER_CRITICAL();
   motor_control_copy_diagnostics(g_motor_control, &out->kernel);
-  // 拒绝计数包含外层授权/会话拒绝与内层非法载荷，两者均未进入内核。
+  // 拒绝计数包含外层授权/会话/桥接时效拒绝与内层非法载荷，均未进入内核。
   out->mailbox_rejected_command = g_control_mailbox.command_rejected_count +
-      g_control_mailbox.command.invalid_snapshot_count;
+      g_control_mailbox.command.invalid_snapshot_count +
+      g_bridge_rejected_command.load(std::memory_order_relaxed);
   out->mailbox_rejected_policy = g_control_mailbox.policy_rejected_count +
       g_control_mailbox.policy.invalid_policy_count;
   // CAN4 多字段诊断快照与每总线计数纳入同一临界区，防止高优先级 motor_rt 抢占撕裂。
@@ -494,7 +500,7 @@ static void route_kernel_tx(void) {
     const size_t bytes = batch[i].size <= CAN_TX_FRAME_BYTES
                              ? batch[i].size
                              : CAN_TX_FRAME_BYTES; // 拷贝上界防御
-    can_tx_frame_t frame = {};
+    can_tx_frame_t frame;
     frame.can_id = batch[i].can_id;
     frame.tx_slot = batch[i].tx_slot;
     frame.is_extended = batch[i].is_extended;
@@ -846,12 +852,14 @@ static void motor_rt_task_fn(void *pv_parameters) {
         supervisor_disable_sent_ms = wake_ms;
       }
     }
-    // 1ms 服务：有界 RX → 内核运行时服务 → SYNC → 待发帧路由。
-    can_bsp_poll_can4(wake_ms);
+    // 1ms 服务：按是否控制边界分配 CAN4 SPI 预算 → 有界 RX → 内核运行时服务 → SYNC → 待发帧路由。
+    const uint32_t ctrl_period = firmware_runtime_motor_command_period_ms();
+    const bool is_control_boundary =
+        (uint32_t)(wake_ms - last_control_ms) >= ctrl_period;
+    can_bsp_poll_can4_budget(wake_ms, is_control_boundary, ctrl_period);
     drain_rx_rings();
     const uint32_t now_ms = millis(); // 以完成 RX 后的实际时间判断授权到期
-    const uint32_t ctrl_period = firmware_runtime_motor_command_period_ms();
-    if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
+    if (is_control_boundary) {
       last_control_ms += ctrl_period;
       if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
         last_control_ms = wake_ms;

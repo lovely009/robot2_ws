@@ -30,15 +30,8 @@ def hardware_description(config_file, urdf_file, hardware_plugin='motor_hardware
     config_file = str(Path(config_file).resolve(strict=True))
     model = Model.load(config_file)
     ids = list(model.actuator_ids.values())
-    if not 0 < len(ids) <= 48 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
-        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 48')
-    raw_cfg = yaml.safe_load(Path(config_file).read_text(encoding='utf-8')) or {}
-    can_motor_count = sum(
-        1 for spec in ((raw_cfg.get('motor_hardware') or {}).get('motors') or {}).values()
-        if isinstance(spec, dict) and spec.get('neck_servo_id') in (None, '')
-    )
-    if can_motor_count > 37:
-        raise ValueError('CAN 电机总数不得超过 Schema 8 上限 37 台')
+    if not 0 < len(ids) <= 37 or len(set(ids)) != len(ids) or any(not 1 <= i <= 64 for i in ids):
+        raise ValueError('MCU motor_id 必须全局唯一、在 1..64 内，且总数不超过 37')
     root = ET.parse(Path(urdf_file).resolve(strict=True)).getroot()
     if root.tag != 'robot' or any('xacro' in element.tag for element in root.iter()):
         raise ValueError('urdf_file 必须是展开后的 robot URDF')
@@ -130,7 +123,7 @@ def gravity_urdf_file(urdf_file, joints):
 def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_urdf=None,
                           ignored_gravity_joints=None, assumed_zero_gravity_joints=None,
                           collision_urdf='', collision_srdf='', collision_enabled=False,
-                          collision_margin_m=0.01):
+                          collision_margin_m=0.020):
     nodes = {joint.get('name'): joint for joint in ET.parse(urdf_file).getroot().findall('joint')}
     gravity_parameters = {
         'joints': list(joints), 'urdf_file': gravity_urdf or urdf_file,
@@ -164,7 +157,7 @@ def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_ur
             'open_loop_control': False,
             'allow_partial_joints_goal': False,
             'constraints': {
-                'goal_time': 1.0, 'stopped_velocity_tolerance': 0.02,
+                'goal_time': 1.0, 'stopped_velocity_tolerance': 0.2,
                 **{name: {'trajectory': 0.0, 'goal': 0.0} for name in joints},
             },
         }},

@@ -893,3 +893,69 @@ def test_catalog_model_transmissions_and_motor_params_endpoints(tmp_path: Path):
 
         r_mp_missing = client.get('/api/motor-params', params={'model': 'missing'})
         assert r_mp_missing.status_code == 404
+
+
+def test_update_only_policy_rechecks_stop_guard_at_gateway_dispatch(tmp_path):
+    class RaceInjectingGateway(MockRosGateway):
+        def __init__(self):
+            super().__init__()
+            self.inject_stop_before_send = False
+
+        def call_service(
+            self,
+            service_name,
+            service_type,
+            request_dict,
+            timeout_s=8.0,
+            *,
+            pre_send_guard=None,
+        ):
+            if self.inject_stop_before_send and service_name == '/motor/submit_policy':
+                # Simulate stop advancing AFTER HTTP entry check and right BEFORE ROS dispatch
+                self.inject_channel('telemetry:control', {'mode': 'stopping', 'stop_policy_request_id': 2})
+                self.inject_channel('telemetry:motor_state', {
+                    'stop_generation': 2,
+                    'motors': [{'motor_id': 2, 'online': True, 'policy_enabled': False, 'unified_fault_code': 0}],
+                })
+            return super().call_service(
+                service_name, service_type, request_dict, timeout_s,
+                pre_send_guard=pre_send_guard,
+            )
+
+    gw = RaceInjectingGateway()
+    gw.inject_channel('telemetry:control', {'mode': 'follow', 'stop_policy_request_id': 1})
+    gw.inject_channel('telemetry:motor_state', {
+        'stop_generation': 1,
+        'motors': [{'motor_id': 2, 'online': True, 'policy_enabled': True, 'unified_fault_code': 0}],
+    })
+    gw.register_service_handler('/motor/submit_policy', lambda _req: {'accepted': True})
+
+    app = create_app(
+        ros_gateway=gw,
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        control_mode='bench',
+    )
+    with TestClient(app) as client:
+        acq = client.post('/api/control/lease/acquire', json={'client_id': 'c1'}).json()
+        headers = {'X-Client-Id': 'c1', 'X-Lease-Token': acq['token']}
+        payload = {
+            'session_id': 10,
+            'source_time_ns': 1_000_000_000,
+            'targets': [{'motor_id': 2, 'enabled': True, 'kp': 30.0, 'kd': 1.0, 'max_spring_torque_nm': 1.5}],
+            'update_only': True,
+            'expected_stop_generation': 1,
+            'expected_stop_policy_id': 1,
+        }
+        # Normal live update succeeds
+        r_ok = client.post('/api/motor/policy', json=payload, headers=headers)
+        assert r_ok.status_code == 200 and r_ok.json()['result']['accepted'] is True
+        policy_calls = [c for c in gw.service_calls if c.service == '/motor/submit_policy']
+        assert len(policy_calls) == 1
+
+        # Stop injected between HTTP entry and gateway dispatch MUST reject without forwarding
+        gw.inject_stop_before_send = True
+        r_race = client.post('/api/motor/policy', json=payload, headers=headers)
+        assert r_race.status_code == 200 and r_race.json()['result']['accepted'] is False
+        policy_calls = [c for c in gw.service_calls if c.service == '/motor/submit_policy']
+        assert len(policy_calls) == 1

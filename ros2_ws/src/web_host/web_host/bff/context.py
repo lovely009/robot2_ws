@@ -6,7 +6,7 @@ import collections
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, HTTPException, Request
 
@@ -107,11 +107,23 @@ class BffContext:
         service_type: str,
         payload: dict[str, Any],
         timeout_s: float = 8.0,
+        *,
+        pre_send_guard: Callable[[], dict[str, Any] | None] | None = None,
     ) -> ServiceCallResponse:
         try:
-            res = await asyncio.to_thread(
-                self.gateway.call_service, service_name, service_type, payload, timeout_s,
-            )
+            if pre_send_guard is not None:
+                res = await asyncio.to_thread(
+                    self.gateway.call_service,
+                    service_name,
+                    service_type,
+                    payload,
+                    timeout_s,
+                    pre_send_guard=pre_send_guard,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    self.gateway.call_service, service_name, service_type, payload, timeout_s,
+                )
             return ServiceCallResponse(ok=True, service=service_name, result=res)
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail={'error': str(exc)}) from exc

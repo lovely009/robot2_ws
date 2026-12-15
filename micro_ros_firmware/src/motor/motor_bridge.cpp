@@ -135,29 +135,64 @@ static void command_cb(const void *msgin) {
   if (m.targets.data != g_command_targets || m.targets.capacity != kMotorCapacity ||
       m.targets.size > kMotorCapacity) return;
   const uint32_t now = millis();
-  if (g_session_id == 0U || m.session_id != g_session_id || !time_clock_valid()) return;
+  // 仅统计当前活跃会话内的拒绝帧；旧会话残留包直接丢弃。
+  if (g_session_id == 0U || m.session_id != g_session_id) return;
+  if (!time_clock_valid()) {
+    motor_rt_note_command_rejected();
+    return;
+  }
   for (size_t i = 0U; i < m.targets.size; ++i) {
     const auto &t = m.targets.data[i];
     if (!valid_motor_id(t.motor_id) ||
-        !isfinite(t.position) || !isfinite(t.velocity) || !isfinite(t.effort)) return;
+        !isfinite(t.position) || !isfinite(t.velocity) || !isfinite(t.effort)) {
+      motor_rt_note_command_rejected();
+      return;
+    }
     for (size_t j = 0U; j < i; ++j) {
-      if (m.targets.data[j].motor_id == t.motor_id) return;
+      if (m.targets.data[j].motor_id == t.motor_id) {
+        motor_rt_note_command_rejected();
+        return;
+      }
     }
   }
   uint32_t ttl_ms = kCommandTimeoutMs;
   if (m.targets.size > 0U) {
-    if (m.lease_id == 0U || m.header.stamp.sec < 0) return;
+    static constexpr uint64_t kMaxFutureSkewNs = 50000000ULL;      // 50ms 异常超前硬拒绝
+    // 提前在 10ms（远低于 CLOCK_HEALTH_MAX_JUMP_NS=20ms）触发限流重校时，避免慢漂跨过 20ms 误触发失稳撤权。
+    static constexpr uint64_t kResyncSkewTriggerNs = 10000000ULL;
+    if (m.lease_id == 0U || m.header.stamp.sec < 0 ||
+        m.header.stamp.nanosec >= 1000000000U) {
+      motor_rt_note_command_rejected();
+      return;
+    }
     const uint64_t cmd_epoch_ns =
         static_cast<uint64_t>(m.header.stamp.sec) * 1000000000ULL +
         static_cast<uint64_t>(m.header.stamp.nanosec);
     const uint64_t now_epoch_ns = time_epoch_now();
     // 严格拒绝零时间戳或未校时帧，防止 stamp=={0,0} 绕过时效校验并获得满额 TTL。
-    if (cmd_epoch_ns == 0ULL || now_epoch_ns == 0ULL) return;
-    const int64_t age_ns = static_cast<int64_t>(now_epoch_ns - cmd_epoch_ns);
-    if (age_ns < -20000000LL) return; // 拒绝超前 > 20ms 的异常帧
-    const int64_t age_ms = age_ns > 0 ? (age_ns / 1000000LL) : 0LL;
-    if (age_ms >= static_cast<int64_t>(kCommandTimeoutMs)) return;
-    ttl_ms = kCommandTimeoutMs - static_cast<uint32_t>(age_ms);
+    if (cmd_epoch_ns == 0ULL || now_epoch_ns == 0ULL) {
+      motor_rt_note_command_rejected();
+      return;
+    }
+    uint32_t age_ms = 0U;
+    if (now_epoch_ns >= cmd_epoch_ns) {
+      const uint64_t diff_ns = now_epoch_ns - cmd_epoch_ns;
+      if (diff_ns >= static_cast<uint64_t>(kCommandTimeoutMs) * 1000000ULL) {
+        motor_rt_note_command_rejected();
+        return;
+      }
+      age_ms = static_cast<uint32_t>(diff_ns / 1000000ULL);
+    } else {
+      const uint64_t ahead_ns = cmd_epoch_ns - now_epoch_ns;
+      if (ahead_ns > kResyncSkewTriggerNs) {
+        time_clock_request_resync();
+      }
+      if (ahead_ns > kMaxFutureSkewNs) {
+        motor_rt_note_command_rejected();
+        return;
+      }
+    }
+    ttl_ms = kCommandTimeoutMs - age_ms;
   }
   auto &snapshot = g_command_snapshot;
   memset(&snapshot, 0, sizeof(snapshot));

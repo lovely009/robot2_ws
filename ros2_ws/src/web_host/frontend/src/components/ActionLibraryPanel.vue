@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import type { MotionLibraryItem, MotionLibraryResponse } from "../api/bff";
 import { BffHttpError, bffClient } from "../api/bff_client";
 import { bvhModelText, bvhSelection } from "../core/bvh_playback";
-import { controlGroups } from "../core/joint_control";
+import { controlGroups, neckJointNames } from "../core/joint_control";
 import {
   classifyJointRegion,
   REGION_LABELS,
@@ -13,7 +13,7 @@ import {
   type RegionPresetId,
 } from "../core/live_robot_follow";
 import { loadSeries, playAction, playbackSnapshot, returnToStandard, returnToZero, stopPlayback } from "../core/playback";
-import { MODEL, store } from "../core/store";
+import { MODEL, setSelectedRegions, store } from "../core/store";
 import { initialized } from "../runtime";
 import { useLeaseStore } from "../stores/lease";
 import { useWorkbenchStore } from "../stores/workbench";
@@ -46,9 +46,10 @@ const expandedName = ref("");
 const expandedWarnName = ref("");
 const previewCache = reactive(new Map<string, any>());
 const localResult = ref<{ text: string; kind: "" | "err" | "ok" }>({ text: "", kind: "" });
-const selectedRegions = ref<Set<BodyRegion>>(
-  new Set(["left_arm", "right_arm", "waist_hips", "left_leg", "right_leg", "other"]),
-);
+const selectedRegions = computed<Set<BodyRegion>>(() => {
+  void workbenchStore.statusRevision;
+  return store.selectedRegions;
+});
 
 let catalogKey: string | undefined;
 let catalogRequest: AbortController | undefined;
@@ -114,19 +115,25 @@ const resultDisplay = computed(() => {
 const regionInfo = computed(() => {
   void workbenchStore.modelRevision;
   void workbenchStore.statusRevision;
+  void workbenchStore.neckRevision;
   const controlledNames: string[] = Array.isArray(store.transmissionStatus?.data?.joint_names)
     ? store.transmissionStatus.data.joint_names
     : [];
   const fallbackNames: string[] = (store.modelTransmissions?.groups || [])
     .flatMap((g: any) => (Array.isArray(g?.joints) ? g.joints : []));
-  const basisNames = controlledNames.length ? controlledNames : fallbackNames;
+  const bodyBasisNames = controlledNames.length ? controlledNames : fallbackNames;
+  const neckNames = neckJointNames(store, MODEL);
+  const basisNames = [...new Set([...bodyBasisNames, ...neckNames])];
   const present = new Set(basisNames.map(classifyJointRegion));
-  const ordered: BodyRegion[] = ["left_arm", "right_arm", "waist_hips", "left_leg", "right_leg", "other"];
-  const available = ordered.filter((r) => r !== "other" || present.has("other"));
-  const controlledSet = new Set(basisNames);
-  const groups = (controlGroups(store) || store.modelTransmissions?.groups || [])
-    .filter((g: any) => Array.isArray(g?.joints) && g.joints.length > 0
-      && g.joints.every((n: string) => controlledSet.has(n)));
+  const ordered: BodyRegion[] = ["left_arm", "right_arm", "waist_hips", "left_leg", "right_leg", "neck", "other"];
+  const available = ordered.filter((r) => (r !== "other" && r !== "neck") || present.has(r));
+  const controlledSet = new Set(bodyBasisNames);
+  const groups = [
+    ...(controlGroups(store) || store.modelTransmissions?.groups || [])
+      .filter((g: any) => Array.isArray(g?.joints) && g.joints.length > 0
+        && g.joints.every((n: string) => controlledSet.has(n))),
+    ...(neckNames.length ? [{ name: "neck", joints: neckNames }] : []),
+  ];
   const activeJoints = selectActiveFollowJoints(groups, selectedRegions.value);
   return { available, total: basisNames.length, activeCount: activeJoints.length };
 });
@@ -147,7 +154,7 @@ function togglePreset(presetId: RegionPresetId) {
   if (!preset) return;
   const next = new Set<BodyRegion>(preset.regions.filter((r) => regionInfo.value.available.includes(r)));
   if (!next.size) return;
-  selectedRegions.value = next;
+  setSelectedRegions(next);
 }
 
 function toggleRegion(region: BodyRegion) {
@@ -160,7 +167,7 @@ function toggleRegion(region: BodyRegion) {
   } else {
     next.add(region);
   }
-  selectedRegions.value = next;
+  setSelectedRegions(next);
 }
 
 function isRowPlaying(name: string): boolean {

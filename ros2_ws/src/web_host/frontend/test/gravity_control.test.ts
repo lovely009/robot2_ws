@@ -179,3 +179,105 @@ it('surfaces eligible count and skippedJoints when some controlled joints are sk
     skippedJoints: ['skipped_joint'],
   });
 });
+
+it('describes L1 collision control states (off, armed, active, unavailable, stale, readonly)', async () => {
+  const {s, model, api} = await fixture();
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    enabled: null, active: false, available: false, mode: 'off', canDisable: false,
+  });
+
+  s.commandStatus.data.collision_enabled = false;
+  s.commandStatus.data.collision_available = true;
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    enabled: false, active: false, available: true, mode: 'off', blocked: '', canDisable: true,
+  });
+
+  s.commandStatus.data.collision_enabled = true;
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    enabled: true, active: false, available: true, mode: 'armed', blocked: '', canDisable: true,
+  });
+
+  s.commandStatus.data.active_controllers = ['follow_controller', 'gravity_controller'];
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    enabled: true, active: true, available: true, mode: 'active', blocked: '', canDisable: true,
+  });
+
+  s.commandStatus.data.collision_available = false;
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    enabled: true, available: false, blocked: '当前模型未配置自碰撞几何体', canDisable: true,
+  });
+
+  s.runtimeMode = 'readonly';
+  expect(api.describeCollisionControl(s, model)).toMatchObject({
+    blocked: '当前页面只读', canDisable: false,
+  });
+  s.runtimeMode = 'bench';
+
+  expect(api.describeCollisionControl(s, model, 12501).enabled).toBeNull();
+  expect(api.describeCollisionControl(s, 'other').enabled).toBeNull();
+});
+
+it('toggles L1 collision_enabled via gravity_controller set_parameters_atomically and waits for status confirmation', async () => {
+  const {s, model, api} = await fixture();
+  s.commandStatus.data.collision_enabled = false;
+  s.commandStatus.data.collision_available = true;
+  mocks.callService.mockResolvedValue({result: {successful: true, reason: ''}});
+
+  let done = false;
+  const enabling = api.setCollisionEnabled(true).then(() => { done = true; });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(mocks.callService).toHaveBeenCalledExactlyOnceWith(
+    '/host_control/gravity_controller/set_parameters_atomically',
+    'rcl_interfaces/srv/SetParametersAtomically',
+    {parameters: [{name: 'collision_enabled', value: {type: 1, bool_value: true}}]},
+  );
+  expect(done).toBe(false);
+
+  s.commandStatus.last = Date.now();
+  s.commandStatus.data.collision_enabled = true;
+  await vi.advanceTimersByTimeAsync(50);
+  await enabling;
+  expect(done).toBe(true);
+
+  const disabling = api.setCollisionEnabled(false);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(mocks.callService).toHaveBeenLastCalledWith(
+    '/host_control/gravity_controller/set_parameters_atomically',
+    'rcl_interfaces/srv/SetParametersAtomically',
+    {parameters: [{name: 'collision_enabled', value: {type: 1, bool_value: false}}]},
+  );
+  s.commandStatus.last = Date.now();
+  s.commandStatus.data.collision_enabled = false;
+  await vi.advanceTimersByTimeAsync(50);
+  await disabling;
+});
+
+it.each(['unavailable', 'readonly', 'not_ready', 'rejected', 'timeout', 'disconnect'])(
+  'rejects invalid or failed L1 collision toggle: %s',
+  async kind => {
+    const {s, api} = await fixture();
+    s.commandStatus.data.collision_enabled = false;
+    s.commandStatus.data.collision_available = true;
+    mocks.callService.mockResolvedValue({
+      result: {successful: kind !== 'rejected', reason: kind === 'rejected' ? 'collision_urdf_file is not configured' : ''},
+    });
+    if (kind === 'unavailable') s.commandStatus.data.collision_available = false;
+    if (kind === 'readonly') s.runtimeMode = 'readonly';
+    if (kind === 'not_ready') s.commandStatus.data.controllers_ready = false;
+
+    const promise = api.setCollisionEnabled(true).catch(err => err.message);
+    if (kind === 'disconnect') {
+      await vi.advanceTimersByTimeAsync(100);
+      s.conn.connected = false;
+      mocks.generation.mockReturnValue(2);
+    }
+    await vi.advanceTimersByTimeAsync(4100);
+    const msg = await promise;
+    if (kind === 'unavailable') expect(msg).toContain('未配置自碰撞几何体');
+    else if (kind === 'readonly') expect(msg).toContain('只读');
+    else if (kind === 'not_ready') expect(msg).toContain('未就绪');
+    else if (kind === 'rejected') expect(msg).toContain('collision_urdf_file');
+    else if (kind === 'timeout') expect(msg).toContain('超时');
+    else expect(msg).toContain('控制会话已更换');
+  },
+);

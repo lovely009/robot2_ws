@@ -67,12 +67,16 @@ bool motor_control_push_tx(motor_control_context_t *ctx,
     return false;
   }
   if (frame->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1) {
-    for (size_t i = 0U; i < ctx->tx_count; ++i) {
-      motor_protocol_tx_frame_t *queued = &ctx->tx_pending[i];
-      if (queued->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1 &&
-          queued->bus_index == frame->bus_index && queued->tx_slot == frame->tx_slot) {
-        *queued = *frame;
-        return true;
+    const bool track_mask = frame->tx_slot < 64U;
+    if (!track_mask ||
+        (ctx->tx_p1_present_mask & (UINT64_C(1) << frame->tx_slot)) != 0U) {
+      for (size_t i = 0U; i < ctx->tx_count; ++i) {
+        motor_protocol_tx_frame_t *queued = &ctx->tx_pending[i];
+        if (queued->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1 &&
+            queued->bus_index == frame->bus_index && queued->tx_slot == frame->tx_slot) {
+          *queued = *frame;
+          return true;
+        }
       }
     }
   }
@@ -81,6 +85,9 @@ bool motor_control_push_tx(motor_control_context_t *ctx,
     return false;
   }
   ctx->tx_pending[ctx->tx_count++] = *frame;
+  if (frame->tx_class == MOTOR_PROTOCOL_TX_CLASS_P1 && frame->tx_slot < 64U) {
+    ctx->tx_p1_present_mask |= UINT64_C(1) << frame->tx_slot;
+  }
   return true;
 }
 
@@ -175,6 +182,15 @@ const motor_protocol_model_profile_t *motor_control_effective_profile(
     motor_protocol_model_profile_t *scratch) {
   if (entry == NULL || entry->profile == NULL) {
     return NULL;
+  }
+  const uint16_t override_mask =
+      (uint16_t)((1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_KP_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_KD_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_P_MAX) |
+                 (1U << MOTOR_PROTOCOL_PARAM_SLOT_V_MAX));
+  if ((entry->dev_raw_present & override_mask) == 0U) {
+    return entry->profile;
   }
   *scratch = *entry->profile;
   const uint16_t t_bit = (uint16_t)(1U << MOTOR_PROTOCOL_PARAM_SLOT_T_MAX);
@@ -391,7 +407,7 @@ bool motor_control_entry_push_mit(motor_control_context_t *ctx,
       }
     }
   }
-  motor_protocol_tx_frame_t mit_frame = {0};
+  motor_protocol_tx_frame_t mit_frame;
   if (entry->adapter->encode_mit_command == NULL ||
       !entry->adapter->encode_mit_command(profile, entry->node, entry->bus_index,
       &intent, &mit_frame)) {
@@ -601,5 +617,8 @@ size_t motor_control_collect_tx(motor_control_context_t *ctx,
         remainder * sizeof(ctx->tx_pending[0]));
   }
   ctx->tx_count = remainder;
+  if (remainder == 0U) {
+    ctx->tx_p1_present_mask = 0U;
+  }
   return count;
 }

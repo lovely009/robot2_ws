@@ -47,9 +47,16 @@ export const snapshot = shallowRef<WorkbenchSnapshot>({
     canReleaseHold: false, partial: false, controlledCount: 0, totalCount: 0, skippedJoints: [],
     effortGain: null, jointEffortGains: {}, lockedJoints: [], returnMode: null,
   },
+  collision: {
+    enabled: null, active: false, available: false, mode: 'off', blocked: '等待主机状态', canDisable: false,
+  },
   motorEnable: {
-    hidden: false, checked: false, indeterminate: false, disabled: true,
+    hidden: false, label: '整机使能', checked: false, indeterminate: false, disabled: true,
     showDisableButton: false, disableDisabled: true, title: '', statusText: '', warn: false, anyEnabled: false,
+  },
+  neckSummary: {
+    available: false, fresh: false, onlineCount: 0, enabledCount: 0, total: 8,
+    faultLatched: false, ready: false, text: '未配置', cls: 'dim',
   },
   session: "未获台架状态",
   mappingError: "",
@@ -78,10 +85,69 @@ let lastMotionAt: number | null = null;
 let lastMotionBumpAt = 0;
 let wasConnected = false;
 let lastCommandMode = '';
+let lastPolicySyncSeq: number | null = null;
+let lastStopPolicyId: number | null = null;
+let policyRestorePending = false;
+let policyRestoreRetryAt = 0;
 let feedbackSyncKey = '';
 let feedbackSyncPending = false;
 let feedbackSyncFailed = false;
 let feedbackSyncAt = 0;
+
+function describeNeckSummary(s: typeof data.store, model: string, now = Date.now()) {
+  const available = jointControl.hasNeckSubsystem(s, model);
+  const total = 8;
+  if (!available) {
+    return {
+      available: false, fresh: false, onlineCount: 0, enabledCount: 0, total,
+      faultLatched: false, ready: false, text: '未配置', cls: 'dim' as const,
+    };
+  }
+  const ns = s.neckState;
+  const age = now - Number(ns?.at ?? 0);
+  const d = ns?.data;
+  const fresh = Boolean(s.conn.connected && d && Number.isFinite(age) && age >= 0 && age <= 1500);
+  if (!fresh || !d) {
+    return {
+      available: true, fresh: false, onlineCount: 0, enabledCount: 0, total,
+      faultLatched: false, ready: false, text: '离线', cls: 'warn' as const,
+    };
+  }
+  const popcount8 = (mask: number) => {
+    let n = 0;
+    for (let i = 0; i < 8; i++) if ((mask & (1 << i)) !== 0) n++;
+    return n;
+  };
+  const onlineCount = popcount8(Number(d.online_mask ?? 0));
+  const enabledCount = popcount8(Number(d.enabled_mask ?? 0));
+  const faultLatched = Boolean(d.fault_latched);
+  const startupReady = Number(d.startup_state) === 1;
+  const ready = startupReady && !faultLatched && onlineCount === 8 && enabledCount === 8;
+  if (faultLatched) {
+    return {
+      available: true, fresh: true, onlineCount, enabledCount, total,
+      faultLatched: true, ready: false, text: `${onlineCount}/8 故障`, cls: 'err' as const,
+    };
+  }
+  if (!startupReady) {
+    return {
+      available: true, fresh: true, onlineCount, enabledCount, total,
+      faultLatched: false, ready: false, text: `${onlineCount}/8 自检中`, cls: 'warn' as const,
+    };
+  }
+  if (onlineCount < 8) {
+    return {
+      available: true, fresh: true, onlineCount, enabledCount, total,
+      faultLatched: false, ready: false, text: `${onlineCount}/8 在线`, cls: 'warn' as const,
+    };
+  }
+  return {
+    available: true, fresh: true, onlineCount, enabledCount, total,
+    faultLatched: false, ready,
+    text: enabledCount === 8 ? '8/8 使能' : `${enabledCount}/8 使能`,
+    cls: (enabledCount === 8 ? 'ok' : 'warn') as 'ok' | 'warn',
+  };
+}
 
 function updateSnapshot() {
   const s = data.store;
@@ -108,7 +174,9 @@ function updateSnapshot() {
     motionAt: lastMotionAt,
     communication: agent.describeAgentStatus(s),
     gravity: gravity.describeGravityControl(s, data.MODEL),
+    collision: gravity.describeCollisionControl(s, data.MODEL),
     motorEnable: motorEnable.describeMotorEnable(s, data.MODEL),
+    neckSummary: describeNeckSummary(s, data.MODEL),
     session: simulation
       ? `仿真进程：${simulation.state || "未知"}${s.conn.agent === "running" ? " · Agent 运行中" : ""}`
       : s.conn.agent === "running"
@@ -131,25 +199,67 @@ function dirty(batch: Set<string>, now = Date.now()) {
   if (wasConnected !== s.conn.connected) {
     generation++;
     wasConnected = s.conn.connected;
-    if (!s.conn.connected) lastCommandMode = '';
-  }
-  const currentMode = String(s.commandStatus.data?.mode || '');
-  if ((lastCommandMode === 'return' || lastCommandMode === 'gravity') &&
-      currentMode !== '' && currentMode !== lastCommandMode &&
-      currentMode !== 'return' && currentMode !== 'gravity') {
-    const restoreIds = new Set<number>([
-      ...s.policyGainOverrides.keys(),
-      ...(lastCommandMode === 'return' ? s.springTorqueLimits.keys() : []),
-    ]);
-    if (restoreIds.size > 0 && s.conn.connected && s.runtimeMode === 'bench') {
-      void motorEnable.applySpringTorqueLimits([...restoreIds]).catch((err) => {
-        console.warn('恢复用户增益/弹簧上限失败', err);
-      });
+    if (!s.conn.connected) {
+      lastCommandMode = '';
+      lastPolicySyncSeq = null;
+      lastStopPolicyId = null;
+      policyRestorePending = false;
+      policyRestoreRetryAt = 0;
     }
   }
-  if (currentMode !== '') lastCommandMode = currentMode;
   const leaseStore = useLeaseStore(pinia);
   const canWriteControl = leaseStore.isOwner;
+  const currentMode = String(s.commandStatus.data?.mode || '');
+  const currentGravity = s.commandStatus.data?.gravity_enabled === true;
+  const rawSyncSeq = s.commandStatus.data?.policy_sync_seq;
+  const policySyncSeq = typeof rawSyncSeq === 'number' && Number.isFinite(rawSyncSeq) ? rawSyncSeq : null;
+  const rawStopId = s.commandStatus.data?.stop_policy_request_id;
+  const stopPolicyId = typeof rawStopId === 'number' && Number.isFinite(rawStopId) ? rawStopId : null;
+  const stopBarrierTriggered = stopPolicyId !== null && stopPolicyId > 0 && lastStopPolicyId !== null && stopPolicyId !== lastStopPolicyId;
+  if (stopPolicyId !== null) lastStopPolicyId = stopPolicyId;
+
+  const isStableActiveMode = currentMode === 'follow' || currentMode === 'trajectory' || currentMode === 'gravity';
+  const hostPolicyAdvanced = policySyncSeq !== null && lastPolicySyncSeq !== null && policySyncSeq !== lastPolicySyncSeq;
+  const legacyModeExit = policySyncSeq === null
+    && (lastCommandMode === 'return' || lastCommandMode === 'gravity')
+    && (currentMode === 'follow' || currentMode === 'trajectory');
+
+  if (stopBarrierTriggered || currentMode === 'stopping' || currentMode === 'error' || currentMode === 'return') {
+    // Only a real stop barrier / stopping / error / return mode consumes policySyncSeq without restoring;
+    // normal idle ('stopped' without a new stop barrier), 'switching', and retry backoff keep it pending.
+    if (policySyncSeq !== null) lastPolicySyncSeq = policySyncSeq;
+    policyRestoreRetryAt = 0;
+  } else if (hostPolicyAdvanced || legacyModeExit) {
+    const restoreIds = new Set<number>([
+      ...s.policyGainOverrides.keys(),
+      ...(currentGravity ? s.springTorqueLimits.keys() : []),
+    ]);
+    if (restoreIds.size === 0) {
+      if (policySyncSeq !== null) lastPolicySyncSeq = policySyncSeq;
+    } else if (
+      isStableActiveMode
+      && canWriteControl
+      && s.conn.connected
+      && s.runtimeMode === 'bench'
+      && !policyRestorePending
+      && now >= policyRestoreRetryAt
+    ) {
+      const targetSeq = policySyncSeq;
+      policyRestorePending = true;
+      void motorEnable.applySpringTorqueLimits([...restoreIds]).then(() => {
+        if (targetSeq !== null) lastPolicySyncSeq = targetSeq;
+        policyRestoreRetryAt = 0;
+      }).catch((err) => {
+        policyRestoreRetryAt = Date.now() + 500;
+        console.warn('恢复用户增益/弹簧上限失败', err);
+      }).finally(() => {
+        policyRestorePending = false;
+      });
+    }
+  } else if (policySyncSeq !== null && lastPolicySyncSeq === null) {
+    lastPolicySyncSeq = policySyncSeq;
+  }
+  if (currentMode !== '') lastCommandMode = currentMode;
   const feedbackKey = `${generation}:${data.MODEL}`;
   const feedbackNeedsModel = s.bench.feedback && !s.bench.feedback.desired_model;
   if (s.conn.connected && canWriteControl && !feedbackSyncPending &&
@@ -307,6 +417,10 @@ export const runtime = {
   async setGravityEnabled(enabled: boolean, effortGain?: number) {
     if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
     await gravity.setGravityEnabled(enabled, effortGain);
+  },
+  async setCollisionEnabled(enabled: boolean) {
+    if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
+    await gravity.setCollisionEnabled(enabled);
   },
   async setGravityGain(gain: number) {
     if (!initialized.value || disposed) throw new Error('工作区尚未就绪');
@@ -475,6 +589,10 @@ export const runtime = {
   dispose() {
     disposed = true;
     lastCommandMode = '';
+    lastPolicySyncSeq = null;
+    lastStopPolicyId = null;
+    policyRestorePending = false;
+    policyRestoreRetryAt = 0;
     generation++;
     cancelAnimationFrame(frame);
     stopListeners.clear();

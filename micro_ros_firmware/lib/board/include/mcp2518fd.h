@@ -27,6 +27,8 @@ bool mcp2518fd_init(void);
 bool mcp2518fd_ready(void);
 bool mcp2518fd_transmit(const can_tx_frame_t *frame, uint8_t dlc);
 void mcp2518fd_drain(can_rx_ring_t *ring, uint32_t now_ms);
+void mcp2518fd_drain_budget(can_rx_ring_t *ring, uint32_t now_ms,
+    uint32_t rx_byte_budget, uint32_t tick_byte_budget);
 uint32_t mcp2518fd_rx_overflows(void);
 uint32_t mcp2518fd_bus_off_count(void);
 uint32_t mcp2518fd_tx_flush_count(void);

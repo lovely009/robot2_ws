@@ -846,19 +846,24 @@ test("关节收起后向下让出空间，观察区使用箭头折叠", async ({
   await expect(page.locator('.action-panel-host')).toBeVisible();
   await page.getByRole('tab', { name: /关节/ }).click();
   await expect(joints).toBeVisible();
-  const toggle = page.locator('.observer-head').getByRole('button', {name: '收起观察区', exact: true});
-  await expect(toggle).toHaveText('▾');
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const toggle = page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true});
+  await expect(toggle).toHaveText('▸');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#observation-content')).toBeHidden();
   await toggle.click();
+  const collapse = page.locator('.observer-head').getByRole('button', {name: '收起观察区', exact: true});
+  await expect(collapse).toHaveText('▾');
+  await expect(collapse).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#observation-content')).toBeVisible();
+  await collapse.click();
   await expect(page.locator('.observer-fold')).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#observation-content')).toBeHidden();
-  await page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
-  await expect(page.locator('#observation-content')).toBeVisible();
 });
 
 test("曲线在持续运动反馈超过缓冲上限后仍自动绘制新数据", async ({page}) => {
   const fixture = await connectFixture(page);
   await page.goto('/workbench/#/run');
+  await page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
   await expect(page.locator('#chartHint')).toContainText('1 个组合');
   await expect(page.locator('#chartHint')).toContainText('范围');
   for (let i = 1; i <= 900; i++) {
@@ -1927,10 +1932,13 @@ test('拖动分隔线调整窗口尺寸并在刷新后保留', async ({page}) =>
   await page.mouse.move(box.x + box.width / 2 - 60, box.y + 50);
   await page.mouse.up();
   await expect.poll(async () => (await dock.boundingBox())!.width).toBe(before + 60);
+  await page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
   const observer = page.locator('.observer-area');
   const height = (await observer.boundingBox())!.height;
   const horizontal = page.getByRole('separator', {name: '调整观察区高度'});
   box = (await horizontal.boundingBox())!;
+  const obsBox = (await observer.boundingBox())!;
+  expect(box.x + box.width).toBeLessThanOrEqual(obsBox.x + obsBox.width + 1);
   await page.mouse.move(box.x + 40, box.y + box.height / 2);
   await page.mouse.down();
   await page.mouse.move(box.x + 40, box.y + box.height / 2 - 60);
@@ -1938,6 +1946,7 @@ test('拖动分隔线调整窗口尺寸并在刷新后保留', async ({page}) =>
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(height + 60);
   await page.reload();
   await expect.poll(async () => (await dock.boundingBox())!.width).toBe(before + 60);
+  await page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(height + 60);
 });
 
@@ -2017,6 +2026,7 @@ test('动作库只有列表内部滚动，标题和操作栏固定', async ({pag
 test('工作台曲线支持复选及滚轮缩放，画布随观察区伸缩', async ({page}) => {
   const fixture = await connectFixture(page);
   await page.goto('/workbench/#/run');
+  await page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
   await expect(page.locator('#chartHint')).toContainText('10 s');
   await expect(page.locator('#chartWindow')).toHaveCount(0);
   await expect(page.locator('[data-chart-motor-summary]')).toHaveText('电机 1');
@@ -2050,6 +2060,8 @@ test('观察区最小高度64px，可反向拖大并在刷新后保留', async (
   });
   await connectFixture(page);
   await page.goto('/workbench/#/run');
+  const expandObserver = () => page.locator('.observer-head').getByRole('button', {name: '展开观察区', exact: true}).click();
+  await expandObserver();
   const observer = page.locator('.observer-area');
   await expect(observer).toBeVisible();
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(210);
@@ -2067,6 +2079,7 @@ test('观察区最小高度64px，可反向拖大并在刷新后保留', async (
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(210);
   await drag(40);
   await page.reload();
+  await expandObserver();
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(170);
   for (let step=0; step<25; step++) await handle.press('ArrowDown');
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(64);
@@ -2074,6 +2087,7 @@ test('观察区最小高度64px，可反向拖大并在刷新后保留', async (
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(80);
   await handle.press('ArrowDown');
   await page.reload();
+  await expandObserver();
   await expect.poll(async () => (await observer.boundingBox())!.height).toBe(64);
 });
 

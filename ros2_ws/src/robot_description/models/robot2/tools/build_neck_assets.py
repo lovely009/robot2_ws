@@ -47,7 +47,27 @@ NECK_LAYER_STEP = 0.01575
 HEAD_ORIGIN_XYZ = np.array([9.90132513727508e-5, 0.372499999737375, -0.0597431276426493])
 HEAD_ORIGIN_RPY = np.array([1.5707963267949, 0.0, -3.14159265357843])
 
-# Head inertial from CAD (Empty_Link in 全身带头2.urdf)
+# Authoritative geometry-scaled head inertial in neck_head_link frame (aligned with sync_robot2_assets.py).
+# Raw SolidWorks CAD export inertia below (~2.6 cm gyration radius) underestimates the 18x14x21 cm head shell.
+HEAD_AUTHORITATIVE_INERTIAL = {
+    "source": "geometry_scaled_to_cad_mass",
+    "note": (
+        "Authoritative geometry-scaled inertial synced with tools/sync_robot2_assets.py "
+        "(gyration radius ~6.3 cm matching 18x14x21 cm head shell; raw CAD export inertia was ~2.6 cm and is archived below)."
+    ),
+    "mass": 0.903942,
+    "com": [0.028083, 4.8e-05, 0.116425],
+    "inertia": {
+        "ixx": 0.003547038,
+        "ixy": 6.79e-07,
+        "ixz": 3.2202e-05,
+        "iyy": 0.004235297,
+        "iyz": -1.684e-06,
+        "izz": 0.002560646,
+    },
+}
+
+# Raw head inertial from CAD (Empty_Link in 全身带头2.urdf), archived for provenance.
 HEAD_CAD_MASS = 0.903941736048803
 HEAD_CAD_COM = np.array([0.00013116950518599, 0.0371923217617756, 0.0935267603519757])
 HEAD_CAD_INERTIA = np.array([
@@ -249,7 +269,8 @@ def main() -> None:
             "neck_pitch": [SPHERE_AXIS_X, SPHERE_Y[1], SPHERE_AXIS_Z],
             "neck_roll": [SPHERE_AXIS_X, SPHERE_Y[2], SPHERE_AXIS_Z],
         },
-        "head_inertial_in_neck_head_link": compute_head_inertial_in_neck_roll(),
+        "head_inertial_in_neck_head_link": dict(HEAD_AUTHORITATIVE_INERTIAL),
+        "head_inertial_raw_cad": compute_head_inertial_in_neck_roll(),
         "meshes": {},
     }
 

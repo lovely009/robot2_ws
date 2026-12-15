@@ -5,7 +5,6 @@ import { describeMotorState } from "../core/motor_state";
 import { ageText, busLabel, fmt } from "../core/format";
 import {
   getDefaultPolicyGains,
-  getDefaultSpringTorqueLimit,
   getPolicyGains,
   getSpringTorqueLimit,
   orderedMotorIds,
@@ -43,9 +42,8 @@ function motorModelTag(id: number): "r58" | "r48" | "vaxor" | "other" {
   if (/r48/i.test(topoName)) return "r48";
   if (/vaxor/i.test(topoName)) return "vaxor";
   const def = getDefaultPolicyGains(id);
-  const defSpring = getDefaultSpringTorqueLimit(id);
   if (def && def.kp > 0 && def.kp < 1) return "vaxor";
-  if (def && (def.kp >= 50 || (def.kp >= 25 && defSpring > 1.2))) return "r58";
+  if (def && def.kp >= 25) return "r58";
   if (def && def.kp >= 5) return "r48";
   return "other";
 }

@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import URDFLoader from '/vendor/URDFLoader.js';
+import { syncHipsLinkage } from './hipsLinkage';
 
 function disposeModel(model: any) {
   const geometries = new Set<any>(), materials = new Set<any>(), textures = new Set<any>();
@@ -28,6 +29,37 @@ function footBranches({ names, parents }: { names: string[]; parents: number[] }
     roots: [...named].filter(index => !belowFoot(index)),
     indices: names.flatMap((_, i) => named.has(i) || belowFoot(i) ? [i] : []),
   };
+}
+
+function kinematicRoot({ names, parents }: { names: string[]; parents: number[] }) {
+  let index = Math.max(0, parents.indexOf(-1));
+  const seen = new Set<number>();
+  while (/^world$/i.test(names[index] || '') && !seen.has(index)) {
+    seen.add(index);
+    const children = parents.flatMap((parent, child) => parent === index ? [child] : []);
+    if (children.length !== 1) break;
+    index = children[0]!;
+  }
+  return index;
+}
+
+function lowestCommonAncestor(parents: number[], indices: number[]) {
+  if (!indices.length) return Math.max(0, parents.indexOf(-1));
+  const ancestors = (start: number) => {
+    const chain: number[] = [];
+    const seen = new Set<number>();
+    for (let i = start; i >= 0 && !seen.has(i); i = parents[i]!) {
+      seen.add(i);
+      chain.push(i);
+    }
+    return chain;
+  };
+  let common = ancestors(indices[0]!);
+  for (let k = 1; k < indices.length; k++) {
+    const set = new Set(ancestors(indices[k]!));
+    common = common.filter(i => set.has(i));
+  }
+  return common[0] ?? Math.max(0, parents.indexOf(-1));
 }
 
 export function createMotionPreview(
@@ -77,6 +109,15 @@ export function createMotionPreview(
       ? new THREE.Vector3(...point).applyQuaternion(displayRotation(0)).z
       : point[2])));
   const sourceFeet = footBranches(data.source), robotFeet = footBranches(data.robot);
+  const robotRoot = kinematicRoot(data.robot);
+  const robotAnchor = robotFeet.roots.length >= 2
+    ? lowestCommonAncestor(data.robot.parents, robotFeet.roots)
+    : robotRoot;
+  const robotAnchorPoint = (index: number) =>
+    new THREE.Vector3(...data.robot.frames[index][robotAnchor]).applyQuaternion(displayRotation(index));
+  const robotRootHeight = (index: number) =>
+    new THREE.Vector3(...data.robot.frames[index][robotRoot]).applyQuaternion(displayRotation(index)).z;
+  const skeletonAnchor0Z = robotAnchorPoint(0).z;
   const supportHeight = sourceFeet.roots.length >= 2 && robotFeet.roots.length >= 2;
   const sourceFootHeights = supportHeight ? data.source.frames.map((points: number[][]) =>
     Math.min(...sourceFeet.indices.map(index => points[index]![2]!))) : [];
@@ -89,43 +130,67 @@ export function createMotionPreview(
     new THREE.Vector3(...data.robot.frames[index][id]).applyQuaternion(displayRotation(index)).z));
   const scaleHeight = (height: number) => height > 1e-6 && sourceReferenceHeight > 1e-6
     ? height / sourceReferenceHeight : 1;
-  let heightScale = supportHeight ? scaleHeight(-robotFootHeight(0)) : 1;
+  let heightScale = supportHeight ? scaleHeight(robotRootHeight(0) - robotFootHeight(0)) : 1;
   const airborneHeight = (index: number) => Math.max(0, sourceFootHeights[index] - sourceFloor) * heightScale;
   const supportHeights: (number | undefined)[] = [];
+  const anchorOffsets: ([number, number, number] | undefined)[] = [];
   let footLinks: any[] = [];
+  let anchorLink: any = null;
+  let anchorZ0 = skeletonAnchor0Z;
   const soleHeight = () => Math.min(...footLinks.map(link => new THREE.Box3().setFromObject(link, !live).min.z));
   let frame = 0;
   let model: any = null, placement: THREE.Group | null = null, disposed = false, grounded = false;
 
   function show(index: number) {
     frame = Math.max(0, Math.min(index, data.times.length - 1));
+    const skeletonAnchor = robotAnchorPoint(frame);
+    let anchorX = skeletonAnchor.x, anchorY = skeletonAnchor.y, anchorZ = skeletonAnchor.z;
     if (model && placement && data.robot.joint_positions) {
       placement.quaternion.copy(displayRotation(frame));
       model.setJointValues(Object.fromEntries(data.robot.joint_names.map(
         (name: string, i: number) => [name, data.robot.joint_positions[frame][i]])));
+      syncHipsLinkage(model);
+      const needAnchor = Boolean(anchorLink) && anchorOffsets[frame] === undefined;
+      const needSupport = supportHeight && grounded && footLinks.length >= 2 && supportHeights[frame] === undefined;
+      if (needAnchor || needSupport) {
+        placement.position.set(0, 1.5, 0);
+        placement.updateMatrixWorld(true);
+        if (needAnchor) {
+          const worldAnchor = anchorLink.getWorldPosition(new THREE.Vector3());
+          anchorOffsets[frame] = [worldAnchor.x, worldAnchor.y - 1.5, worldAnchor.z];
+        }
+        if (needSupport) {
+          supportHeights[frame] = -soleHeight() + airborneHeight(frame);
+        }
+      }
+      if (anchorOffsets[frame] !== undefined) {
+        [anchorX, anchorY, anchorZ] = anchorOffsets[frame]!;
+      }
+      placement.position.x = -anchorX;
+      placement.position.y = 1.5 - anchorY;
     }
     if (supportHeight) {
       if (grounded && placement && footLinks.length >= 2) {
-        if (supportHeights[frame] === undefined) {
-          placement.position.z = 0;
-          placement.updateMatrixWorld(true);
-          supportHeights[frame] = -soleHeight() + airborneHeight(frame);
-        }
         floorOffsets[1] = supportHeights[frame]!;
       } else floorOffsets[1] = -robotFootHeight(frame) + airborneHeight(frame);
       if (placement) placement.position.z = floorOffsets[1]!;
+    } else if (placement) {
+      placement.position.z = floorOffsets[1]! - (anchorZ - anchorZ0);
     }
     groups.forEach(({ skeleton, edges, geometry, pointGeometry }, side) => {
       const raw = skeleton.frames[frame];
       const points = raw.map(([x, y, z]: [number, number, number]) => {
         const p = new THREE.Vector3(x, y, z);
-        if (side) p.applyQuaternion(displayRotation(frame))
-          .add(new THREE.Vector3(0, 1.5, 0));
-        else {
+        if (side) {
+          p.applyQuaternion(displayRotation(frame));
+          p.x -= skeletonAnchor.x;
+          p.y += 1.5 - skeletonAnchor.y;
+          p.z += supportHeight ? floorOffsets[1]! : floorOffsets[1]! - (skeletonAnchor.z - skeletonAnchor0Z);
+        } else {
           p.x -= raw[0][0];
           p.y -= raw[0][1];
+          p.z += floorOffsets[0]!;
         }
-        p.z += floorOffsets[side]!;
         return p;
       });
       const positions = geometry.attributes.position;
@@ -163,14 +228,28 @@ export function createMotionPreview(
       if (complete && !grounded) {
         model.setJointValues(Object.fromEntries(data.robot.joint_names.map(
           (name: string, i: number) => [name, data.robot.joint_positions[0][i]])));
-        placement.position.z = 0;
+        syncHipsLinkage(model);
+        placement.position.set(0, 1.5, 0);
         placement.quaternion.copy(displayRotation(0));
         placement.updateMatrixWorld(true);
         footLinks = robotFeet.roots.map(index => model.links[data.robot.names[index]]).filter(Boolean);
+        anchorLink = model.links[data.robot.names[robotAnchor]] || null;
+        anchorOffsets.length = 0;
+        if (anchorLink) {
+          const worldAnchor0 = anchorLink.getWorldPosition(new THREE.Vector3());
+          anchorOffsets[0] = [worldAnchor0.x, worldAnchor0.y - 1.5, worldAnchor0.z];
+          anchorZ0 = worldAnchor0.z;
+        }
+        const rootLink = model.links[data.robot.names[robotRoot]] || null;
+        const rootZ0 = rootLink ? rootLink.getWorldPosition(new THREE.Vector3()).z : robotRootHeight(0);
         floorOffsets[1] = -(supportHeight && footLinks.length >= 2 ? soleHeight()
           : new THREE.Box3().setFromObject(model).min.z);
-        if (supportHeight) heightScale = scaleHeight(floorOffsets[1]!);
-        placement.position.z = floorOffsets[1]!;
+        if (supportHeight) heightScale = scaleHeight(rootZ0 + floorOffsets[1]!);
+        placement.position.set(
+          -(anchorOffsets[0]?.[0] ?? robotAnchorPoint(0).x),
+          1.5 - (anchorOffsets[0]?.[1] ?? robotAnchorPoint(0).y),
+          floorOffsets[1]!,
+        );
         grounded = true;
         show(frame);
       }
@@ -199,9 +278,10 @@ export function createMotionPreview(
       if (data.robot.ignore_limits === true) {
         (Object.values(model.joints) as any[]).forEach(joint => { joint.ignoreLimits = true; });
       }
+      const initialAnchor = robotAnchorPoint(0);
       placement = new THREE.Group();
       placement.quaternion.copy(displayRotation(0));
-      placement.position.set(0, 1.5, floorOffsets[1]);
+      placement.position.set(-initialAnchor.x, 1.5 - initialAnchor.y, floorOffsets[1]!);
       placement.add(model);
       scene.add(placement);
       finish();
@@ -231,6 +311,7 @@ export function createMotionPreview(
       data.robot.frames[1] = pose.robot;
       data.robot.joint_positions[1] = pose.joint_positions;
       data.robot.root_quaternions[1] = pose.root_quaternion;
+      anchorOffsets[1] = undefined;
       if (supportHeight) {
         sourceFootHeights[1] = Math.min(...sourceFeet.indices.map(id => pose.source[id][2]));
         supportHeights[1] = undefined;

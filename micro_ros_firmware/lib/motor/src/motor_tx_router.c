@@ -18,17 +18,17 @@ static uint32_t subtract_floor_u32(uint32_t value, uint32_t amount) {
 static void to_protocol_frame(uint8_t bus_index, uint16_t tx_slot,
     const can_tx_frame_t *input,
     motor_protocol_tx_frame_t *output) {
-  memset(output, 0, sizeof(*output));
   output->bus_index = bus_index;
   output->tx_class = MOTOR_PROTOCOL_TX_CLASS_P1;
   output->tx_slot = tx_slot;
+  output->node = input->node;
+  output->aggregate_only = input->aggregate_only;
   output->can_id = input->can_id;
   output->is_extended = input->is_extended;
   output->is_fd = input->is_fd;
   output->is_brs = input->is_brs;
   output->size = input->size;
-  output->node = input->node;
-  output->aggregate_only = input->aggregate_only;
+  output->valid_until_tick_ms = input->valid_until_tick_ms;
   const size_t copy_size = input->size <= MOTOR_PROTOCOL_MAX_FRAME_BYTES
                                ? input->size
                                : MOTOR_PROTOCOL_MAX_FRAME_BYTES;
@@ -41,12 +41,15 @@ static bool to_can_frame(const motor_protocol_tx_frame_t *input,
       input->size > CAN_TX_FRAME_BYTES) {
     return false;
   }
-  memset(output, 0, sizeof(*output));
   output->can_id = input->can_id;
+  output->tx_slot = input->tx_slot;
   output->is_extended = input->is_extended;
   output->is_fd = input->is_fd;
   output->is_brs = input->is_brs;
   output->size = input->size;
+  output->node = input->node;
+  output->aggregate_only = input->aggregate_only;
+  output->valid_until_tick_ms = input->valid_until_tick_ms;
   memcpy(output->data, input->data, input->size);
   return true;
 }
@@ -82,6 +85,18 @@ static uint32_t select_p1_logical_limit(
       p2_reserve);
   const uint32_t logical_p1_limit = subtract_floor_u32(
       subtract_floor_u32(logical_capacity, p0_logical_count), p2_reserve);
+  if (physical_p1_limit == 0U || logical_p1_limit == 0U) {
+    return 0U;
+  }
+  // 快速路径：当脏槽总数即使不聚合也完全落在物理与逻辑预算内时，直接放行全部脏槽，
+  // 跳过第一遍试算聚合（FDCAN1..3 预算 16 槽 >> 单总线 9~10 轴，省去一半聚合与拷贝）。
+  uint32_t dirty_total = 0U;
+  for (uint16_t slot = 0U; slot < CAN_TX_P1_SLOTS; ++slot) {
+    dirty_total += scheduler->p1.dirty[slot] ? 1U : 0U;
+  }
+  if (dirty_total <= physical_p1_limit && dirty_total <= logical_p1_limit) {
+    return dirty_total;
+  }
   const size_t batch_capacity = motor_protocol_p1_batch_max();
 
   uint16_t slot_offsets[MOTOR_PROTOCOL_P1_BATCH_MAX] = {0};

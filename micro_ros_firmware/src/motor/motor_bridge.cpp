@@ -31,6 +31,8 @@
 static constexpr size_t kMotorCapacity = FIRMWARE_MAX_MOTORS;
 static constexpr size_t kDiagnosticBusCount =
     firmware_msgs__msg__MotorDiagnostics__ring_drop__MAX_SIZE;
+static_assert(kDiagnosticBusCount == MOTOR_CONTROL_MAX_BUSES,
+    "MotorDiagnostics 总线数组必须覆盖 CAN1..4");
 static constexpr uint32_t kLeaseTimeoutMs = 250U;   // <= CONTROL_LEASE_MAX_MS (300ms)
 static constexpr uint32_t kCommandTimeoutMs = AGENT_COMMAND_SOFT_STOP_MS;
 static constexpr uint32_t kStatusMinIntervalMs = 50U;
@@ -67,7 +69,7 @@ static motor_control_motion_state_t g_motion_snapshot[kMotorCapacity];
 static firmware_msgs__msg__MotorSystemState g_state_msg;
 static firmware_msgs__msg__MotorState g_motors[kMotorCapacity];
 static uint32_t g_ring_drop[kDiagnosticBusCount], g_rx_lost[kDiagnosticBusCount],
-    g_tx_count[kDiagnosticBusCount];
+    g_tx_count[kDiagnosticBusCount], g_bus_off[kDiagnosticBusCount];
 static motor_control_status_t g_status_snapshot[kMotorCapacity];
 
 static firmware_msgs__msg__MotorEvent g_event_msg;
@@ -133,29 +135,64 @@ static void command_cb(const void *msgin) {
   if (m.targets.data != g_command_targets || m.targets.capacity != kMotorCapacity ||
       m.targets.size > kMotorCapacity) return;
   const uint32_t now = millis();
-  if (g_session_id == 0U || m.session_id != g_session_id || !time_clock_valid()) return;
+  // 仅统计当前活跃会话内的拒绝帧；旧会话残留包直接丢弃。
+  if (g_session_id == 0U || m.session_id != g_session_id) return;
+  if (!time_clock_valid()) {
+    motor_rt_note_command_rejected();
+    return;
+  }
   for (size_t i = 0U; i < m.targets.size; ++i) {
     const auto &t = m.targets.data[i];
     if (!valid_motor_id(t.motor_id) ||
-        !isfinite(t.position) || !isfinite(t.velocity) || !isfinite(t.effort)) return;
+        !isfinite(t.position) || !isfinite(t.velocity) || !isfinite(t.effort)) {
+      motor_rt_note_command_rejected();
+      return;
+    }
     for (size_t j = 0U; j < i; ++j) {
-      if (m.targets.data[j].motor_id == t.motor_id) return;
+      if (m.targets.data[j].motor_id == t.motor_id) {
+        motor_rt_note_command_rejected();
+        return;
+      }
     }
   }
   uint32_t ttl_ms = kCommandTimeoutMs;
   if (m.targets.size > 0U) {
-    if (m.lease_id == 0U || m.header.stamp.sec < 0) return;
+    static constexpr uint64_t kMaxFutureSkewNs = 50000000ULL;      // 50ms 异常超前硬拒绝
+    // 提前在 10ms（远低于 CLOCK_HEALTH_MAX_JUMP_NS=20ms）触发限流重校时，避免慢漂跨过 20ms 误触发失稳撤权。
+    static constexpr uint64_t kResyncSkewTriggerNs = 10000000ULL;
+    if (m.lease_id == 0U || m.header.stamp.sec < 0 ||
+        m.header.stamp.nanosec >= 1000000000U) {
+      motor_rt_note_command_rejected();
+      return;
+    }
     const uint64_t cmd_epoch_ns =
         static_cast<uint64_t>(m.header.stamp.sec) * 1000000000ULL +
         static_cast<uint64_t>(m.header.stamp.nanosec);
     const uint64_t now_epoch_ns = time_epoch_now();
     // 严格拒绝零时间戳或未校时帧，防止 stamp=={0,0} 绕过时效校验并获得满额 TTL。
-    if (cmd_epoch_ns == 0ULL || now_epoch_ns == 0ULL) return;
-    const int64_t age_ns = static_cast<int64_t>(now_epoch_ns - cmd_epoch_ns);
-    if (age_ns < -20000000LL) return; // 拒绝超前 > 20ms 的异常帧
-    const int64_t age_ms = age_ns > 0 ? (age_ns / 1000000LL) : 0LL;
-    if (age_ms >= static_cast<int64_t>(kCommandTimeoutMs)) return;
-    ttl_ms = kCommandTimeoutMs - static_cast<uint32_t>(age_ms);
+    if (cmd_epoch_ns == 0ULL || now_epoch_ns == 0ULL) {
+      motor_rt_note_command_rejected();
+      return;
+    }
+    uint32_t age_ms = 0U;
+    if (now_epoch_ns >= cmd_epoch_ns) {
+      const uint64_t diff_ns = now_epoch_ns - cmd_epoch_ns;
+      if (diff_ns >= static_cast<uint64_t>(kCommandTimeoutMs) * 1000000ULL) {
+        motor_rt_note_command_rejected();
+        return;
+      }
+      age_ms = static_cast<uint32_t>(diff_ns / 1000000ULL);
+    } else {
+      const uint64_t ahead_ns = cmd_epoch_ns - now_epoch_ns;
+      if (ahead_ns > kResyncSkewTriggerNs) {
+        time_clock_request_resync();
+      }
+      if (ahead_ns > kMaxFutureSkewNs) {
+        motor_rt_note_command_rejected();
+        return;
+      }
+    }
+    ttl_ms = kCommandTimeoutMs - age_ms;
   }
   auto &snapshot = g_command_snapshot;
   memset(&snapshot, 0, sizeof(snapshot));
@@ -337,6 +374,7 @@ static void fill_state(void) {
   d.event_dropped = diagnostics.kernel.event_dropped;
   d.tx_dropped = diagnostics.kernel.tx_dropped;
   d.p0_retry = diagnostics.kernel.p0_retry;
+  d.p0_rearm = diagnostics.kernel.p0_rearm;
   d.policy_accepted = diagnostics.kernel.policy_accepted;
   d.policy_rejected = diagnostics.kernel.policy_rejected;
   d.mailbox_rejected_command = diagnostics.mailbox_rejected_command;
@@ -345,12 +383,22 @@ static void fill_state(void) {
   d.publish_fail = g_publish_fail + imu_bridge_publish_fail_count();
   d.imu_publish_fail = imu_bridge_publish_fail_count();
   d.motor_rt_overrun_count = diagnostics.rt_overrun_count;
-  d.ring_drop.size = d.rx_hw_lost.size = d.tx_frame_count.size = kDiagnosticBusCount;
+  d.ring_drop.size = d.rx_hw_lost.size = d.tx_frame_count.size =
+      d.bus_off_count.size = kDiagnosticBusCount;
   for (size_t i = 0U; i < kDiagnosticBusCount; ++i) {
     g_ring_drop[i] = diagnostics.ring_drop[i];
     g_rx_lost[i] = diagnostics.rx_hw_lost[i];
     g_tx_count[i] = diagnostics.tx_frame_count[i];
+    g_bus_off[i] = diagnostics.bus_off_count[i];
   }
+  d.can4_stage = static_cast<uint8_t>(diagnostics.can4.stage);
+  d.can4_trec = diagnostics.can4.trec;
+  d.can4_spi_errors = diagnostics.can4.spi_errors;
+  d.can4_crc_errors = diagnostics.can4.crc_errors;
+  d.can4_reinit_attempts = diagnostics.can4.reinit_attempts;
+  d.can4_power_cycles = diagnostics.can4.power_cycles;
+  d.can4_tx_stalls = diagnostics.can4.tx_stalls;
+  d.can4_tx_flushes = diagnostics.can4.tx_flushes;
 }
 
 static void fingerprint_add(uint32_t &hash, uint64_t value) {
@@ -400,6 +448,7 @@ bool motor_bridge_create(rcl_node_t *node, rclc_executor_t *executor) {
   bind_sequence(g_state_msg.diagnostics.ring_drop, g_ring_drop);
   bind_sequence(g_state_msg.diagnostics.rx_hw_lost, g_rx_lost);
   bind_sequence(g_state_msg.diagnostics.tx_frame_count, g_tx_count);
+  bind_sequence(g_state_msg.diagnostics.bus_off_count, g_bus_off);
 
   rcl_subscription_options_t sub_opts = rcl_subscription_get_default_options();
   sub_opts.qos = qos_stream();

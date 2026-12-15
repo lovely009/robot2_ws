@@ -19,6 +19,13 @@ export interface JointBounds {
 }
 
 export function getJointLimits(state: any, model: string, joint: any): JointBounds {
+  if (state.neckConfig?.model === model && state.neckConfig?.available === true) {
+    const pair = state.neckConfig.joint_limits?.[joint.name];
+    if (Array.isArray(pair) && pair.length === 2
+        && Number.isFinite(pair[0]) && Number.isFinite(pair[1]) && pair[0] < pair[1]) {
+      return { lower: Number(pair[0]), upper: Number(pair[1]), error: '' };
+    }
+  }
   const runtime = state.transmissionStatus?.data;
   const fallback: JointBounds = {
     lower: Number.isFinite(joint.lower) ? joint.lower : null,

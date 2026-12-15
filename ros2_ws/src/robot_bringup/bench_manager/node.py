@@ -39,7 +39,7 @@ from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String, Empty
-from firmware_msgs.msg import MotorSystemState, NeckServoState
+from firmware_msgs.msg import MotorSystemState
 
 from bench_msgs.srv import (
     GetAgentStatus,
@@ -81,6 +81,7 @@ _LOG_LINES_MAX = 2000
 
 _GRAVITY_SERVICE = '/host_control/gravity_controller/set_parameters_atomically'
 _OWN_FEEDBACK_NODES = {'firmware_topic_bridge', 'workbench_control'}
+_AUXILIARY_JOINT_STATE_NODES = {'neck_controller'}
 
 
 def _simulation_request(message):
@@ -116,6 +117,11 @@ def _simulation_request(message):
 
 
 class BenchManager(LifecycleNode):
+    _agent_auto_retry_at = 0.0
+    _agent_auto_last_ports = None
+    _agent_auto_paused_ports = None
+    _agent_auto_last_error = ''
+    _agent_auto_backoff_s = 3.0
 
     def __init__(self):
         super().__init__('bench_manager')
@@ -145,9 +151,8 @@ class BenchManager(LifecycleNode):
             ))
         self._feedback_inventory = FeedbackInventory()
         self._feedback_inventory_sub = None
-        self._neck_inventory_sub = None
         self._feedback_stop_pub = None
-        self._services = []
+        self._bench_services = []
         self._feedback_error = ''
         self._last_inventory_warn_at = 0.0
         self.add_on_set_parameters_callback(self._validate_feedback_parameters)
@@ -166,6 +171,10 @@ class BenchManager(LifecycleNode):
         self._control_status_sub = None
         self._status_pub = None
         self._timer = None
+        self._agent_auto_retry_at = 0.0
+        self._agent_auto_last_ports = None
+        self._agent_auto_paused_ports = None
+        self._agent_auto_last_error = ''
 
     # ---------- lifecycle ----------
 
@@ -189,12 +198,9 @@ class BenchManager(LifecycleNode):
         self._feedback_inventory_sub = self.create_subscription(
             MotorSystemState, '/motor/state', self._on_motor_state,
             qos_profile_sensor_data)
-        self._neck_inventory_sub = self.create_subscription(
-            NeckServoState, '/neck/state', self._on_neck_state,
-            qos_profile_sensor_data)
         self._control_status_sub = self.create_subscription(
             String, '/control/status', self._on_control_status, 10)
-        self._services = [
+        self._bench_services = [
             self.create_service(srv_type, name, callback)
             for srv_type, name, callback in (
                 (GetBenchOptions, '/bench/options', self._on_options),
@@ -237,35 +243,82 @@ class BenchManager(LifecycleNode):
         self._publish_status()
         return super().on_activate(state)
 
+    @staticmethod
+    def _serial_ports_signature(ports):
+        return tuple(
+            (p['path'], os.access(p['path'], os.R_OK | os.W_OK))
+            for p in ports)
+
     def _start_default_agent(self):
+        self._try_auto_start_agent(startup=True)
+
+    def _try_auto_start_agent(self, agent_status=None, *, startup=False):
         if not self.get_parameter('auto_start_agent').value:
-            return
+            return None
         try:
-            if self.agent.status()['state'] == 'running':
-                return
-            device = self.get_parameter('agent_device').value.strip()
-            if not device:
+            status = self.agent.status() if agent_status is None else agent_status
+            if status.get('state') == 'running':
+                self._agent_auto_retry_at = 0.0
+                self._agent_auto_last_error = ''
+                return None
+            configured = str(self.get_parameter('agent_device').value or '').strip()
+            if startup and configured:
+                device = configured
+            else:
                 ports = enumerate_serial_ports()
-                stm32_ports = [
-                    p for p in ports
-                    if 'stm32' in (p['path'] + ' ' + p.get('label', '')).lower()
-                    and os.access(p['path'], os.R_OK | os.W_OK)
-                ]
-                if len(stm32_ports) == 1:
-                    device = stm32_ports[0]['path']
-                elif len(ports) == 1:
-                    device = ports[0]['path']
-                elif not ports:
-                    self.get_logger().info('未检测到控制板串口，跳过自动启动 Agent')
-                    return
+                ports_sig = self._serial_ports_signature(ports)
+                if not startup and self._agent_auto_paused_ports is not None:
+                    if ports_sig == self._agent_auto_paused_ports:
+                        return None
+                    self._agent_auto_paused_ports = None
+                if ports_sig != self._agent_auto_last_ports:
+                    self._agent_auto_last_ports = ports_sig
+                    self._agent_auto_retry_at = 0.0
+                    self._agent_auto_last_error = ''
+                now = time.monotonic()
+                if not startup and now < self._agent_auto_retry_at:
+                    return None
+                if configured:
+                    if configured not in {p['path'] for p in ports}:
+                        return None
+                    device = configured
                 else:
-                    raise ValueError(
-                        '检测到 %d 个串口，请在页面选择串口启动，或指定 agent_tty'
-                        % len(ports))
-            self.agent.start(device, auto=True)
+                    stm32_ports = [
+                        p for p in ports
+                        if 'stm32' in (p['path'] + ' ' + p.get('label', '')).lower()
+                        and os.access(p['path'], os.R_OK | os.W_OK)
+                    ]
+                    if len(stm32_ports) == 1:
+                        device = stm32_ports[0]['path']
+                    elif len(ports) == 1:
+                        device = ports[0]['path']
+                    elif not ports:
+                        if startup:
+                            self.get_logger().info('未检测到控制板串口，跳过自动启动 Agent')
+                        return None
+                    else:
+                        msg = (
+                            '检测到 %d 个串口，请在页面选择串口启动，或指定 agent_tty'
+                            % len(ports))
+                        if startup:
+                            raise ValueError(msg)
+                        if self._agent_auto_last_error != msg:
+                            self._agent_auto_last_error = msg
+                            self.get_logger().info(msg)
+                        return None
+            started = self.agent.start(device, auto=True)
+            self._agent_auto_retry_at = 0.0
+            self._agent_auto_last_error = ''
+            self._agent_auto_paused_ports = None
             self.get_logger().info('自动启动 Agent：%s' % device)
+            return started
         except _EXPECTED_ERRORS as exc:
-            self.get_logger().warn('自动启动 Agent 失败：%s' % exc)
+            msg = str(exc)
+            self._agent_auto_retry_at = time.monotonic() + self._agent_auto_backoff_s
+            if startup or msg != self._agent_auto_last_error:
+                self._agent_auto_last_error = msg
+                self.get_logger().warn('自动启动 Agent 失败：%s' % exc)
+            return None
 
     def on_deactivate(self, state):
         self.get_logger().info('停掉 bench.slice 下的全部会话')
@@ -283,18 +336,15 @@ class BenchManager(LifecycleNode):
 
     def on_cleanup(self, _state):
         # 只释放句柄：会话不回收（见模块 docstring）。
-        for srv in getattr(self, '_services', ()):
+        for srv in getattr(self, '_bench_services', ()):
             self.destroy_service(srv)
-        self._services = []
+        self._bench_services = []
         self.destroy_timer(self._timer)
         self.destroy_publisher(self._status_pub)
         self.feedforward.close()
         if self._feedback_inventory_sub is not None:
             self.destroy_subscription(self._feedback_inventory_sub)
             self._feedback_inventory_sub = None
-        if getattr(self, '_neck_inventory_sub', None) is not None:
-            self.destroy_subscription(self._neck_inventory_sub)
-            self._neck_inventory_sub = None
         if self._feedback_stop_pub is not None:
             self.destroy_publisher(self._feedback_stop_pub)
             self._feedback_stop_pub = None
@@ -328,9 +378,6 @@ class BenchManager(LifecycleNode):
                 )
             )
 
-    def _on_neck_state(self, message):
-        self._feedback_inventory.observe_neck(message)
-
     def _validate_feedback_parameters(self, parameters):
         try:
             for parameter in parameters:
@@ -350,13 +397,19 @@ class BenchManager(LifecycleNode):
             simulation = self.simulation.status()
             simulation_running = simulation['state'] == 'running'
             config = simulation.get('config') or {}
-            hil = simulation_running and config.get('controller_mode') == 'firmware'
+            controller_mode = config.get('controller_mode')
+            hil = simulation_running and controller_mode == 'firmware'
+            virtual_mcu = simulation_running and controller_mode == 'virtual_mcu'
+            sim_control = hil or virtual_mcu
             feedback = self.feedback.status()
             publishes_feedback = feedback['state'] == 'running' and feedback['publishes_joint_states']
-            publishers = self.get_publishers_info_by_topic('/joint_states')
+            publishers = [
+                p for p in self.get_publishers_info_by_topic('/joint_states')
+                if p.node_name not in _AUXILIARY_JOINT_STATE_NODES
+            ]
             expected = {'mujoco': 'mujoco_effort_bridge',
                         'gazebo': 'joint_state_broadcaster'}.get(config.get('backend'))
-            sim_publishers = [p for p in publishers if hil and expected
+            sim_publishers = [p for p in publishers if sim_control and expected
                               and p.node_name == expected and p.node_namespace == '/']
             if len(sim_publishers) == 1:
                 publishers = [p for p in publishers if p is not sim_publishers[0]]
@@ -369,10 +422,20 @@ class BenchManager(LifecycleNode):
                 self.get_logger().warn(
                     '控制板串口已断开（%s），自动停止残留 Agent' % lost_device)
             agent = self.agent.status()
+            if agent['state'] == 'running':
+                self._agent_auto_retry_at = 0.0
+                self._agent_auto_last_error = ''
+            elif (not lost_device and not virtual_mcu
+                  and self.get_parameter('auto_start_agent').value):
+                started = self._try_auto_start_agent(agent, startup=False)
+                if started is not None:
+                    agent = started
             self.feedback.reconcile(
-                config.get('model', '') if hil else self.get_parameter('feedback_model').value,
+                config.get('model', '') if sim_control else self.get_parameter('feedback_model').value,
                 agent_running=agent['state'] == 'running',
-                simulation_running=simulation_running, firmware_simulation=hil,
+                simulation_running=simulation_running,
+                firmware_simulation=hil,
+                virtual_mcu_simulation=virtual_mcu,
                 external_publishers=external, motor_ids=motor_ids, session_id=session_id,
                 faulted_motor_ids=self._feedback_inventory.faulted())
             self._feedback_error = ''
@@ -461,7 +524,7 @@ class BenchManager(LifecycleNode):
 
     def _on_stop_simulation(self, _request, response):
         try:
-            if (self.simulation.status().get('config') or {}).get('controller_mode') == 'firmware':
+            if (self.simulation.status().get('config') or {}).get('controller_mode') in ('firmware', 'virtual_mcu'):
                 self.feedback.stop()
             self.simulation.stop()
         except _EXPECTED_ERRORS as exc:
@@ -482,12 +545,17 @@ class BenchManager(LifecycleNode):
             if not device:
                 raise ValueError('device is required')
             self.agent.start(device)
+            self._agent_auto_paused_ports = None
+            self._agent_auto_retry_at = 0.0
+            self._agent_auto_last_error = ''
         except _EXPECTED_ERRORS as exc:
             return self._finish(response, exc)
         return self._finish(response)
 
     def _on_stop_agent(self, _request, response):
         try:
+            self._agent_auto_paused_ports = self._serial_ports_signature(
+                enumerate_serial_ports())
             self.agent.stop()
             self.feedback.stop()
         except _EXPECTED_ERRORS as exc:

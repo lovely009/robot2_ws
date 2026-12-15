@@ -63,6 +63,37 @@ def viewer_position_mode(model) -> bool:
     return True
 
 
+def apply_world_parameters(model, *, gravity: bool = True, spawn_z: float = 0.0) -> None:
+    """Apply runtime MuJoCo world parameters (gravity toggle and root spawn height offset)."""
+    if not gravity:
+        model.opt.gravity[:] = 0.0
+    if spawn_z != 0.0:
+        free_joints = [
+            i for i in range(model.njnt)
+            if model.jnt_type[i] == mujoco.mjtJoint.mjJNT_FREE
+        ]
+        if free_joints:
+            for jid in free_joints:
+                qadr = int(model.jnt_qposadr[jid])
+                model.qpos0[qadr + 2] += spawn_z
+                if model.nkey > 0:
+                    model.key_qpos[:, qadr + 2] += spawn_z
+        elif model.nbody > 1:
+            model.body_pos[1, 2] += spawn_z
+
+
+def _scalar_joint_tables(model):
+    """Return (names, qpos_adr, dof_adr) for 1-DOF scalar joints (excluding free/ball roots)."""
+    scalar = [
+        i for i in range(model.njnt)
+        if model.jnt_type[i] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+    ]
+    names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i) for i in scalar]
+    qpos_adr = np.array([model.jnt_qposadr[i] for i in scalar], dtype=int)
+    dof_adr = np.array([model.jnt_dofadr[i] for i in scalar], dtype=int)
+    return names, qpos_adr, dof_adr
+
+
 def initialize_data(model):
     data = mujoco.MjData(model)
     standing = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, 'Standing')
@@ -84,12 +115,17 @@ class MujocoEffortBridge(Node):
         joint_states_topic = str(
             self.declare_parameter("joint_states_topic", "/joint_states").value
         )
+        plant_joint_states_topic = str(
+            self.declare_parameter("plant_joint_states_topic", "/robot_sim/plant_joint_states").value
+        )
         control_hz = float(self.declare_parameter("control_hz", 100.0).value)
         viewer_hz = float(self.declare_parameter("viewer_hz", 20.0).value)
         self._viewer_sync_interval = (1.0 / viewer_hz) if viewer_hz > 0.0 else 0.0
         self._last_viewer_sync = 0.0
         command_timeout_s = float(self.declare_parameter("command_timeout_s", 0.5).value)
         headless = bool(self.declare_parameter("headless", False).value)
+        self._gravity_enabled = bool(self.declare_parameter("gravity", True).value)
+        self._spawn_z = float(self.declare_parameter("spawn_z", 0.0).value)
         self.position_input = bool(self.declare_parameter('position_input', False).value)
         self.registered_topic = str(
             self.declare_parameter(
@@ -112,22 +148,14 @@ class MujocoEffortBridge(Node):
         else:
             self._spec = None
             self.model = mujoco.MjModel.from_xml_path(model_path)
+        apply_world_parameters(self.model, gravity=self._gravity_enabled, spawn_z=self._spawn_z)
         self.data = initialize_data(self.model)
         self.viewer_position = viewer_position_mode(self.model)
         if self.position_input and not self.viewer_position:
             raise RuntimeError('position_input 要求模型使用位置执行器')
         self.position_targets = None
-        # MJCF 关节顺序：用于 /joint_states 的名字与 qpos/qvel/qfrc 的取址
-        self.joint_names = [
-            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
-            for index in range(self.model.njnt)
-        ]
-        self.qpos_address = np.array(
-            [self.model.jnt_qposadr[i] for i in range(self.model.njnt)]
-        )
-        self.dof_address = np.array(
-            [self.model.jnt_dofadr[i] for i in range(self.model.njnt)]
-        )
+        # MJCF 标量关节顺序：用于 /joint_states 的名字与 qpos/qvel/qfrc 的取址（自动排除 7-DOF freejoint）
+        self.joint_names, self.qpos_address, self.dof_address = _scalar_joint_tables(self.model)
         self.steps_per_tick = max(
             1, int(round(speed / (control_hz * self.model.opt.timestep)))
         )
@@ -147,6 +175,11 @@ class MujocoEffortBridge(Node):
             self._configure_command_input(requested_names, effort_topic, command_timeout_s)
 
         self.publisher = self.create_publisher(JointState, joint_states_topic, 50)
+        self.plant_publisher = (
+            self.create_publisher(JointState, plant_joint_states_topic, 50)
+            if plant_joint_states_topic and plant_joint_states_topic != joint_states_topic
+            else None
+        )
         self.clock_publisher = self.create_publisher(Clock, "/clock", 10)
         self.viewer = None
         self._viewer_decoupled = bool(self.position_input or not self.viewer_position)
@@ -249,6 +282,7 @@ class MujocoEffortBridge(Node):
         self.hold = UnregisteredInputHold(self._spec, input_names, self.hold_groups)
         # 加等式后重新编译：关节/执行器顺序不变，命令下标仍然有效。
         self.model = self.hold.model
+        apply_world_parameters(self.model, gravity=self._gravity_enabled, spawn_z=self._spawn_z)
         self.model.opt.gravity[:] = base_gravity
         self.model.opt.timestep = base_timestep
         self.steps_per_tick = max(
@@ -256,16 +290,7 @@ class MujocoEffortBridge(Node):
         self.data = initialize_data(self.model)
         for command_index, actuator in self.command_pairs:
             self.command[command_index] = self.data.ctrl[actuator]
-        self.joint_names = [
-            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
-            for index in range(self.model.njnt)
-        ]
-        self.qpos_address = np.array(
-            [self.model.jnt_qposadr[i] for i in range(self.model.njnt)]
-        )
-        self.dof_address = np.array(
-            [self.model.jnt_dofadr[i] for i in range(self.model.njnt)]
-        )
+        self.joint_names, self.qpos_address, self.dof_address = _scalar_joint_tables(self.model)
         self.hold.attach(self.data)
         self._declare_position_gains()
         # 注册表到达前，把所有输入轴固定在模型启动姿态。
@@ -431,8 +456,65 @@ class MujocoEffortBridge(Node):
             else float('inf')
             for _, actuator in self.command_pairs
         ])
+        # 识别混合 MJCF（如 robot2.torque.xml 的 37 个 <motor> + 3 个颈部 <position>）中的位置执行器。
+        self.command_is_position = [
+            bool(
+                self.model.actuator_gaintype[actuator] == mujoco.mjtGain.mjGAIN_FIXED
+                and self.model.actuator_biastype[actuator] == mujoco.mjtBias.mjBIAS_AFFINE
+                and self.model.actuator_biasprm[actuator, 1] < 0.0
+            )
+            for _, actuator in self.command_pairs
+        ]
 
         self.create_subscription(Float64MultiArray, command_topic, self._on_command, 1)
+
+        # 独立辅助位置执行器（如柔性颈部 <position>，不混入 CAN 力矩数组）
+        mapped_actuators = {actuator for _, actuator in self.command_pairs}
+        self._aux_position_actuators: dict[str, int] = {}
+        self._aux_position_targets: dict[str, float] = {}
+        self._aux_position_enabled: dict[str, bool] = {}
+        self._aux_position_base_gain: dict[int, float] = {}
+        self._aux_position_base_bias: dict[int, np.ndarray] = {}
+        self._aux_position_stamp_mono: float = 0.0
+        for act_idx in range(self.model.nu):
+            if act_idx in mapped_actuators:
+                continue
+            if (
+                self.model.actuator_gaintype[act_idx] == mujoco.mjtGain.mjGAIN_FIXED
+                and self.model.actuator_biastype[act_idx] == mujoco.mjtBias.mjBIAS_AFFINE
+                and self.model.actuator_biasprm[act_idx, 1] < 0.0
+            ):
+                jid = int(self.model.actuator_trnid[act_idx, 0])
+                if 0 <= jid < self.model.njnt:
+                    jname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+                    if jname:
+                        self._aux_position_actuators[jname] = act_idx
+                        self._aux_position_base_gain[act_idx] = float(self.model.actuator_gainprm[act_idx, 0])
+                        self._aux_position_base_bias[act_idx] = self.model.actuator_biasprm[act_idx].copy()
+                        self._aux_position_enabled[jname] = False
+        if self._aux_position_actuators:
+            self.create_subscription(
+                JointState, "/robot_sim/neck_position_commands", self._on_aux_position_command, 1
+            )
+
+    def _on_aux_position_command(self, message: JointState) -> None:
+        if len(message.name) != len(message.position):
+            return
+        disabled_frame = (message.header.frame_id or "").strip().lower() == "disabled"
+        updated = False
+        for name, pos in zip(message.name, message.position):
+            if name not in self._aux_position_actuators:
+                continue
+            if disabled_frame or not np.isfinite(pos):
+                self._aux_position_enabled[name] = False
+                self._aux_position_targets.pop(name, None)
+                updated = True
+            else:
+                self._aux_position_enabled[name] = True
+                self._aux_position_targets[name] = float(pos)
+                updated = True
+        if updated:
+            self._aux_position_stamp_mono = time.monotonic()
 
     def _on_command(self, message: Float64MultiArray) -> None:
         if len(message.data) != len(self.command_joint_names):
@@ -459,14 +541,46 @@ class MujocoEffortBridge(Node):
     def _apply_effort(self, applied) -> None:
         """写入 ctrl，未映射 actuator 清零，按物理步截断峰值力矩。
 
+        对混合模型中的位置执行器（如柔性颈部 <position>）按 ctrlrange 裁剪写入目标角；
         不执行额外速度限制，避免删除阻尼或与假电机限速冲突；关节量程由 MJCF 约束。
         """
         self.data.ctrl[:] = 0.0
+        is_pos = getattr(self, "command_is_position", None)
         for slot, (command_index, actuator) in enumerate(self.command_pairs):
+            if is_pos is not None and is_pos[slot]:
+                target = float(applied[command_index])
+                if self.model.actuator_ctrllimited[actuator]:
+                    target = float(np.clip(target, *self.model.actuator_ctrlrange[actuator]))
+                self.data.ctrl[actuator] = target
+                continue
             torque = float(np.clip(applied[command_index],
                                    -self.command_torque_limits[slot],
                                    self.command_torque_limits[slot]))
             self.data.ctrl[actuator] = torque
+        aux_map = getattr(self, "_aux_position_actuators", None)
+        if aux_map:
+            aux_targets = getattr(self, "_aux_position_targets", {})
+            aux_enabled = getattr(self, "_aux_position_enabled", {})
+            base_gain = getattr(self, "_aux_position_base_gain", {})
+            base_bias = getattr(self, "_aux_position_base_bias", {})
+            aux_fresh = (time.monotonic() - getattr(self, "_aux_position_stamp_mono", 0.0)) <= (
+                self.command_timeout_ns / 1e9
+            )
+            for jname, act_idx in aux_map.items():
+                if aux_fresh and aux_enabled.get(jname, False) and jname in aux_targets:
+                    if act_idx in base_gain:
+                        self.model.actuator_gainprm[act_idx, 0] = base_gain[act_idx]
+                    if act_idx in base_bias:
+                        self.model.actuator_biasprm[act_idx, :] = base_bias[act_idx]
+                    target = float(aux_targets[jname])
+                    if self.model.actuator_ctrllimited[act_idx]:
+                        target = float(np.clip(target, *self.model.actuator_ctrlrange[act_idx]))
+                    self.data.ctrl[act_idx] = target
+                else:
+                    # Explicitly zero full position servo gain + affine bias (kp & kv) on disable or timeout
+                    self.model.actuator_gainprm[act_idx, 0] = 0.0
+                    self.model.actuator_biasprm[act_idx, :] = 0.0
+                    self.data.ctrl[act_idx] = 0.0
 
     def _position_step_count(self, now: float) -> int:
         previous = getattr(self, '_position_wall_at', None)
@@ -614,9 +728,16 @@ class MujocoEffortBridge(Node):
                 self.command_stamp is None
                 or (now - self.command_stamp).nanoseconds > self.command_timeout_ns
             )
-            applied = (
-                np.zeros(len(self.command_joint_names)) if timed_out else self.command
-            )
+            if timed_out:
+                applied = np.zeros(len(self.command_joint_names))
+                is_pos = getattr(self, "command_is_position", None)
+                if is_pos is not None:
+                    for slot, (command_index, actuator) in enumerate(self.command_pairs):
+                        if is_pos[slot]:
+                            joint = self.model.actuator_trnid[actuator, 0]
+                            applied[command_index] = float(self.data.qpos[self.model.jnt_qposadr[joint]])
+            else:
+                applied = self.command
             for _ in range(self.steps_per_tick):
                 self._apply_viewer_perturb()
                 self._apply_effort(applied)
@@ -633,6 +754,8 @@ class MujocoEffortBridge(Node):
         message.velocity = self.data.qvel[self.dof_address].tolist()
         message.effort = self.data.qfrc_actuator[self.dof_address].tolist()
         self.publisher.publish(message)
+        if getattr(self, "plant_publisher", None) is not None:
+            self.plant_publisher.publish(message)
 
         self.clock_publisher.publish(clock)
 

@@ -663,7 +663,7 @@ TEST_F(MicroRosSystemTest, MeasuredAgeIncludesQueuedSourceDelay) {
   activate(*system, false);
   start_writer(*system);
   std::this_thread::sleep_for(60ms);
-  auto motion = motion_message(70);
+  auto motion = motion_message(270);
   motion.header.stamp = ns_to_stamp(stamp() - 50000000ULL);
   motion_pub_->publish(motion);
   publish_control(1, false);
@@ -677,14 +677,14 @@ TEST_F(MicroRosSystemTest, QueuedMeasuredAgeContinuesAgingAfterReception) {
   activate(*system, false);
   start_writer(*system);
   std::this_thread::sleep_for(60ms);
-  auto motion = motion_message(40);
+  auto motion = motion_message(235);
   motion.header.stamp = ns_to_stamp(stamp() - 40000000ULL);
   motion_pub_->publish(motion);
   publish_control(1, false);
   std::this_thread::sleep_for(5ms);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
-  std::this_thread::sleep_for(30ms);
+  std::this_thread::sleep_for(40ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::ERROR);
 }
@@ -1218,11 +1218,11 @@ TEST_F(MicroRosSystemTest, SessionChangeWhileActiveButUnarmedLatchesUntilReactiv
 
 TEST_F(MicroRosSystemTest, ExpiredMeasuredMotionLatchesAndDoesNotRecoverOnFreshInput) {
   auto system = initialized(info());
-  ASSERT_EQ(run_activation(*system, true, 90), CallbackReturn::SUCCESS);
+  ASSERT_EQ(run_activation(*system, true, 280), CallbackReturn::SUCCESS);
   start_writer(*system);
   ASSERT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::OK);
-  std::this_thread::sleep_for(20ms);
+  std::this_thread::sleep_for(30ms);
   EXPECT_EQ(system->read(rclcpp::Time(0), rclcpp::Duration(10ms)),
             hardware_interface::return_type::ERROR);
   publish_motion();
@@ -1395,13 +1395,13 @@ TEST_F(MicroRosSystemTest, NonlinearMotionExpiryBetweenFreshReadAndWriteRejectsR
   ASSERT_EQ(system->perform_command_mode_switch(effort_interfaces(),{}),hardware_interface::return_type::OK);
   auto interfaces=system->export_command_interfaces();
   interfaces[2].set_value(.8); interfaces[5].set_value(-.6);
-  publish_motion(); publish_control(1,true);
+  publish_motion(220); publish_control(1,true);
   ASSERT_EQ(system->read(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::OK);
   ASSERT_EQ(system->write(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::OK);
   ASSERT_TRUE(spin_until_target_count(2));
   commands_.clear();
-  // 运动反馈 100 ms 到期，控制授权 300 ms 仍新鲜；刻意不再调用 read。
-  std::this_thread::sleep_for(120ms);
+  // 运动反馈 300 ms 到期（初始 age=220 ms），控制授权 300 ms 仍新鲜；刻意不再调用 read。
+  std::this_thread::sleep_for(100ms);
   EXPECT_EQ(system->write(rclcpp::Time(0),rclcpp::Duration(10ms)),hardware_interface::return_type::ERROR);
   ASSERT_TRUE(spin_until_target_count(0));
   for(const auto &command:commands_) EXPECT_TRUE(command.targets.empty());

@@ -1,6 +1,6 @@
 // DMA/BDMA 占用表（编译期固定；新占用在此登记并更新本表）：
 //   DMA1_Stream0/1 → CAN4 SPI3_RX/TX，完成和超时中断归 SPI3/TIM23
-//   DMA1_Stream2   → Neck UART7_TX（缓冲位于 .dma_noinit/RAM_D2；完成归 UART7 TC，
+//   DMA1_Stream2   → Neck UART9_TX（缓冲位于 .dma_noinit/RAM_D2；完成归 UART9 TC，
 //                    错误中断归 DMA1_Stream2_IRQHandler）
 //   BDMA1_Ch0      → SPI6_TX（WS2812；句柄与 handler 归 lib/board（WS2812 驱动），
 //                    缓冲位于 .bdma_noinit/RAM_D3）

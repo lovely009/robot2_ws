@@ -125,9 +125,20 @@ bool motor_protocol_pack_cerb_mit_frame(
   const motor_protocol_cerb_limits_t *limits, bool enabled,
   uint8_t out[12]);
 
+// 单精度硬件 FPU 热路径（面向 -mfpu=fpv5-sp-d16 实时环，避免 12/16-bit 量化走软 double）。
+bool motor_protocol_pack_cerb_mit_frame_f(
+  float position_rad, float velocity_rad_s, float kp, float kd,
+  float feedforward_nm, float position_limit_rad, float velocity_limit_rad_s,
+  float torque_limit_nm, float kp_limit, float kd_limit,
+  bool enabled, uint8_t out[12]);
+
 // 解码位置(rad)、电机端速度(rad/s)和 Iq(A)；故障状态反馈返回 false。
 bool motor_protocol_unpack_cerb_feedback(
   const uint8_t *data, size_t size, motor_protocol_joint_state_t *state);
+
+bool motor_protocol_unpack_cerb_feedback_f(
+  const uint8_t *data, size_t size,
+  float *position_rad, float *motor_velocity_rad_s, float *current_a);
 
 // 解码 12B 反馈 data[8..9] 的线圈温度（大端 int16，0.1°C/码），故障帧仍可读。
 // null 或 DLC≠12 时返回 NAN。

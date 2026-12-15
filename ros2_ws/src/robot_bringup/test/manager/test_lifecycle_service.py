@@ -24,6 +24,12 @@ def test_repeated_lifecycle_request_keeps_bench_services_alive(monkeypatch):
     rclpy.init(args=[])
     node = manager_module.BenchManager()
     try:
+        core_services = {
+            '/bench_manager/change_state',
+            '/bench_manager/get_state',
+            'bench_manager/set_parameters_atomically',
+        }
+        assert core_services <= {service.srv_name for service in node.services}
         for transition in (Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
             response = node._service_change_state.callback(
                 ChangeState.Request(transition=Transition(id=transition)),
@@ -38,13 +44,19 @@ def test_repeated_lifecycle_request_keeps_bench_services_alive(monkeypatch):
             state = node._service_get_state.callback(GetState.Request(), GetState.Response())
             assert state.current_state.id == State.PRIMARY_STATE_ACTIVE
             names = {service.srv_name for service in node.services}
+            assert core_services <= names
             assert {'/bench/options', '/bench/agent_status'} <= names
         response = node._on_options(None, manager_module.GetBenchOptions.Response())
         assert json.loads(response.serial_ports_json) == []
-        response = node._service_change_state.callback(
-            ChangeState.Request(transition=Transition(id=Transition.TRANSITION_DEACTIVATE)),
-            ChangeState.Response())
-        assert response.success
+        for transition in (Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_CLEANUP):
+            response = node._service_change_state.callback(
+                ChangeState.Request(transition=Transition(id=transition)),
+                ChangeState.Response())
+            assert response.success
+        names_after_cleanup = {service.srv_name for service in node.services}
+        assert core_services <= names_after_cleanup
+        assert '/bench/options' not in names_after_cleanup
+        assert '/bench/agent_status' not in names_after_cleanup
     finally:
         node.destroy_node()
         rclpy.shutdown()

@@ -1,0 +1,8 @@
+# 免租约平滑取消当前动作播放（/playback/cancel），保持当前位（enable-hold）。
+string run_id              # 空串表示取消当前活跃任务
+string reason
+---
+bool accepted
+string run_id
+string error_code
+string error_message

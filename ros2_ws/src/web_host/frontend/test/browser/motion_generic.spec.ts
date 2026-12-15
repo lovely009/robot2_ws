@@ -249,3 +249,79 @@ test('机器人实体将机器人坐标中的根旋转恢复到人体世界坐�
   for (const [i, value] of [0,-1,0].entries()) expect(result.firstDirection[i]).toBeCloseTo(value);
   for (const [i, value] of [0,0,1].entries()) expect(result.secondDirection[i]).toBeCloseTo(value);
 });
+
+test('带 world 固定偏置的双足模型旋转时锚定在骨盆原地不飘移，并按根高度缩放腾空', async ({page}) => {
+  await page.goto('/workbench/#/motion');
+  const result = await page.evaluate(async () => {
+    // @ts-expect-error Browser-served module.
+    const {default: Loader} = await import('/vendor/URDFLoader.js');
+    const {createMotionPreview} = (window as any).__workbench;
+    let model: any;
+    const parse = Loader.prototype.parse;
+    Loader.prototype.parse = function (...args: any[]) {
+      model = parse.apply(this, args);
+      return model;
+    };
+    const canvas = document.createElement('canvas');
+    document.body.appendChild(canvas);
+    let viewer;
+    try {
+      const tiltAngle = Math.PI / 4; // 45 deg pitch around Y
+      const tiltedQuat = [0, Math.sin(tiltAngle / 2), 0, Math.cos(tiltAngle / 2)];
+      const yawAngle = Math.PI / 2; // 90 deg yaw around Z
+      const yawedQuat = [0, 0, Math.sin(yawAngle / 2), Math.cos(yawAngle / 2)];
+      const source = [
+        [[0,0,1.2],[0,0,1.5],[-.1,0,0],[.1,0,0]],
+        [[0,0,1.2],[.2,0,1.4],[-.1,0,0],[.1,0,0]],
+        [[0,0,1.5],[0,0,1.8],[-.1,0,.3],[.1,0,.3]],
+      ];
+      const robotFrame = [[0,0,0],[.08,0,1.1],[.02,0,.9],[0,.1,.05],[0,-.1,.05]];
+      viewer = createMotionPreview(canvas, {
+        times:[0,1,2], source_to_robot:[[1,0,0],[0,1,0],[0,0,1]],
+        source:{names:['Hips','Spine3','LeftFoot','RightFoot'], parents:[-1,0,0,0], frames:source},
+        robot:{
+          names:['world','waist_roll','pelvis_pitch','left_ankle_roll','right_ankle_roll'],
+          parents:[-1,0,1,2,2],
+          frames:[robotFrame, robotFrame, robotFrame],
+          root_rotation_source:'Spine3',
+          root_quaternions:[[0,0,0,1], tiltedQuat, [0,0,0,1]],
+          joint_names:['dummy'],
+          joint_positions:[[0],[0],[0]],
+          urdf:'<robot name="world_biped"><link name="world"/><link name="waist_roll"/><link name="pelvis_pitch"/><link name="left_ankle_roll"><visual><geometry><box size=".1 .1 .1"/></geometry></visual></link><link name="right_ankle_roll"><visual><geometry><box size=".1 .1 .1"/></geometry></visual></link><joint name="world_to_waist" type="fixed"><parent link="world"/><child link="waist_roll"/><origin xyz="0.08 0 1.1"/></joint><joint name="dummy" type="revolute"><parent link="waist_roll"/><child link="pelvis_pitch"/><origin xyz="-0.06 0 -0.2"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint><joint name="l_foot" type="fixed"><parent link="pelvis_pitch"/><child link="left_ankle_roll"/><origin xyz="-0.02 0.1 -0.85"/></joint><joint name="r_foot" type="fixed"><parent link="pelvis_pitch"/><child link="right_ankle_roll"/><origin xyz="-0.02 -0.1 -0.85"/></joint></robot>',
+        },
+      });
+      const sample = (index: number) => {
+        viewer.show(index);
+        model.parent.updateMatrixWorld(true);
+        const pelvis = model.links.pelvis_pitch.getWorldPosition(model.links.pelvis_pitch.position.clone()).toArray();
+        const soles = ['left_ankle_roll', 'right_ankle_roll'].map(name =>
+          model.links[name].getWorldPosition(model.links[name].position.clone()).z - .05);
+        return {pelvis, soles};
+      };
+      const upright = sample(0);
+      const tilted = sample(1);
+      const jumping = sample(2);
+      viewer.updateLiveFrame({
+        source: source[0],
+        robot: robotFrame,
+        joint_positions: [0],
+        root_quaternion: yawedQuat,
+      });
+      model.parent.updateMatrixWorld(true);
+      const livePelvis = model.links.pelvis_pitch.getWorldPosition(model.links.pelvis_pitch.position.clone()).toArray();
+      return {upright, tilted, jumping, livePelvis};
+    } finally {
+      viewer?.dispose();
+      Loader.prototype.parse = parse;
+      canvas.remove();
+    }
+  });
+  // Pelvis stays anchored at (x=0, y=1.5) regardless of world offset and root pitch/yaw.
+  for (const pose of [result.upright.pelvis, result.tilted.pelvis, result.jumping.pelvis, result.livePelvis]) {
+    expect(pose[0]).toBeCloseTo(0, 4);
+    expect(pose[1]).toBeCloseTo(1.5, 4);
+  }
+  // Standing soles stay on ground z=0; jumping scales by robotRoot(1.1) / sourceRoot(1.5).
+  for (const sole of result.upright.soles) expect(sole).toBeCloseTo(0, 4);
+  for (const sole of result.jumping.soles) expect(sole).toBeCloseTo(.3 * 1.1 / 1.5, 4);
+});

@@ -247,8 +247,17 @@ class SystemdUnits:
             self._reset_failed(unit)
 
     def log(self, unit: str, lines: int) -> str:
-        result = self._run(["journalctl", "--user", "-u", unit, "-n", str(lines),
-                            "--output=cat", "--no-pager"], _TIMEOUT_S)
+        # 仅看本次开机（-b），且 unit 已加载时按 InvocationID 隔离本次会话，
+        # 避免未启动的服务把数天前/上次启动的残留错误日志翻出来误导页面。
+        cmd = ["journalctl", "--user", "-b", "-u", unit]
+        show = self._run(["systemctl", "--user", "show", unit, "-p",
+                          "LoadState,InvocationID"], _TIMEOUT_S)
+        props = _parse_properties(show.stdout)
+        invocation = props.get("InvocationID", "").strip()
+        if props.get("LoadState") not in ("", "not-found") and invocation:
+            cmd.append(f"_SYSTEMD_INVOCATION_ID={invocation}")
+        cmd.extend(["-n", str(lines), "--output=cat", "--no-pager"])
+        result = self._run(cmd, _TIMEOUT_S)
         return result.stdout if result.returncode == 0 else ""
 
     # --- 内部 ---------------------------------------------------------------

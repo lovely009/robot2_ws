@@ -25,6 +25,8 @@ void bsp_can_init(void);
 void can_filter_init(void);
 bool can_bsp_bus_ready(uint8_t bus_index);
 void can_bsp_poll_can4(uint32_t now_ms);
+void can_bsp_poll_can4_budget(uint32_t now_ms, bool is_control_boundary,
+    uint32_t ctrl_period_ms);
 
 // 总线 RX ring 访问（任务侧批量弹出；ISR 在内部写入）。
 can_rx_ring_t *can_bsp_rx_ring(uint8_t bus_index);
@@ -43,8 +45,11 @@ uint32_t can_bsp_rx_hw_lost(uint8_t bus_index);
 // 每总线成功提交到硬件 TX FIFO 的帧数。
 uint32_t can_bsp_tx_frame_count(uint8_t bus_index);
 
-// 每总线片内 FDCAN 进入 Bus-Off 的累计次数（原子读）。
+// 每总线进入 Bus-Off 的累计次数（CAN1..3 原子读，CAN4 按 20ms 窗口合并计数）。
 uint32_t can_bsp_bus_off_count(uint8_t bus_index);
+
+// 每总线已提交帧可能丢失的累计纪元（Bus-Off + CAN4 FIFO 冲刷/离线），供内核重挂停机 P0。
+uint32_t can_bsp_tx_loss_count(uint8_t bus_index);
 
 // 1ms 任务侧限流恢复 Bus-Off（避免 ISR 跳过清 INIT 后总线永久停机）。
 void can_bsp_service_bus_off(uint32_t now_ms);

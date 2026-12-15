@@ -269,3 +269,19 @@ def test_unit_names_are_the_contract() -> None:
         'bench-simulation.service', 'bench-motor-backend.service',
         'bench-agent.service')
     assert SLICE == 'bench.slice'
+
+
+def test_log_scopes_to_current_boot_and_active_invocation() -> None:
+    absent = FakeSystemd({UNIT_MOTOR_BACKEND: {'LoadState': 'not-found'}})
+    SystemdUnits(runner=absent).log(UNIT_MOTOR_BACKEND, 40)
+    assert ['journalctl', '--user', '-b', '-u', UNIT_MOTOR_BACKEND, '-n', '40',
+            '--output=cat', '--no-pager'] in absent.commands()
+
+    running = FakeSystemd({UNIT_MOTOR_BACKEND: {
+        'LoadState': 'loaded', 'ActiveState': 'active',
+        'InvocationID': 'abc123def456',
+    }})
+    SystemdUnits(runner=running).log(UNIT_MOTOR_BACKEND, 40)
+    assert ['journalctl', '--user', '-b', '-u', UNIT_MOTOR_BACKEND,
+            '_SYSTEMD_INVOCATION_ID=abc123def456', '-n', '40',
+            '--output=cat', '--no-pager'] in running.commands()

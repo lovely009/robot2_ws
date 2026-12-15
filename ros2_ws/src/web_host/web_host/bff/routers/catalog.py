@@ -6,10 +6,11 @@ import asyncio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response
 
-from ...actions import list_actions, read_action, save_action
+from ...actions import delete_action, list_actions, read_action, save_action
 from ...models import enumerate_arm_models, model_motor_params, model_transmissions, motor_library
 from ..context import BffContext, get_ctx, same_origin_guard
 from ..schemas import (
+    ActionDeleteResponse,
     ActionListResponse,
     ActionSaveRequest,
     ActionSaveResponse,
@@ -100,4 +101,31 @@ async def post_action(
         raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail={'error': f'动作库写入失败：{exc}'}) from exc
+    ctx.motion_autoparser.notify_library_changed()
     return ActionSaveResponse(ok=True, action=entry)
+
+
+@router.delete(
+    '/api/actions/{name:path}',
+    response_model=ActionDeleteResponse,
+    dependencies=[same_origin_guard(require_json=False)],
+)
+async def remove_action(
+    name: str,
+    x_client_id: str | None = Header(default=None),
+    x_lease_token: str | None = Header(default=None),
+    ctx: BffContext = Depends(get_ctx),
+) -> ActionDeleteResponse:
+    ctx.require_bench_owner(x_client_id, x_lease_token)
+    if name.lower().endswith(('.bvh', '.bhv')):
+        ctx.motion_autoparser.cancel_if_parsing(name)
+    try:
+        removed = await asyncio.to_thread(delete_action, str(ctx.resolved_web_root), name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={'error': '动作不存在'}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail={'error': f'动作库删除失败：{exc}'}) from exc
+    ctx.motion_autoparser.notify_library_changed()
+    return ActionDeleteResponse(ok=True, name=removed['name'], kind=removed['kind'])

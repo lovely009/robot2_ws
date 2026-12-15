@@ -131,6 +131,24 @@ void can_bsp_poll_can4(uint32_t now_ms) {
   mcp2518fd_drain(&g_rx_rings[FIRMWARE_CAN4_INDEX], now_ms);
 }
 
+void can_bsp_poll_can4_budget(uint32_t now_ms, bool is_control_boundary,
+    uint32_t ctrl_period_ms) {
+  static bool s_prev_rx_capped = false;
+  if (!is_control_boundary || s_prev_rx_capped) {
+    s_prev_rx_capped = false;
+    mcp2518fd_drain(&g_rx_rings[FIRMWARE_CAN4_INDEX], now_ms);
+    return;
+  }
+  s_prev_rx_capped = true;
+  // 15 MHz SPI 控制边界拍（默认 2ms/500Hz）：RX<=60B(1 帧=44B)，整拍<=400B，
+  // 同拍即可发完右臂全部 4 帧 TX（2×64B+2×8B=308B，含 17B 诊断共 369B<=400B），
+  // 剩余 8 帧 RX 由奇数空闲拍（480B/560B）一次清完，确保边界拍稳定 <1ms 零超拍。
+  const uint32_t rx_budget = (ctrl_period_ms <= 1U) ? 220U : 60U;
+  const uint32_t tick_budget = (ctrl_period_ms <= 1U) ? 540U : 400U;
+  mcp2518fd_drain_budget(
+      &g_rx_rings[FIRMWARE_CAN4_INDEX], now_ms, rx_budget, tick_budget);
+}
+
 // 每总线成功提交到硬件 FIFO 的帧数，包含 20ms/50Hz SYNC，不仅是运动命令。
 static uint32_t g_tx_frame_count[CAN_TX_BUS_COUNT] = {0U};
 
@@ -260,8 +278,18 @@ static uint8_t g_bus_off_recover_pending[NATIVE_BUS_COUNT] = {0U};
 static const uint32_t kBusOffMinRecoverIntervalMs = 20U;
 
 uint32_t can_bsp_bus_off_count(uint8_t bus_index) {
+  if (bus_index == FIRMWARE_CAN4_INDEX) {
+    return mcp2518fd_bus_off_count();
+  }
   return bus_index < NATIVE_BUS_COUNT
       ? __atomic_load_n(&g_bus_off_count[bus_index], __ATOMIC_RELAXED) : 0U;
+}
+
+uint32_t can_bsp_tx_loss_count(uint8_t bus_index) {
+  if (bus_index == FIRMWARE_CAN4_INDEX) {
+    return mcp2518fd_bus_off_count() + mcp2518fd_tx_flush_count();
+  }
+  return can_bsp_bus_off_count(bus_index);
 }
 
 void can_bsp_service_bus_off(uint32_t now_ms) {

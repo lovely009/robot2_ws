@@ -95,6 +95,10 @@ class LiveStream:
             self.owner = self.stop = None
             self.access.notify_all()
 
+    def is_active(self) -> bool:
+        with self.access:
+            return self.stop is not None
+
     def run(self, model, jobs, emit, stop, ip=None, port=None):
         from .vdmocap_live_pose import LivePose
 

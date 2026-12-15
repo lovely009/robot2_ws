@@ -5,17 +5,21 @@ import asyncio
 import logging
 import time
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
-from ...models import sync_motor_params_yaml
+from ...models import model_neck_config, sync_motor_params_yaml
 from ..context import BffContext, get_ctx, same_origin_guard
 from ..schemas import (
     BenchActionRequest,
     BenchGravityGainRequest,
     BenchUnitLogRequest,
     ExecuteConfigRequest,
+    NeckConfigResponse,
+    NeckJointTargetRequest,
+    NeckPublishResponse,
     NeckServiceRequest,
     NeckStateResponse,
+    NeckStatusResponse,
     ServiceCallResponse,
     SubmitPolicyRequest,
 )
@@ -49,6 +53,58 @@ async def submit_motor_policy(
     ctx: BffContext = Depends(get_ctx),
 ) -> ServiceCallResponse:
     ctx.require_bench_owner(x_client_id, x_lease_token)
+    pre_send_guard = None
+    if body.update_only:
+        def _validate_update_only() -> dict[str, Any] | None:
+            last_stop = float(ctx.metrics.get('last_stop_mono', 0.0) or 0.0)
+            if last_stop > 0.0 and (time.monotonic() - last_stop) < 1.0:
+                return {'accepted': False, 'reason': '刚触发全局软停，拒绝自动更新电机策略'}
+            ctrl_snap, _c1, _h1 = ctx.gateway.latest_channel('telemetry:control')
+            ctrl_data = ctrl_snap.payload if (ctrl_snap is not None and isinstance(ctrl_snap.payload, dict)) else None
+            if ctrl_data is not None:
+                if str(ctrl_data.get('mode') or '') in ('stopping', 'stopped', 'error'):
+                    return {'accepted': False, 'reason': '控制已停止，拒绝自动更新电机策略'}
+                if (
+                    body.expected_stop_policy_id is not None
+                    and int(ctrl_data.get('stop_policy_request_id') or 0) != body.expected_stop_policy_id
+                ):
+                    return {'accepted': False, 'reason': '停止代数已变化，拒绝过期策略更新'}
+            ms_snap, _c2, _h2 = ctx.gateway.latest_channel('telemetry:motor_state')
+            ms_data = ms_snap.payload if (ms_snap is not None and isinstance(ms_snap.payload, dict)) else None
+            if ms_data is None:
+                return {'accepted': False, 'reason': '缺少 MCU 状态快照，拒绝自动更新电机策略'}
+            if (
+                body.expected_stop_generation is not None
+                and int(ms_data.get('stop_generation') or 0) != body.expected_stop_generation
+            ):
+                return {'accepted': False, 'reason': 'MCU 软停代数已变化，拒绝过期策略更新'}
+            by_id = {
+                int(m.get('motor_id')): m
+                for m in (ms_data.get('motors') or [])
+                if isinstance(m, dict) and m.get('motor_id') is not None
+            }
+            for target in body.targets:
+                if not target.get('enabled'):
+                    continue
+                mid = int(target.get('motor_id') or 0)
+                mstate = by_id.get(mid)
+                if (
+                    not mstate
+                    or not bool(mstate.get('online'))
+                    or not bool(mstate.get('policy_enabled'))
+                    or int(mstate.get('unified_fault_code') or 0) != 0
+                ):
+                    return {'accepted': False, 'reason': f'm{mid} 当前未使能或存在故障，拒绝自动参数更新'}
+            return None
+
+        early_reject = _validate_update_only()
+        if early_reject is not None:
+            return ServiceCallResponse(
+                ok=True,
+                service='/motor/submit_policy',
+                result=early_reject,
+            )
+        pre_send_guard = _validate_update_only
     ns = body.source_time_ns
     header = {'stamp': {'sec': ns // 1_000_000_000, 'nanosec': ns % 1_000_000_000}, 'frame_id': ''}
     return await ctx.call_ros_service(
@@ -56,6 +112,7 @@ async def submit_motor_policy(
         'firmware_msgs/srv/SubmitPolicy',
         {'header': header, 'session_id': body.session_id, 'targets': body.targets},
         timeout_s=8.0,
+        pre_send_guard=pre_send_guard,
     )
 
 
@@ -89,7 +146,7 @@ async def execute_motor_config(
         and int(cfg_res.get('status', -1)) == 1
         and int(cfg_res.get('failed_targets', -1)) == 0
     ):
-        target_model = (body.model or ctx.robot_model or 'full_body_robot').strip()
+        target_model = (body.model or ctx.robot_model or 'robot2').strip()
         try:
             await asyncio.to_thread(
                 sync_motor_params_yaml,
@@ -269,6 +326,18 @@ async def bench_gravity_gain(
     )
 
 
+@router.get('/api/neck/config', response_model=NeckConfigResponse)
+async def get_neck_config(
+    model: str = Query(default='robot2', min_length=1, max_length=64),
+    ctx: BffContext = Depends(get_ctx),
+) -> NeckConfigResponse:
+    try:
+        data = await asyncio.to_thread(model_neck_config, model, ctx.models_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return NeckConfigResponse(**data)
+
+
 @router.get('/api/neck/state', response_model=NeckStateResponse)
 async def get_neck_state(ctx: BffContext = Depends(get_ctx)) -> NeckStateResponse:
     snap, _rx_count, _rx_hz = ctx.gateway.latest_channel('telemetry:neck_state')
@@ -276,6 +345,78 @@ async def get_neck_state(ctx: BffContext = Depends(get_ctx)) -> NeckStateRespons
         return NeckStateResponse(available=False, age_ms=None, data=None)
     age_ms = round(max(0.0, (time.monotonic() - snap.received_mono) * 1000.0), 3)
     return NeckStateResponse(available=True, age_ms=age_ms, data=snap.payload)
+
+
+@router.get('/api/neck/status', response_model=NeckStatusResponse)
+async def get_neck_status(ctx: BffContext = Depends(get_ctx)) -> NeckStatusResponse:
+    snap, _rx_count, _rx_hz = ctx.gateway.latest_channel('telemetry:neck_status')
+    if snap is None:
+        return NeckStatusResponse(available=False, age_ms=None, data=None)
+    age_ms = round(max(0.0, (time.monotonic() - snap.received_mono) * 1000.0), 3)
+    return NeckStatusResponse(available=True, age_ms=age_ms, data=snap.payload)
+
+
+@router.post(
+    '/api/neck/joint-target',
+    response_model=NeckPublishResponse,
+    dependencies=[same_origin_guard()],
+)
+async def publish_neck_joint_target(
+    body: NeckJointTargetRequest,
+    x_client_id: str | None = Header(default=None),
+    x_lease_token: str | None = Header(default=None),
+    ctx: BffContext = Depends(get_ctx),
+) -> NeckPublishResponse:
+    ctx.require_bench_owner(x_client_id, x_lease_token)
+    if ctx.is_playback_active():
+        raise HTTPException(status_code=409, detail='动作正在播放中，请先取消播放再发送颈部目标')
+    if len(body.names) != len(body.positions):
+        raise HTTPException(status_code=400, detail='names 与 positions 长度不一致')
+    try:
+        published = ctx.gateway.publish_joint_target(
+            '/neck/joint_target',
+            body.names,
+            body.positions,
+            [0.0] * len(body.names),
+            [0.0] * len(body.names),
+            None,
+            body.frame_id,
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return NeckPublishResponse(ok=published, published=published)
+
+
+@router.post(
+    '/api/neck/stop',
+    response_model=NeckPublishResponse,
+    dependencies=[same_origin_guard()],
+)
+async def publish_neck_stop(
+    x_client_id: str | None = Header(default=None),
+    x_lease_token: str | None = Header(default=None),
+    ctx: BffContext = Depends(get_ctx),
+) -> NeckPublishResponse:
+    ctx.require_bench_owner(x_client_id, x_lease_token)
+    published = ctx.gateway.publish_neck_stop()
+    return NeckPublishResponse(ok=published, published=published)
+
+
+@router.post(
+    '/api/neck/center-raw',
+    response_model=NeckPublishResponse,
+    dependencies=[same_origin_guard()],
+)
+async def publish_neck_center_raw(
+    x_client_id: str | None = Header(default=None),
+    x_lease_token: str | None = Header(default=None),
+    ctx: BffContext = Depends(get_ctx),
+) -> NeckPublishResponse:
+    ctx.require_bench_owner(x_client_id, x_lease_token)
+    if ctx.is_playback_active():
+        raise HTTPException(status_code=409, detail='动作正在播放中，请先取消播放再执行颈部 8 轴回中')
+    published = ctx.gateway.publish_neck_center_raw()
+    return NeckPublishResponse(ok=published, published=published)
 
 
 @router.post(

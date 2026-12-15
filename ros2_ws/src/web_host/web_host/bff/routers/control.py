@@ -1,16 +1,19 @@
 """Control lease, soft-stop, joint target, trajectory, and parameter endpoints."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 from ..context import BffContext, get_ctx, same_origin_guard
-from ..lease import LeaseAuthError, LeaseConflictError
+from ..lease import LeaseAuthError, LeaseConflictError, LeaseUnavailableError
 from ..schemas import (
     JointTargetRequest,
     LeaseAcquireRequest,
     LeaseAcquireResponse,
+    LeaseHeartbeatRequest,
+    LeaseHeartbeatResponse,
     LeaseReleaseRequest,
     LeaseState,
     NodeParametersRequest,
@@ -40,9 +43,15 @@ async def acquire_lease(
     ctx: BffContext = Depends(get_ctx),
 ) -> LeaseAcquireResponse:
     ctx.require_bench_mode()
+    source = 'web' if ctx.hub.has_client(body.client_id) else 'http'
     try:
-        state, token, preempted = ctx.lease.acquire(
-            body.client_id, body.label, force=body.force, pin=body.pin,
+        state, token, preempted = await asyncio.to_thread(
+            ctx.lease.acquire,
+            body.client_id,
+            body.label,
+            source=source,
+            force=body.force,
+            pin=body.pin,
         )
     except LeaseAuthError as exc:
         raise HTTPException(status_code=403, detail={'error': str(exc)}) from exc
@@ -51,7 +60,34 @@ async def acquire_lease(
             status_code=409,
             detail={'error': str(exc), 'lease': exc.current.model_dump()},
         ) from exc
+    except LeaseUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={'error': str(exc), 'code': 'arbiter_unavailable'}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
     return LeaseAcquireResponse(lease=state, token=token, preempted_previous=preempted)
+
+
+@router.post(
+    '/api/control/lease/heartbeat',
+    response_model=LeaseHeartbeatResponse,
+    dependencies=[same_origin_guard()],
+)
+async def heartbeat_lease(
+    body: LeaseHeartbeatRequest,
+    ctx: BffContext = Depends(get_ctx),
+) -> LeaseHeartbeatResponse:
+    ctx.require_bench_mode()
+    ok = await asyncio.to_thread(ctx.lease.heartbeat, body.client_id, body.token)
+    if not ok:
+        raise HTTPException(
+            status_code=403,
+            detail={'error': '未持有控制权或租约已过期', 'code': 'lease_required'},
+        )
+    return LeaseHeartbeatResponse(
+        ok=True,
+        lease=ctx.lease.snapshot(),
+        server_ts_ms=int(time.time() * 1000),
+    )
 
 
 @router.post(
@@ -64,9 +100,11 @@ async def release_lease(
     ctx: BffContext = Depends(get_ctx),
 ) -> LeaseState:
     try:
-        return ctx.lease.release(body.client_id, body.token)
+        return await asyncio.to_thread(ctx.lease.release, body.client_id, body.token)
     except LeaseAuthError as exc:
         raise HTTPException(status_code=403, detail={'error': str(exc)}) from exc
+    except LeaseUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={'error': str(exc), 'code': 'arbiter_unavailable'}) from exc
 
 
 @router.post(
@@ -78,6 +116,7 @@ async def trigger_stop(
     body: StopRequest,
     ctx: BffContext = Depends(get_ctx),
 ) -> StopResponse:
+    ctx.metrics['last_stop_mono'] = time.monotonic()
     published = ctx.gateway.publish_stop()
     return StopResponse(
         accepted=True,
@@ -99,6 +138,7 @@ async def publish_control_joint_target(
     ctx: BffContext = Depends(get_ctx),
 ) -> PublishAck:
     ctx.require_bench_owner(x_client_id, x_lease_token)
+    ctx.require_no_active_playback()
     ok = ctx.gateway.publish_joint_target(
         '/control/joint_target',
         body.names,
@@ -157,6 +197,7 @@ async def publish_control_trajectory(
     ctx: BffContext = Depends(get_ctx),
 ) -> PublishAck:
     ctx.require_bench_owner(x_client_id, x_lease_token)
+    ctx.require_no_active_playback()
     ok = ctx.gateway.publish_trajectory(
         body.joint_names,
         [pt.model_dump() for pt in body.points],

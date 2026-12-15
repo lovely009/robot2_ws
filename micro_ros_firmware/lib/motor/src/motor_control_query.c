@@ -226,6 +226,7 @@ void motor_control_copy_diagnostics(const motor_control_context_t *ctx,
   out->event_dropped = ctx->event_dropped_count;
   out->tx_dropped = ctx->tx_dropped_count;
   out->p0_retry = ctx->p0_retry_count;
+  out->p0_rearm = ctx->p0_rearm_count;
   out->policy_accepted = ctx->policy_accepted_count;
   out->policy_rejected = ctx->policy_rejected_count;
 }

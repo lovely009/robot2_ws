@@ -43,7 +43,7 @@ function readSaved(): Record<string, any> {
 const saved = readSaved();
 
 const backend = ref<string>(saved.backend || 'gazebo');
-const mode = ref<string>(['firmware', 'external'].includes(saved.controller_mode) ? saved.controller_mode : 'firmware');
+const mode = ref<string>(['firmware', 'external', 'virtual_mcu'].includes(saved.controller_mode) ? saved.controller_mode : 'firmware');
 const transport = ref<string>(saved.transport || 'vcan');
 const model = ref<string>('');
 const vcanName = ref<string>(saved.vcan_interface || 'robot_vcan0');
@@ -154,9 +154,11 @@ const modelEntries = computed(() => {
 });
 
 const modelPlaceholder = computed(() =>
-  backend.value === 'mujoco'
-    ? '该后端没有可用模型（需要模型自带 MJCF）'
-    : '选择仿真模型',
+  modelEntries.value.length
+    ? '选择仿真模型'
+    : backend.value === 'mujoco'
+      ? '该后端没有可用模型（需要模型自带 MJCF）'
+      : '没有可用仿真模型',
 );
 
 function pickValue(current: string, entries: { value: string; disabled?: boolean }[], preferred = ''): string {
@@ -209,6 +211,9 @@ function saveOptions() {
 
 function syncFields(clearIsolated = true) {
   if (clearIsolated) busIsolated.value = false;
+  if (mode.value === 'virtual_mcu') {
+    transport.value = 'vcan';
+  }
   if (mode.value !== 'firmware' && transport.value === 'multi') {
     transport.value = 'vcan';
   }
@@ -295,32 +300,52 @@ watch(
 
 const gazebo = computed(() => backend.value === 'gazebo');
 const isHost = computed(() => mode.value === 'host');
-const modelSummary = computed(() =>
-  model.value ? `${model.value}${gazebo.value ? ` · z ${spawnZ.value || '0'}` : ''}` : '--',
-);
+const isVirtualMcu = computed(() => mode.value === 'virtual_mcu');
+const modelSummary = computed(() => {
+  if (!model.value) return '--';
+  const parts = [model.value];
+  if (!fixedBase.value) parts.push('浮动基座');
+  if (!gravity.value) parts.push('无重力');
+  const z = spawnZ.value.trim();
+  if (z && Number(z) !== 0) parts.push(`z ${z}`);
+  return parts.join(' · ');
+});
 const modelHint = computed(() =>
   gazebo.value
     ? '生成高度按模型几何的底面定，换模型要核对'
-    : 'MuJoCo 的世界参数在 MJCF 生成期固定：生成高度/重力/固定基座不可调',
+    : '可调重力、固定/浮动基座与生成高度；取消「固定基座」将加载自由根落地场景（支持质心/Perturb/足底接触）',
 );
 
 function describeConfig(config: any) {
   if (!config) return '';
-  const modeText = ({ host: '主机驱动', external: '外部控制器', firmware: 'STM32 HIL' } as Record<string, string>)[config.controller_mode] || config.controller_mode;
+  const modeText = ({
+    host: '主机驱动',
+    external: '软件回环',
+    firmware: 'STM32 HIL',
+    virtual_mcu: '虚拟 MCU',
+  } as Record<string, string>)[config.controller_mode] || config.controller_mode;
   const backendText = backendLabels[config.backend] || config.backend || '';
-  const endpoint = config.vcan_interface || config.sim_interface || config.sim_tty || '';
+  const endpoint = config.controller_mode === 'virtual_mcu'
+    ? ''
+    : (config.vcan_interface || config.sim_interface || config.sim_tty || '');
+  const transportText = config.controller_mode === 'virtual_mcu' ? '' : config.transport;
   const params: string[] = [];
   if (config.gravity === false) params.push('无重力');
   if (config.fixed_base === false) params.push('浮动基座');
   if (typeof config.spawn_z === 'number' && config.spawn_z !== 0) params.push(`z ${config.spawn_z}`);
-  return [backendText, modeText, config.transport, endpoint, ...params].filter(Boolean).join(' · ');
+  return [backendText, modeText, transportText, endpoint, ...params].filter(Boolean).join(' · ');
 }
 
 const simSummary = computed(() => {
   const st = latestStatus.value;
   const state = st.state || 'stopped';
   const label = stateLabels[state] || state;
-  return st.config && simActive.value ? `${label} · ${st.config.transport}` : label;
+  if (st.config && simActive.value) {
+    return st.config.controller_mode === 'virtual_mcu'
+      ? `${label} · 虚拟 MCU`
+      : `${label} · ${st.config.transport}`;
+  }
+  return label;
 });
 
 const simStateText = computed(() => {
@@ -357,23 +382,31 @@ const backendStateText = computed(() => {
   return `电机后端${label}`;
 });
 
+let logsInFlight = false;
+
 async function refreshLogs() {
-  await Promise.all([
-    (async () => {
-      try {
-        simLog.value = (await bench.getUnitLog(bench.UNIT_SIMULATION, LOG_LINES)) || '暂无输出';
-      } catch (error: any) {
-        simLog.value = `日志不可用：${error.message}`;
-      }
-    })(),
-    (async () => {
-      try {
-        backendLog.value = (await bench.getUnitLog(bench.UNIT_MOTOR_BACKEND, LOG_LINES)) || '暂无输出';
-      } catch (error: any) {
-        backendLog.value = `日志不可用：${error.message}`;
-      }
-    })(),
-  ]);
+  if (logsInFlight) return;
+  logsInFlight = true;
+  try {
+    await Promise.all([
+      (async () => {
+        try {
+          simLog.value = (await bench.getUnitLog(bench.UNIT_SIMULATION, LOG_LINES)) || '暂无输出';
+        } catch (error: any) {
+          simLog.value = `日志不可用：${error.message}`;
+        }
+      })(),
+      (async () => {
+        try {
+          backendLog.value = (await bench.getUnitLog(bench.UNIT_MOTOR_BACKEND, LOG_LINES)) || '暂无输出';
+        } catch (error: any) {
+          backendLog.value = `日志不可用：${error.message}`;
+        }
+      })(),
+    ]);
+  } finally {
+    logsInFlight = false;
+  }
 }
 
 async function refreshMotorSim() {
@@ -431,11 +464,9 @@ async function startSimulation() {
     driver_tty: driverTty.value,
     physical_bus_isolated: busIsolated.value,
   };
-  if (request.backend === 'gazebo') {
-    request.gravity = gravity.value ? 'true' : 'false';
-    request.fixed_base = fixedBase.value ? 'true' : 'false';
-    request.spawn_z = spawnZ.value.trim();
-  }
+  request.gravity = gravity.value ? 'true' : 'false';
+  request.fixed_base = fixedBase.value ? 'true' : 'false';
+  request.spawn_z = spawnZ.value.trim() || '0';
   if (!request.model) {
     simResult.value = {
       text: request.backend === 'mujoco'
@@ -445,16 +476,14 @@ async function startSimulation() {
     };
     return;
   }
-  if (request.transport !== 'vcan' && !busIsolated.value) {
+  if (request.controller_mode !== 'virtual_mcu' && request.transport !== 'vcan' && !busIsolated.value) {
     simResult.value = { text: '请先确认物理总线上没有真机电机。', kind: 'err' };
     return;
   }
-  if (request.backend === 'gazebo') {
-    const z = Number(request.spawn_z);
-    if (!Number.isFinite(z) || Math.abs(z) > 10) {
-      simResult.value = { text: '生成高度必须是 -10 ~ 10 m 之间的数字。', kind: 'err' };
-      return;
-    }
+  const z = Number(request.spawn_z);
+  if (!Number.isFinite(z) || Math.abs(z) > 10) {
+    simResult.value = { text: '生成高度必须是 -10 ~ 10 m 之间的数字。', kind: 'err' };
+    return;
   }
   startingSim.value = true;
   simResult.value = { text: '正在启动仿真 launch…', kind: '' };
@@ -620,7 +649,7 @@ function stopPoll() {
 }
 
 watch(
-  () => [props.active, snapshot.value.connected] as const,
+  [() => props.active, () => snapshot.value.connected] as const,
   ([active, connected]) => {
     if (!connected) optionsReady.value = false;
     stopPoll();
@@ -653,11 +682,12 @@ onBeforeUnmount(() => {
           </label>
           <label class="sim-field">控制端
             <select id="simMode" v-model="mode" :disabled="simActive" @change="syncFields(true)">
-              <option value="external">外部控制器</option>
+              <option value="virtual_mcu">虚拟 MCU（全链路软仿真）</option>
+              <option value="external">软件回环</option>
               <option value="firmware">STM32 固件 HIL</option>
             </select>
           </label>
-          <label class="sim-field">CAN 接口
+          <label class="sim-field" :hidden="isVirtualMcu">CAN 接口
             <select id="simTransport" v-model="transport" :disabled="simActive" @change="syncFields(true)">
               <option value="vcan" :disabled="mode === 'firmware'">vcan（纯软件）</option>
               <option value="socketcan">SocketCAN</option>
@@ -665,7 +695,7 @@ onBeforeUnmount(() => {
               <option value="multi" :disabled="mode !== 'firmware'">多路 CAN（含创芯 USB-CAN FD）</option>
             </select>
           </label>
-          <div id="simVcanFields" class="sim-field" :hidden="transport !== 'vcan'">
+          <div id="simVcanFields" class="sim-field" :hidden="isVirtualMcu || transport !== 'vcan'">
             <label for="simVcanName">vcan 接口名</label>
             <input id="simVcanName" v-model="vcanName" type="text" maxlength="15" spellcheck="false" :disabled="simActive" @input="saveOptions" />
           </div>
@@ -697,10 +727,13 @@ onBeforeUnmount(() => {
         <div id="simHostBusHint" class="sim-hint tiny muted" :hidden="transport === 'vcan' || !isHost">
           主机驱动闭环的驱动端与模拟器端要接在同一条 CAN 总线上。
         </div>
-        <label id="simPhysicalGuard" class="check sim-safety" :hidden="transport === 'vcan'" title="SocketCAN/SLCAN 会接入物理总线；启动前确认该总线上没有真实电机">
+        <label id="simPhysicalGuard" class="check sim-safety" :hidden="isVirtualMcu || transport === 'vcan'" title="SocketCAN/SLCAN 会接入物理总线；启动前确认该总线上没有真实电机">
           <input id="simBusIsolated" v-model="busIsolated" type="checkbox" :disabled="simActive" />
           物理 CAN 总线仅连接仿真器与控制端，没有真机电机
         </label>
+        <div id="simVirtualMcuHint" class="sim-hint tiny muted" :hidden="!isVirtualMcu">
+          纯软件全链路：无需 STM32 与 CAN 卡，自动启动 MuJoCo 力矩物理、虚拟 MCU 与主机控制栈；启动后可在顶栏直接使能电机，测试滑块、动作回放、重力补偿与自碰撞。
+        </div>
         <div id="simFirmwareHint" class="sim-hint tiny muted" :hidden="mode !== 'firmware'">
           启动后在顶栏选择 STM32 USB CDC 串口，再点「启动并连接」接入 micro-ROS Agent。
         </div>
@@ -722,21 +755,21 @@ onBeforeUnmount(() => {
         <div class="sim-grid">
           <label class="sim-field">加载模型
             <select id="simModel" v-model="model" :disabled="simActive" @change="syncFields(false)">
-              <option value="">{{ optionsLoaded ? modelPlaceholder : '读取模型中…' }}</option>
+              <option v-if="!optionsLoaded || !modelEntries.length" value="">{{ optionsLoaded ? modelPlaceholder : '读取模型中…' }}</option>
               <option v-for="entry in modelEntries" :key="entry.value" :value="entry.value">{{ entry.label }}</option>
             </select>
           </label>
-          <label class="sim-field" title="Gazebo 模型生成高度（m），按模型几何底面定：默认模型底面在 z = 0，故为 0">
+          <label class="sim-field" title="模型根节点生成高度偏移（m），默认 0 表示脚底贴地">
             生成高度 z (m)
-            <input id="simSpawnZ" v-model="spawnZ" type="number" step="0.001" inputmode="decimal" :disabled="simActive || !gazebo" @input="saveOptions" />
+            <input id="simSpawnZ" v-model="spawnZ" type="number" step="0.001" inputmode="decimal" :disabled="simActive" @input="saveOptions" />
           </label>
         </div>
         <div class="ctrl-row wrap">
-          <label class="check tiny" title="第一链连杆是否受 Gazebo 重力（第二链恒关）；位置轨迹验收可关">
-            <input id="simGravity" v-model="gravity" type="checkbox" :disabled="simActive || !gazebo" @change="saveOptions" /> 重力
+          <label class="check tiny" title="是否开启仿真重力（-9.81 m/s²）；位置轨迹验收可关">
+            <input id="simGravity" v-model="gravity" type="checkbox" :disabled="simActive" @change="saveOptions" /> 重力
           </label>
-          <label class="check tiny" title="把基座焊到世界原点；关闭 = 自由浮动基座">
-            <input id="simFixedBase" v-model="fixedBase" type="checkbox" :disabled="simActive || !gazebo" @change="saveOptions" /> 固定基座
+          <label class="check tiny" title="把基座焊到世界空间；关闭 = 自由浮动基座（MuJoCo 加载 .floating.xml 落地场景）">
+            <input id="simFixedBase" v-model="fixedBase" type="checkbox" :disabled="simActive" @change="saveOptions" /> 固定基座
           </label>
           <span class="spacer" />
           <span id="simModelHint" class="tiny muted">{{ modelHint }}</span>

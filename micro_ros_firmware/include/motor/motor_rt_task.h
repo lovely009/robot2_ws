@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #include "control_mailbox.h"
+#include "mcp2518fd.h"
 #include "motor_control.h"
 #include "control_lease.h"
 #include "heater.h"
@@ -43,6 +44,7 @@ bool motor_rt_submit_control_lease(uint64_t session_id, uint64_t lease_id,
 void motor_rt_copy_control_lease(control_lease_state_t *out);
 void motor_rt_request_disable(uint64_t motor_mask);
 void motor_rt_set_clock_valid(bool valid);
+void motor_rt_note_command_rejected(void);
 bool motor_rt_any_motor_enabled(void);
 
 typedef struct {
@@ -104,6 +106,8 @@ typedef struct {
   uint32_t ring_drop[MOTOR_CONTROL_MAX_BUSES];
   uint32_t rx_hw_lost[MOTOR_CONTROL_MAX_BUSES]; // 硬件 FIFO0 MESSAGE_LOST
   uint32_t tx_frame_count[MOTOR_CONTROL_MAX_BUSES]; // 已提交硬件的发送帧数
+  uint32_t bus_off_count[MOTOR_CONTROL_MAX_BUSES];  // 每总线 Bus-Off 累计次数
+  mcp2518fd_diag_t can4;
   uint32_t heap_free;
   uint32_t rt_overrun_count;
 } motor_rt_diagnostics_t;

@@ -758,8 +758,8 @@ def launch_simulation(context):
         LaunchConfiguration("start_fdcan_sim").perform(context))
     if transport not in {"vcan", "socketcan", "slcan", "multi"}:
         raise RuntimeError("transport must be vcan, socketcan, slcan or multi")
-    if controller_mode not in {"external", "firmware"}:
-        raise RuntimeError("controller_mode must be external or firmware")
+    if controller_mode not in {"external", "firmware", "virtual_mcu"}:
+        raise RuntimeError("controller_mode must be external, firmware or virtual_mcu")
     if backend not in {"gazebo", "mujoco"}:
         raise RuntimeError("backend must be gazebo or mujoco")
     try:
@@ -777,24 +777,7 @@ def launch_simulation(context):
         )
     if transport == "multi" and controller_mode != "firmware":
         raise RuntimeError("multi-channel transport requires firmware mode")
-    if backend == "mujoco" and not _bool(
-        LaunchConfiguration("gravity").perform(context)
-    ):
-        # Gazebo 的 gravity 走 xacro 参数；MJCF 的重力在生成期就固定了，运行期没有开关。
-        # 静默忽略会让人以为"已关重力"，所以直接拒绝。
-        raise RuntimeError(
-            "backend:=mujoco 不支持 gravity:=false：MJCF 的重力在生成期固定"
-            "（models/<模型>/tools/build_mujoco_model.py），运行期没有对应开关"
-        )
-    if backend == "mujoco" and (
-        not _bool(LaunchConfiguration("fixed_base").perform(context))
-        or spawn_z != 0.0
-    ):
-        # 同理：生成高度与基座焊接都写进 MJCF，gazebo.launch.py 的这两个参数到不了 MuJoCo。
-        raise RuntimeError(
-            "backend:=mujoco 不支持 spawn_z/fixed_base：MJCF 的生成高度与基座"
-            "在生成期固定（models/<模型>/tools/build_mujoco_model.py）"
-        )
+    fixed_base = _bool(LaunchConfiguration("fixed_base").perform(context))
 
     share = Path(get_package_share_directory("robot_description"))
     model = LaunchConfiguration("model").perform(context)
@@ -807,7 +790,7 @@ def launch_simulation(context):
     else:
         model_local = share / "models" / model / "config" / "motor_driver.yaml"
         simulation_local = model_local.with_name("motor_driver.simulation.yaml")
-        if simulation_local.is_file():
+        if (backend == "mujoco" or simulator_only) and simulation_local.is_file():
             model_local = simulation_local
         motor_driver_path = (
             model_local.resolve()
@@ -839,7 +822,7 @@ def launch_simulation(context):
     control_mode = simulation.get('control_mode', 'effort')
     if control_mode not in {'position', 'effort'}:
         raise RuntimeError('simulation.control_mode must be position or effort')
-    if controller_mode != "firmware" and len(simulation['buses']) != 1:
+    if controller_mode not in {"firmware", "virtual_mcu"} and len(simulation['buses']) != 1:
         raise RuntimeError('external controller launch currently requires one logical CAN bus')
     if model != simulation["model"]:
         raise RuntimeError(
@@ -878,10 +861,12 @@ def launch_simulation(context):
         if not isinstance(model_file, str) or Path(model_file).name != model_file:
             raise RuntimeError('simulation.mujoco_model must be an MJCF filename')
         mujoco_model = share / "models" / model / "mujoco" / model_file
+        if not fixed_base and not mujoco_model.name.endswith(".floating.xml"):
+            mujoco_model = mujoco_model.with_name(f"{mujoco_model.stem}.floating.xml")
         if not mujoco_model.is_file():
             raise RuntimeError(
                 f"model '{model}' has no MuJoCo model; expected {mujoco_model} "
-                f"(生成：python3 models/{model}/tools/build_mujoco_model.py)"
+                f"(生成：python3 models/{model}/tools/sync_robot2_assets.py)"
             )
         # mujoco.launch.py 的 robot_state_publisher 用 standalone URDF 渲染
         # robot_description；缺它 rsp 会「起来了但模型是空的」，所以一并 fail fast。
@@ -898,6 +883,11 @@ def launch_simulation(context):
     else:
         model_joints = _model_joint_names(share, model)
         model_description = "Gazebo model"
+        if (
+            not (set(joint_order) <= model_joints)
+            and set(model_joint_order) <= model_joints
+        ):
+            joint_order = model_joint_order
     unknown_joints = set(joint_order) - model_joints
     if unknown_joints:
         raise RuntimeError(
@@ -905,9 +895,14 @@ def launch_simulation(context):
             f"{model_description}: {sorted(unknown_joints)}"
         )
 
+    plant_joint_order = list(joint_order)
+    full_driver_path = share / "models" / model / "config" / "motor_driver.yaml"
+
     channels_json = ''
     vcan_interface = None
-    if transport == "multi":
+    if controller_mode == "virtual_mcu":
+        sim_endpoint = driver_endpoint = 'virtual_mcu'
+    elif transport == "multi":
         channels_json = _required(context, 'sim_channels_json')
         try:
             routes = json.loads(channels_json)
@@ -1062,7 +1057,7 @@ def launch_simulation(context):
         # Gazebo 的控制器参数只有 Gazebo 路需要；MuJoCo 桥自己就是被控对象，
         # 不做这件事也就不会凭空多一条对 models/<模型>/config/controllers.yaml 的启动期依赖。
         gazebo_controller_config = (
-            _write_gazebo_controller_config(share, model, joint_order, runtime_dir)
+            _write_gazebo_controller_config(share, model, plant_joint_order, runtime_dir)
             if backend == "gazebo" and not simulator_only
             else None
         )
@@ -1096,9 +1091,12 @@ def launch_simulation(context):
             PythonLaunchDescriptionSource(str(plant_launch_file)),
             launch_arguments={
                 "model": model,
-                "joint_names": ",".join(joint_order),
+                "joint_names": ",".join(plant_joint_order),
                 "mujoco_model": str(mujoco_model),
                 "headless": LaunchConfiguration("headless"),
+                "gravity": LaunchConfiguration("gravity"),
+                "fixed_base": LaunchConfiguration("fixed_base"),
+                "spawn_z": LaunchConfiguration("spawn_z"),
                 "position_input": str(control_mode == 'position').lower(),
                 "hold_groups": json.dumps(hold_groups, ensure_ascii=False),
             }.items(),
@@ -1186,7 +1184,7 @@ def launch_simulation(context):
         # Reply to every 20 ms CERB SYNC on the USB-CAN FD position HIL path.
         # Allow 5 ms of SYNC jitter before the wall-clock fallback, and fit
         # even all 37 full-body IDs in one window.
-        position_usb_hil = (model in ("full_body_robot", "full_body_with_neck") and control_mode == "position"
+        position_usb_hil = (model == "robot2" and control_mode == "position"
                             and (bridge_plant or not simulator_only) and transport == "multi"
                             and all(isinstance(route, dict) and route.get("transport") == "usbcanfd"
                                     for route in routes))
@@ -1282,6 +1280,12 @@ def launch_simulation(context):
                 control_urdf = model_dir / "urdf" / f"{model}.urdf"
             if not control_urdf.is_file():
                 raise RuntimeError(f"host control URDF does not exist: {control_urdf}")
+            sim_col_enabled = (
+                "true"
+                if (model_dir / "urdf" / f"{model}.rl.urdf").is_file()
+                and (model_dir / "urdf" / f"{model}.srdf").is_file()
+                else "false"
+            )
             actions.append(IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(
                     hardware_share / "launch" / "host_trajectory.launch.py")),
@@ -1289,6 +1293,7 @@ def launch_simulation(context):
                     "motor_config_file": str(host_driver_config), "urdf_file": str(control_urdf),
                     "model": model, "start_controllers": "false",
                     "publish_joint_states": "false", "publish_robot_state": "false",
+                    "collision_enabled": sim_col_enabled,
                 }.items()))
         if start_web_host:
             actions.append(
@@ -1323,6 +1328,138 @@ def launch_simulation(context):
                         )
                     ),
                 ]
+            )
+    elif controller_mode == "virtual_mcu":
+        virtual_mcu_script = (
+            Path(get_package_prefix("robot_sim"))
+            / "lib"
+            / "robot_sim"
+            / "virtual_mcu_bridge.py"
+        )
+        if not (virtual_mcu_script.is_file() and os.access(virtual_mcu_script, os.X_OK)):
+            raise RuntimeError(
+                f"installed virtual_mcu_bridge.py not found or not executable: {virtual_mcu_script}"
+            )
+        virtual_mcu_params = runtime_dir / "virtual_mcu.yaml"
+        virtual_mcu_params.write_text(
+            yaml.safe_dump(
+                {
+                    "virtual_mcu_bridge": {
+                        "ros__parameters": {
+                            "sim_driver_file": str(motor_driver_path),
+                            "full_driver_file": str(full_driver_path) if full_driver_path.is_file() else "",
+                            "topology_file": str(topology_file),
+                            "joint_names": ",".join(plant_joint_order),
+                            "effort_topic": "/arm_effort_controller/commands",
+                            "joint_states_topic": "/robot_sim/plant_joint_states" if backend == "mujoco" else "/joint_states",
+                            "control_hz": float(simulation.get("timing", {}).get("control_hz", 100)),
+                            "state_hz": 50.0,
+                            "command_timeout_s": 0.5,
+                        }
+                    }
+                },
+                sort_keys=False,
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+        virtual_mcu = ExecuteProcess(
+            cmd=[
+                "python3",
+                "-u",
+                str(virtual_mcu_script),
+                "--ros-args",
+                "--params-file",
+                str(virtual_mcu_params),
+            ],
+            output="screen",
+            sigterm_timeout="5",
+        )
+        actions.extend(
+            [
+                virtual_mcu,
+                RegisterEventHandler(
+                    OnProcessExit(
+                        target_action=virtual_mcu,
+                        on_exit=[
+                            EmitEvent(event=Shutdown(reason="virtual_mcu_bridge exited"))
+                        ],
+                    )
+                ),
+            ]
+        )
+        neck_config_path = share / "models" / model / "config" / "neck.yaml"
+        if backend == "mujoco" and neck_config_path.is_file():
+            virtual_neck_script = (
+                Path(get_package_prefix("robot_sim"))
+                / "lib"
+                / "robot_sim"
+                / "virtual_neck_bridge.py"
+            )
+            if not (virtual_neck_script.is_file() and os.access(virtual_neck_script, os.X_OK)):
+                raise RuntimeError(
+                    f"installed virtual_neck_bridge.py not found or not executable: {virtual_neck_script}"
+                )
+            virtual_neck_params = runtime_dir / "virtual_neck.yaml"
+            virtual_neck_params.write_text(
+                yaml.safe_dump(
+                    {
+                        "virtual_neck_bridge": {
+                            "ros__parameters": {
+                                "neck_config_file": str(neck_config_path),
+                                "joint_states_topic": "/robot_sim/plant_joint_states",
+                                "neck_position_topic": "/robot_sim/neck_position_commands",
+                                "control_hz": float(simulation.get("timing", {}).get("control_hz", 100)),
+                                "state_hz": 50.0,
+                            }
+                        }
+                    },
+                    sort_keys=False,
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+            actions.append(
+                ExecuteProcess(
+                    cmd=[
+                        "python3",
+                        "-u",
+                        str(virtual_neck_script),
+                        "--ros-args",
+                        "--params-file",
+                        str(virtual_neck_params),
+                    ],
+                    output="screen",
+                    sigterm_timeout="5",
+                )
+            )
+        if _bool(LaunchConfiguration("start_host_control").perform(context)):
+            model_dir = share / "models" / model
+            host_driver_config = full_driver_path if full_driver_path.is_file() else driver_config
+            control_urdf = model_dir / "urdf" / f"{model}.urdf"
+            if not control_urdf.is_file():
+                raise RuntimeError(f"host control URDF does not exist: {control_urdf}")
+            sim_col_enabled = (
+                "true"
+                if (model_dir / "urdf" / f"{model}.rl.urdf").is_file()
+                and (model_dir / "urdf" / f"{model}.srdf").is_file()
+                else "false"
+            )
+            actions.append(
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(
+                        str(hardware_share / "launch" / "host_trajectory.launch.py")
+                    ),
+                    launch_arguments={
+                        "motor_config_file": str(host_driver_config),
+                        "urdf_file": str(control_urdf),
+                        "model": model,
+                        "start_controllers": "false",
+                        "publish_joint_states": "false",
+                        "publish_robot_state": "false",
+                        "collision_enabled": sim_col_enabled,
+                    }.items(),
+                )
             )
     else:
         motor_sim = Node(
@@ -1388,7 +1525,8 @@ def generate_launch_description() -> LaunchDescription:
                 default_value="external",
                 description=(
                     "external (external CAN controller), "
-                    "firmware (STM32 HIL over SocketCAN or SLCAN)"
+                    "firmware (STM32 HIL over SocketCAN or SLCAN), "
+                    "virtual_mcu (software-only virtual MCU over ROS 2 /motor/* + /neck/*)"
                 ),
             ),
             DeclareLaunchArgument(
@@ -1402,7 +1540,7 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "model",
-                default_value="full_body_robot",
+                default_value="robot2",
                 description="models/ 下含 simulation_topology.yaml 的模型目录",
             ),
             DeclareLaunchArgument(

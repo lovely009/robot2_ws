@@ -134,11 +134,11 @@ def audit_elf(elf: Path) -> int:
     expected_domains = {
         "dma_tx": "RAM_D2",
         "dma_rx": "RAM_D2",
-        "g_uart7_dma_tx": "RAM_D2",
+        "g_uart9_dma_tx": "RAM_D2",
         "g_ws2812_frame": "RAM_D3",
         # ITCM 关键热代码与 ISR
         "SPI3_IRQHandler": "ITCMRAM",
-        "UART7_IRQHandler": "ITCMRAM",
+        "UART9_IRQHandler": "ITCMRAM",
         "DMA1_Stream2_IRQHandler": "ITCMRAM",
         "FDCAN1_IT0_IRQHandler": "ITCMRAM",
         "xTaskIncrementTick": "ITCMRAM",
@@ -156,7 +156,7 @@ def audit_elf(elf: Path) -> int:
         "g_motor_control_instance": "DTCMRAM",
         "g_tx_schedulers": "DTCMRAM",
         "g_rx_rings": "DTCMRAM",
-        "g_huart7": "DTCMRAM",
+        "g_huart9": "DTCMRAM",
         "g_rx_ring": "DTCMRAM",
         "hspi_bmi088": "DTCMRAM",
         # RAM_D1 堆边界

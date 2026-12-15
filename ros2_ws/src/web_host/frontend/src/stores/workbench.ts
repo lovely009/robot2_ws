@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
+import type { MotionLibraryResponse } from "../api/bff";
 import { CONTROLLER_PORT_STORAGE_KEY } from "../core/format";
 
 export interface SerialPortOption {
@@ -25,6 +26,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const paramRevision = ref(0);
   const benchRevision = ref(0);
   const neckRevision = ref(0);
+  const motionLibrary = ref<MotionLibraryResponse | null>(null);
+  const motionLibraryRevision = ref(0);
 
   const serialPortTitle = computed(() => {
     const match = serialPorts.value.find((port) => port.path === selectedSerialPort.value);
@@ -54,6 +57,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     serialPortsSignature.value = state.signature;
   }
 
+  function setMotionLibrary(snapshot: MotionLibraryResponse | null) {
+    motionLibrary.value = snapshot;
+    motionLibraryRevision.value++;
+  }
+
   return {
     serialPorts,
     selectedSerialPort,
@@ -70,7 +78,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     paramRevision,
     benchRevision,
     neckRevision,
+    motionLibrary,
+    motionLibraryRevision,
     setSelectedSerialPort,
     setSerialPortState,
+    setMotionLibrary,
   };
 });

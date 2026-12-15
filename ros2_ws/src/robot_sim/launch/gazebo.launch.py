@@ -1,6 +1,6 @@
 """启动 Ignition Gazebo 仿真：空世界 + 生成模型 + gz_ros2_control 控制器。
 
-模型由 `model:=` 选择（`models/<模型名>/`），默认 `full_body_robot`。
+模型由 `model:=` 选择（`models/<模型名>/`），默认 `robot2`。
 控制方式（启动完成后；命令个数 = 该模型 `arm_effort_controller` 的关节数）：
 
   ros2 topic pub --once /arm_effort_controller/commands \\
@@ -136,7 +136,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument(
                 "model",
-                default_value="full_body_robot",
+                default_value="robot2",
                 description="models/ 下的模型目录名",
             ),
             DeclareLaunchArgument(

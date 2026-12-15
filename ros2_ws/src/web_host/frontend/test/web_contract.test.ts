@@ -13,7 +13,13 @@ afterEach(() => vi.unstubAllGlobals());
 
 it("默认模型为全身模型", async () => {
   const { MODEL } = await import("../src/core/store.ts");
-  expect(MODEL).toBe("full_body_robot");
+  expect(MODEL).toBe("robot2");
+});
+
+it("旧缓存模型名 full_body_with_neck 自动迁移到 robot2", async () => {
+  vi.stubGlobal("localStorage", { getItem: (k: string) => (k === "web_host.model" ? "full_body_with_neck" : null), setItem() {} });
+  const { MODEL } = await import("../src/core/store.ts");
+  expect(MODEL).toBe("robot2");
 });
 
 it("控制话题使用主机控制器入口和对应消息类型", async () => {

@@ -8,46 +8,62 @@ import pytest
 
 from web_host.bff.app import create_app
 from web_host.bff.ros_gateway import MockRosGateway
-from web_host.models import model_transmissions, simulation_model_joints
+from web_host.models import model_neck_config, model_transmissions, simulation_model_joints
 
 
-def test_model_transmissions_exposes_neck_servo_map(tmp_path: Path):
-    full_neck = model_transmissions('full_body_with_neck')
-    assert full_neck['neck_motor_ids'] == list(range(38, 46))
-    assert full_neck['neck_servo_map'] == {38 + i: i + 1 for i in range(8)}
+def test_model_transmissions_pure_can_and_independent_neck_config(tmp_path: Path):
+    full_can = model_transmissions('robot2')
+    assert 'neck_motor_ids' not in full_can
+    assert 'neck_servo_map' not in full_can
+    assert len(full_can['groups']) > 0
+    assert not any(g.get('name') == 'neck_rbf' for g in full_can['groups'])
 
-    full_body = model_transmissions('full_body_robot')
-    assert full_body['neck_motor_ids'] == []
-    assert full_body['neck_servo_map'] == {}
+    neck_cfg = model_neck_config('robot2')
+    assert neck_cfg['available'] is True
+    assert neck_cfg['joints'] == ['neck_yaw', 'neck_pitch', 'neck_roll']
+    assert neck_cfg['servo_ids'] == list(range(1, 9))
+    assert 'neck' in neck_cfg['coupled_limits']
 
-    sim_joints = simulation_model_joints('full_body_with_neck')
+    sim_joints = simulation_model_joints('robot2')
     assert isinstance(sim_joints, dict) and sim_joints
     assert sim_joints[1] == 'waist_yaw'
     assert all(isinstance(k, int) and k > 0 and isinstance(v, str) and v for k, v in sim_joints.items())
 
-    bad_cfg = tmp_path / 'models' / 'bad_neck' / 'config'
-    bad_cfg.mkdir(parents=True)
-    (bad_cfg / 'motor_driver.yaml').write_text(
-        'motor_hardware:\n'
-        '  transmissions_file: transmissions.yaml\n'
-        '  motors:\n'
-        '    m1:\n'
-        '      id: 38\n'
-        '      neck_servo_id: 9\n',
-        encoding='utf-8',
+    gw = MockRosGateway()
+    app = create_app(
+        ros_gateway=gw,
+        web_root=tmp_path / 'web',
+        motion_data_dir=tmp_path / 'data',
+        control_mode='bench',
     )
-    (bad_cfg / 'transmissions.yaml').write_text(
-        'transmissions:\n'
-        '  direct_m1:\n'
-        '    plugin: transmission_interface/SimpleTransmission\n'
-        '    actuators: [m1]\n'
-        '    joints: [neck_yaw]\n'
-        '    actuator_reduction: [1]\n'
-        '    joint_reduction: [1]\n',
-        encoding='utf-8',
-    )
-    with pytest.raises(ValueError, match='neck_servo_id'):
-        model_transmissions('bad_neck', tmp_path / 'models')
+    origin_headers = {'Origin': 'http://testserver'}
+    with TestClient(app) as client:
+        r_cfg = client.get('/api/neck/config?model=robot2')
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()['available'] is True
+        assert r_cfg.json()['joints'] == ['neck_yaw', 'neck_pitch', 'neck_roll']
+
+        # Joint target & stop require lease
+        assert client.post(
+            '/api/neck/joint-target',
+            json={'names': ['neck_yaw'], 'positions': [0.1]},
+            headers=origin_headers,
+        ).status_code == 403
+        assert client.post('/api/neck/stop', json={}, headers=origin_headers).status_code == 403
+
+        acq = client.post('/api/control/lease/acquire', json={'client_id': 'neck-ui'}).json()
+        owner_headers = {**origin_headers, 'X-Client-Id': 'neck-ui', 'X-Lease-Token': acq['token']}
+        r_jt = client.post(
+            '/api/neck/joint-target',
+            json={'names': ['neck_yaw', 'neck_pitch'], 'positions': [0.1, -0.05]},
+            headers=owner_headers,
+        )
+        assert r_jt.status_code == 200 and r_jt.json()['published'] is True
+        assert gw.publishes[-1].topic == '/neck/joint_target'
+
+        r_st = client.post('/api/neck/stop', json={}, headers=owner_headers)
+        assert r_st.status_code == 200 and r_st.json()['published'] is True
+        assert gw.publishes[-1].topic == '/neck/stop'
 
 
 def test_neck_state_endpoint_and_ws_channel(tmp_path: Path):
@@ -214,3 +230,10 @@ def test_neck_service_endpoint_lease_gating_and_forwarding(tmp_path: Path):
             'reg_address': 0,
             'reg_length': 0,
         }
+
+        # Raw-space 8-axis neck centering requires lease ownership and publishes /neck/center_raw
+        assert client.post('/api/neck/center-raw', json={}, headers=origin_headers).status_code == 403
+        r_center = client.post('/api/neck/center-raw', json={}, headers=owner_headers)
+        assert r_center.status_code == 200
+        assert r_center.json()['published'] is True
+        assert gw.publishes[-1].topic == '/neck/center_raw'

@@ -111,7 +111,7 @@ def test_import_is_saved_for_normal_workbench_reopen_and_retry(tmp_path):
     jobs = MotionJobs(**opts)
     try:
         result = import_capture(jobs, request)
-        assert result['matched_targets'] == 15 and result['joint_count'] == 37
+        assert result['matched_targets'] == 16 and result['joint_count'] == 40
         assert result['preview_only'] and result['frames'] == 3
         assert import_capture(jobs, request)['result_cached']
         original = (opts['actions_dir']/request['name']).read_bytes()
@@ -126,13 +126,13 @@ def test_import_is_saved_for_normal_workbench_reopen_and_retry(tmp_path):
 
     jobs = MotionJobs(**opts)
     try:
-        params = {'model': 'full_body_robot', 'retargeting': 'generic', 'up_axis': 'auto', 'scale': .01,
-                  'urdf_text': (models/'full_body_robot/urdf/full_body_robot.urdf').read_text()}
+        params = {'model': 'robot2', 'retargeting': 'generic', 'up_axis': 'auto', 'scale': .01,
+                  'urdf_text': (models/'robot2/urdf/robot2.urdf').read_text()}
         assert source_statuses(jobs, params) == [{'name': request['name'], 'saved': True}]
         job = jobs.create({**params, 'bvh_source': request['name']})
         assert job['result_cached'] and job['mapping_origin'] == 'saved'
         with np.load(BytesIO(jobs.result(job['id'], 'motion.npz')), allow_pickle=False) as motion:
-            assert motion['positions'].shape == (3, 37) and np.isfinite(motion['positions']).all()
+            assert motion['positions'].shape == (3, 40) and np.isfinite(motion['positions']).all()
             assert motion['frame_time'] == pytest.approx(1 / 60)
     finally:
         jobs.close()
@@ -194,8 +194,8 @@ def test_builtin_arm_template_and_unsupported_model_preserve_shared_jobs(tmp_pat
 
     models_root = tmp_path / 'models'
     models_root.mkdir()
-    (models_root / 'full_body_robot').symlink_to(
-        Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    (models_root / 'robot2').symlink_to(
+        Path(__file__).resolve().parents[2] / 'robot_description/models/robot2'
     )
     unsupported_urdf = models_root / 'unsupported_model/urdf/unsupported_model.urdf'
     unsupported_urdf.parent.mkdir(parents=True)
@@ -206,10 +206,10 @@ def test_builtin_arm_template_and_unsupported_model_preserve_shared_jobs(tmp_pat
     )
     jobs = MotionJobs(tmp_path/'library', tmp_path/'profiles', models_root, tmp_path/'results')
     try:
-        req = {'name': '全身.bvh', 'model': 'full_body_robot', 'capture': capture()}
+        req = {'name': '全身.bvh', 'model': 'robot2', 'capture': capture()}
         for _ in range(3):
             result = import_capture(jobs, req)
-            assert result['matched_targets'] == 15 and result['joint_count'] == 37
+            assert result['matched_targets'] == 16 and result['joint_count'] == 40
         previous_ids = tuple(jobs.jobs)
         with pytest.raises(ValueError, match='缺少已确认'):
             import_capture(jobs, {**req, 'model': 'unsupported_model'})

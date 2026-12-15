@@ -1,0 +1,14 @@
+# 申请或强制抢占单控租约（/control/lease/acquire）。
+string client_id
+string label
+string source              # "web" | "http" | "ros"（BFF 必须写死 web/http，不透传外部）
+bool force
+string pin
+float32 ttl_s              # <= 0 使用仲裁节点默认 TTL
+---
+bool ok
+string error_code          # "" | "invalid_pin" | "conflict" | "invalid_argument"
+string error_message
+LeaseState lease
+string token               # 仅返回给本次调用方，不广播
+bool preempted_previous

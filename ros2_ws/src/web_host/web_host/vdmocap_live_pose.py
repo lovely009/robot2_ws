@@ -108,8 +108,14 @@ class LivePose:
             job = checker.jobs[status['id']]
             path = job['directory'] / 'robot.urdf'
             simulation = job['simulation']
-            solver = GenericRetargeter(path, status['mapping'], job['clip'], up_axis=job['up_axis'],
-                                       match_directions=bool(simulation))
+            solver = GenericRetargeter(
+                path,
+                status['mapping'],
+                job['clip'],
+                up_axis=job['up_axis'],
+                match_directions=bool(simulation),
+                reference_pose=(simulation or {}).get('reference_pose'),
+            )
         finally:
             checker.close()
 

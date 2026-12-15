@@ -208,6 +208,26 @@ export async function installBffRouteMock(page: Page, opts: BffRouteMockOptions 
     if (path === "/api/motion/sources/status") {
       return route.fulfill({ json: { sources: [] } });
     }
+    if (path === "/api/motion/library") {
+      return route.fulfill({
+        json: { model: opts.robotModel ?? "", enabled: true, paused_reason: "", json_version: 0, items: [] },
+      });
+    }
+    if (path === "/api/motion/library/upload" && method === "POST") {
+      const body = route.request().postDataJSON() || {};
+      return route.fulfill({ json: { ok: true, action: { name: body.name || "uploaded.bvh" } } });
+    }
+    if (path === "/api/motion/library/retry" && method === "POST") {
+      return route.fulfill({
+        json: { model: opts.robotModel ?? "", enabled: true, paused_reason: "", json_version: 0, items: [] },
+      });
+    }
+    if (path.startsWith("/api/actions/") && method === "DELETE") {
+      const name = decodeURIComponent(path.slice("/api/actions/".length));
+      return route.fulfill({
+        json: { ok: true, name, kind: name.toLowerCase().endsWith(".json") ? "json" : "bvh" },
+      });
+    }
 
     if (path === "/api/control/lease") {
       return route.fulfill({ json: leaseState });

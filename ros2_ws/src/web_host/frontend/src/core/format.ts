@@ -21,6 +21,8 @@ export const TOPICS: Record<string, TopicSpec> = {
   // 关节侧实测构型；显示和控制都检查其新鲜度。
   jointStates: { name: '/joint_states', type: 'sensor_msgs/msg/JointState' },
   jointTarget: { name: '/control/joint_target', type: 'sensor_msgs/msg/JointState' },
+  neckJointTarget: { name: '/neck/joint_target', type: 'sensor_msgs/msg/JointState' },
+  neckStop: { name: '/neck/stop', type: 'std_msgs/msg/Empty' },
   simJointTarget: { name: '/robot_sim/joint_position_target', type: 'sensor_msgs/msg/JointState' },
   simPositionStatus: { name: '/robot_sim/position_status', type: 'std_msgs/msg/String' },
   robotTransmissionStatus: { name: '/robot_transmission/status', type: 'std_msgs/msg/String' },
@@ -72,9 +74,10 @@ export const TRAJ_STATE_TIMEOUT_PAD_MS = 3000;
 export const fmt = (v: any, d = 2): string => (v === null || v === undefined || !Number.isFinite(v))
   ? '--' : Number(v).toFixed(d);
 export const ageText = (ms: number | null | undefined): string => {
-  if (ms === null || ms === undefined) return '--';
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '--';
   if (ms === 0xFFFFFFFF) return '从未';
-  return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s';
+  const rounded = Math.max(0, Math.round(ms));
+  return rounded < 1000 ? `${rounded} ms` : `${(rounded / 1000).toFixed(1)} s`;
 };
 export function quatToEuler(x: number, y: number, z: number, w: number) {
   const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));

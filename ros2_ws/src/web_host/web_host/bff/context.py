@@ -6,14 +6,15 @@ import collections
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, HTTPException, Request
 
 from ..motion import MotionJobs
+from ..motion_autoparser import MotionAutoParser
 from ..vdmocap_live import LiveStream
 from .hub import ConnectionHub
-from .lease import ControlLeaseManager
+from .lease import RosLeaseProxy
 from .ros_gateway import RosGatewayProtocol
 from .schemas import ServiceCallResponse
 from .security import enforce_body_limit, enforce_same_origin
@@ -36,9 +37,10 @@ class BffContext:
     """Runtime dependencies and shared state for BFF routers."""
 
     gateway: RosGatewayProtocol
-    lease: ControlLeaseManager
+    lease: RosLeaseProxy
     hub: ConnectionHub
     motion_jobs: MotionJobs
+    motion_autoparser: MotionAutoParser
     live_stream: LiveStream
     control_mode: Literal['bench', 'readonly']
     robot_model: str
@@ -56,6 +58,35 @@ class BffContext:
             raise HTTPException(
                 status_code=403,
                 detail={'code': 'readonly_mode', 'error': '页面处于只读模式，禁止修改'},
+            )
+
+    def is_playback_active(self) -> bool:
+        if not self.gateway.is_playback_publisher_alive():
+            return False
+        snap, _cnt, _hz = self.gateway.latest_channel('telemetry:playback')
+        if snap is None or not isinstance(snap.payload, dict):
+            return False
+        phase = str(snap.payload.get('phase') or '')
+        return phase in ('aligning', 'playing', 'returning', 'canceling')
+
+    def is_finite_playback_for_owner(self, client_id: str) -> bool:
+        if not self.gateway.is_playback_publisher_alive():
+            return False
+        snap, _cnt, _hz = self.gateway.latest_channel('telemetry:playback')
+        if snap is None or not isinstance(snap.payload, dict):
+            return False
+        phase = str(snap.payload.get('phase') or '')
+        return (
+            phase in ('preflight', 'converting', 'aligning', 'playing', 'returning', 'canceling')
+            and not bool(snap.payload.get('loop', False))
+            and str(snap.payload.get('owner_id') or '') == client_id
+        )
+
+    def require_no_active_playback(self) -> None:
+        if self.is_playback_active():
+            raise HTTPException(
+                status_code=409,
+                detail={'error': '动作正在播放中，请先取消播放再发送点位/轨迹', 'code': 'playback_active'},
             )
 
     def require_bench_owner(self, client_id: str | None, token: str | None) -> None:
@@ -76,11 +107,23 @@ class BffContext:
         service_type: str,
         payload: dict[str, Any],
         timeout_s: float = 8.0,
+        *,
+        pre_send_guard: Callable[[], dict[str, Any] | None] | None = None,
     ) -> ServiceCallResponse:
         try:
-            res = await asyncio.to_thread(
-                self.gateway.call_service, service_name, service_type, payload, timeout_s,
-            )
+            if pre_send_guard is not None:
+                res = await asyncio.to_thread(
+                    self.gateway.call_service,
+                    service_name,
+                    service_type,
+                    payload,
+                    timeout_s,
+                    pre_send_guard=pre_send_guard,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    self.gateway.call_service, service_name, service_type, payload, timeout_s,
+                )
             return ServiceCallResponse(ok=True, service=service_name, result=res)
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail={'error': str(exc)}) from exc

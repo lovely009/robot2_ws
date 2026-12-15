@@ -25,22 +25,24 @@ def motor_joints_from_config(config_path) -> List[str]:
 
 
 def resolve_gravity_urdf(urdf_file: str, joints: Sequence[str]) -> str:
-    """HIL 使用辅助连杆 URDF 时，只要存在物理受控关节即优先解析同目录物理 URDF。"""
+    """HIL / standalone 使用辅助连杆 URDF 时，只要存在物理受控关节即优先解析同目录物理 URDF。"""
     path = Path(urdf_file).resolve()
-    if path.name.endswith('.hil.urdf'):
-        sibling = path.with_name(path.name.replace('.hil.urdf', '.urdf'))
-        if sibling.is_file():
-            joint_nodes = {
-                j.get('name'): j
-                for j in ET.parse(sibling).getroot().findall('joint')
-            }
-            if any(
-                (j := joint_nodes.get(name)) is not None
-                and j.get('type') in ('revolute', 'prismatic', 'continuous')
-                and j.find('mimic') is None
-                for name in joints
-            ):
-                return str(sibling.resolve())
+    for suffix in ('.hil.urdf', '.standalone.urdf'):
+        if path.name.endswith(suffix):
+            sibling = path.with_name(path.name.replace(suffix, '.urdf'))
+            if sibling.is_file():
+                joint_nodes = {
+                    j.get('name'): j
+                    for j in ET.parse(sibling).getroot().findall('joint')
+                }
+                if any(
+                    (j := joint_nodes.get(name)) is not None
+                    and j.get('type') in ('revolute', 'prismatic', 'continuous')
+                    and j.find('mimic') is None
+                    for name in joints
+                ):
+                    return str(sibling.resolve())
+            break
     return str(path)
 
 

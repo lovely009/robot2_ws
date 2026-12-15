@@ -16,7 +16,7 @@ def bridge_module(monkeypatch):
 
 def test_position_input_maps_names_and_clamps_to_existing_model_ranges(monkeypatch):
     module = bridge_module(monkeypatch)
-    path = Path(__file__).parents[2] / 'robot_description/models/full_body_robot/mujoco/full_body_robot.xml'
+    path = Path(__file__).parents[2] / 'robot_description/models/robot2/mujoco/robot2.xml'
     bridge = module.MujocoEffortBridge.__new__(module.MujocoEffortBridge)
     bridge.model = module.mujoco.MjModel.from_xml_path(str(path))
     bridge.data = module.mujoco.MjData(bridge.model)

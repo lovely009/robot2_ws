@@ -16,7 +16,7 @@ from motor_hardware_interface.motor_param_sync import (
 def _real_yaml():
     return (
         Path(__file__).resolve().parents[2]
-        / 'robot_description/models/full_body_robot/config/motor_params.yaml'
+        / 'robot_description/models/robot2/config/motor_params.yaml'
     )
 
 
@@ -49,12 +49,12 @@ def test_load_real_37_motor_params_yaml():
     assert resolved[1]['torque_limit'] == 45.0
     assert resolved[6]['template'] == 'cerb_r48_101'
     assert resolved[6]['torque_limit'] == 11.0
-    urdf = _real_yaml().parents[1] / 'urdf/full_body_robot.urdf'
+    urdf = _real_yaml().parents[1] / 'urdf/robot2.urdf'
     urdf_joints = {
         j.get('name') for j in ET.parse(urdf).getroot().findall('joint')
         if j.get('type') != 'fixed'
     }
-    assert {v['joint'] for v in resolved.values()} == urdf_joints
+    assert {v['joint'] for v in resolved.values()} == urdf_joints - {'neck_yaw', 'neck_pitch', 'neck_roll'}
 
 
 def test_overrides_and_zero_diff(tmp_path):

@@ -30,7 +30,7 @@ from .systemd_units import (
 
 
 _TRANSPORTS = {"vcan", "socketcan", "slcan", "multi"}
-_CONTROLLER_MODES = {"external", "firmware"}
+_CONTROLLER_MODES = {"external", "firmware", "virtual_mcu"}
 _BACKENDS = {"gazebo", "mujoco"}
 _INTERFACE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,15}$")
 
@@ -90,8 +90,7 @@ def enumerate_can_interfaces():
 def _model_parameters(request, backend):
     """模型级仿真参数：重力 / 生成高度 / 固定基座。
 
-    只透传给 Gazebo——MuJoCo 的世界参数在 MJCF 生成期固定（launch 侧同样拒绝），
-    给了就显式报错而不是静默忽略。键**缺省** = 用 launch 默认值，不进命令行。
+    同时支持 Gazebo 与 MuJoCo。键**缺省** = 用 launch 默认值，不进命令行。
     """
     params = {}
     for key in ("gravity", "fixed_base"):
@@ -107,11 +106,6 @@ def _model_parameters(request, backend):
         if not math.isfinite(value) or not -10.0 <= value <= 10.0:
             raise ValueError("spawn_z must be a finite number within [-10, 10]")
         params["spawn_z"] = float(value)
-    if params and backend == "mujoco":
-        raise ValueError(
-            "mujoco fixes gravity, spawn height and base welding in the MJCF at "
-            "build time; model parameters apply to the gazebo backend only"
-        )
     return params
 
 
@@ -154,17 +148,49 @@ class SimulationProcessManager:
         mode = request.get("controller_mode")
         model = request.get("model")
         backend = request.get("backend")
-        if not isinstance(transport, str) or transport not in _TRANSPORTS:
-            raise ValueError("transport must be vcan, socketcan, slcan or multi")
         if mode == "host":
             raise ValueError(
                 "controller_mode=host is retired; use firmware for MCU control "
                 "or external for a simulator without a host motor driver"
             )
         if not isinstance(mode, str) or mode not in _CONTROLLER_MODES:
-            raise ValueError("controller_mode must be external or firmware")
+            raise ValueError("controller_mode must be external, firmware or virtual_mcu")
         if not isinstance(backend, str) or backend not in _BACKENDS:
             raise ValueError("backend must be gazebo or mujoco")
+        if mode == "virtual_mcu":
+            if not isinstance(model, str) or model not in self._model_provider():
+                raise ValueError("model has no installed full-simulation topology")
+            if backend == "mujoco" and model not in self._mujoco_model_provider():
+                raise ValueError(
+                    f"model '{model}' has no MuJoCo model "
+                    f"(models/{model}/mujoco/{model}.xml); use backend gazebo"
+                )
+            model_params = _model_parameters(request, backend)
+            config = {
+                "backend": backend,
+                "transport": "vcan",
+                "controller_mode": mode,
+                "model": model,
+                **model_params,
+            }
+            launch_args = [
+                f"backend:={backend}",
+                "transport:=vcan",
+                "controller_mode:=virtual_mcu",
+                f"model:={model}",
+                "start_web_host:=false",
+                "start_micro_ros_agent:=false",
+                "start_fdcan_sim:=false",
+                "start_host_control:=false",
+            ]
+            for key, value in model_params.items():
+                if isinstance(value, bool):
+                    launch_args.append(f"{key}:={'true' if value else 'false'}")
+                else:
+                    launch_args.append(f"{key}:={value}")
+            return config, launch_args, "simulation.launch.py"
+        if not isinstance(transport, str) or transport not in _TRANSPORTS:
+            raise ValueError("transport must be vcan, socketcan, slcan or multi")
         if transport == "multi" and mode != "firmware":
             raise ValueError("multi-channel transport requires firmware mode")
         if mode == "firmware" and transport == "vcan":
@@ -178,14 +204,21 @@ class SimulationProcessManager:
             and model in self._mujoco_model_provider()
         )
         if standalone_mujoco:
+            model_params = _model_parameters(request, backend)
             config = {
                 "backend": backend,
                 "transport": transport,
                 "controller_mode": mode,
                 "model": model,
+                **model_params,
             }
-            _model_parameters(request, backend)
-            return config, [f"model:={model}"], "mujoco.launch.py"
+            launch_args = [f"model:={model}"]
+            for key, value in model_params.items():
+                if isinstance(value, bool):
+                    launch_args.append(f"{key}:={'true' if value else 'false'}")
+                else:
+                    launch_args.append(f"{key}:={value}")
+            return config, launch_args, "mujoco.launch.py"
 
         if not isinstance(model, str) or model not in self._model_provider():
             raise ValueError("model has no installed full-simulation topology")

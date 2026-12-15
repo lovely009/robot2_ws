@@ -288,7 +288,22 @@ void agent_gate_pop_service_actions(agent_control_gate_t *gate,
   if (out == NULL) {
     return;
   }
-  memset(out, 0, sizeof(*out));
+  // 仅清零控制标志字段（~24B），避免每 1ms 临界区内 memset 超过 5KB 的载荷槽。
+  memset(&out->events, 0, sizeof(out->events));
+  out->do_session_stop = false;
+  out->do_revoke_stop = false;
+  out->do_soft_stop = false;
+  out->action_flags = 0U;
+  out->disable_mask = 0U;
+  out->session_sync_authorized = false;
+  out->has_discarded_policy = false;
+  out->has_discarded_policy_on_disable = false;
+  out->has_policy = false;
+  out->policy_rejected = false;
+  out->policy_enables = false;
+  out->policy_set_kernel_auth = false;
+  out->has_command = false;
+  out->command_emit = false;
   if (gate == NULL || mailbox == NULL) {
     return;
   }

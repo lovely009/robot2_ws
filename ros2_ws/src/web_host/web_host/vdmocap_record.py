@@ -168,7 +168,7 @@ def submit(url, name, model, capture, *, pin=None, force=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('name', help='动作库中的 BVH 文件名')
-    parser.add_argument('--model', default='full_body_robot', help='工作台模型名')
+    parser.add_argument('--model', default='robot2', help='工作台模型名')
     parser.add_argument('--url', default='http://127.0.0.1:8080', help='工作台 HTTP 地址')
     parser.add_argument('--input', type=Path, help='提交已有的录制 JSON')
     parser.add_argument('--sdk-dir', type=Path, default=DEFAULT_SDK_DIR)

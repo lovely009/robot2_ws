@@ -3,10 +3,13 @@ import {computed, ref, watch} from 'vue';
 import {runtime, snapshot} from '../runtime';
 
 const busy = ref(false);
+const collisionBusy = ref(false);
 const motorBusy = ref(false);
 const error = ref('');
+const collisionError = ref('');
 const motorError = ref('');
 const state = computed(() => snapshot.value.gravity);
+const collisionState = computed(() => snapshot.value.collision);
 const motorEnable = computed(() => snapshot.value.motorEnable);
 const modeLabel = computed(() => state.value.mode === 'zero_gravity' ? (state.value.partial ? '局部零重力' : '零重力')
   : state.value.mode === 'return' ? '回正中'
@@ -26,9 +29,19 @@ const message = computed(() => busy.value ? '等待主机确认' : error.value
     : state.value.mode === 'feedforward' ? (partialHint.value ? `${partialHint.value} · 补偿中（叠加重力前馈）` : '补偿中（叠加重力前馈）')
     : state.value.enabled === true ? (partialHint.value ? `${partialHint.value} · 已开启 · 待命` : '已开启 · 待命')
     : state.value.blocked || (partialHint.value ? `${partialHint.value} · 已关闭` : '已关闭')));
+const collisionModeLabel = computed(() => collisionState.value.mode === 'active' ? '保护中'
+  : collisionState.value.mode === 'armed' ? '待命' : '');
+const collisionMessage = computed(() => collisionBusy.value ? '等待主机确认'
+  : collisionError.value
+  || (collisionState.value.mode === 'active'
+    ? 'L1 实时自碰撞排斥力场保护中（200Hz · 20mm 缓冲层；L2 规划与跟随校验 25mm 常开）'
+    : collisionState.value.mode === 'armed'
+      ? 'L1 实时自碰撞排斥力场已开启 · 待命（20mm 缓冲层，运动或零重力激活后生效；L2 规划与跟随校验 25mm 常开）'
+      : collisionState.value.blocked
+        || 'L1 实时自碰撞排斥力场已关闭（L2 规划与跟随自碰撞校验 25mm 仍保持开启）'));
 const motorTitle = computed(() => motorError.value || motorEnable.value.statusText || motorEnable.value.title);
 const context = computed(() => `${snapshot.value.firmwareConnectionKey}:${snapshot.value.model}`);
-watch(context, () => { error.value = ''; motorError.value = ''; });
+watch(context, () => { error.value = ''; collisionError.value = ''; motorError.value = ''; });
 
 async function change(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -41,6 +54,19 @@ async function change(event: Event) {
     if (context.value === startedIn) error.value = cause instanceof Error ? cause.message : String(cause);
   }
   finally { busy.value = false; }
+}
+
+async function onCollisionChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  const startedIn = context.value;
+  input.checked = collisionState.value.enabled === true;
+  collisionBusy.value = true; collisionError.value = '';
+  try { await runtime.setCollisionEnabled(enabled); }
+  catch (cause) {
+    if (context.value === startedIn) collisionError.value = cause instanceof Error ? cause.message : String(cause);
+  }
+  finally { collisionBusy.value = false; }
 }
 
 async function onMotorEnableChange(event: Event) {
@@ -81,8 +107,17 @@ function onReleaseHold() {
         :indeterminate.prop="motorEnable.indeterminate"
         :disabled="motorBusy || motorEnable.disabled"
         @change="onMotorEnableChange"
-      >整机使能
+      >{{ motorEnable.label }}
     </label>
+    <span
+      v-if="!motorEnable.hidden && (motorError || motorEnable.warn)"
+      id="motorEnableStatus"
+      class="gravity-status info-badge warn"
+      role="status"
+      tabindex="0"
+      :title="motorTitle"
+      :aria-label="motorTitle"
+    >!</span>
     <button
       v-if="motorEnable.showDisableButton"
       id="motorControlDisable"
@@ -99,6 +134,21 @@ function onReleaseHold() {
       </label>
       <span v-if="modeLabel" class="gravity-pill" :class="state.mode">{{ modeLabel }}</span>
       <span id="gravityStatus" class="gravity-status info-badge" :class="{ warn: Boolean(error || state.blocked), active: state.enabled === true }" role="status" tabindex="0" :title="message" :aria-label="message">!</span>
+    </div>
+    <div class="gravity-control collision-control" :aria-busy="collisionBusy">
+      <label title="200Hz 实时自碰撞排斥力场（L1，20mm 缓冲层）；L2 规划与跟随自碰撞校验（25mm 软推离）始终保持开启">
+        <input
+          id="collisionControlEnabled"
+          type="checkbox"
+          :checked="collisionState.enabled === true"
+          :indeterminate.prop="collisionState.enabled === null"
+          :disabled="collisionBusy || collisionState.enabled === null || (collisionState.enabled ? !collisionState.canDisable : Boolean(collisionState.blocked))"
+          aria-describedby="collisionStatus"
+          @change="onCollisionChange"
+        >碰撞检测
+      </label>
+      <span v-if="collisionModeLabel" class="gravity-pill" :class="collisionState.mode === 'active' ? 'collision_active' : 'waiting'">{{ collisionModeLabel }}</span>
+      <span id="collisionStatus" class="gravity-status info-badge" :class="{ warn: Boolean(collisionError || collisionState.blocked), active: collisionState.enabled === true }" role="status" tabindex="0" :title="collisionMessage" :aria-label="collisionMessage">!</span>
     </div>
     <button
       v-show="state.canReleaseHold"

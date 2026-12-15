@@ -16,6 +16,7 @@
 #include "time_utils.h"
 #include "can4_spi.h"
 #include "can_bsp.h"
+#include "mcp2518fd.h"
 #include "fdcan.h"
 #include "micro_ros_task.h"
 #include "motor_config_contract.hpp"
@@ -74,6 +75,7 @@ static StaticTask_t g_motor_rt_task_tcb;
 static TaskHandle_t g_task_handle = nullptr;
 static bool g_task_started = false;
 static std::atomic<uint32_t> g_rt_overrun_count{0U};
+static std::atomic<uint32_t> g_bridge_rejected_command{0U};
 static std::atomic<bool> g_supervisor_stop_latched{false};
 
 // 轻量 DWT 1kHz 实时环诊断（32B，位于 .dtcm_noinit，供 SWD/GDB 在运行期直读；不改 ROS 消息）。
@@ -220,6 +222,10 @@ void motor_rt_set_clock_valid(bool valid) {
   taskEXIT_CRITICAL();
 }
 
+void motor_rt_note_command_rejected(void) {
+  g_bridge_rejected_command.fetch_add(1U, std::memory_order_relaxed);
+}
+
 void motor_rt_copy_link_status(motor_rt_link_status_t *out) {
   if (out == nullptr) return;
   agent_gate_status_t st = {};
@@ -347,23 +353,24 @@ void motor_rt_copy_diagnostics(motor_rt_diagnostics_t *out) {
   }
   taskENTER_CRITICAL();
   motor_control_copy_diagnostics(g_motor_control, &out->kernel);
-  // 拒绝计数包含外层授权/会话拒绝与内层非法载荷，两者均未进入内核。
+  // 拒绝计数包含外层授权/会话/桥接时效拒绝与内层非法载荷，均未进入内核。
   out->mailbox_rejected_command = g_control_mailbox.command_rejected_count +
-      g_control_mailbox.command.invalid_snapshot_count;
+      g_control_mailbox.command.invalid_snapshot_count +
+      g_bridge_rejected_command.load(std::memory_order_relaxed);
   out->mailbox_rejected_policy = g_control_mailbox.policy_rejected_count +
       g_control_mailbox.policy.invalid_policy_count;
-  taskEXIT_CRITICAL();
-  // ring 溢出在 lib/board 侧，堆余量只有本任务能问（内核不感知堆）。
+  // CAN4 多字段诊断快照与每总线计数纳入同一临界区，防止高优先级 motor_rt 抢占撕裂。
   static_assert(MOTOR_CONTROL_MAX_BUSES == CAN_RX_BUS_COUNT,
       "总线数契约：内核与 fdcan 必须一致");
   for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     can_rx_ring_t *ring = can_bsp_rx_ring(bus);
     out->ring_drop[bus] = ring != nullptr ? can_rx_ring_overflow_count(ring) : 0U;
-  }
-  for (uint8_t bus = 0U; bus < MOTOR_CONTROL_MAX_BUSES; ++bus) {
     out->rx_hw_lost[bus] = can_bsp_rx_hw_lost(bus);
     out->tx_frame_count[bus] = can_bsp_tx_frame_count(bus);
+    out->bus_off_count[bus] = can_bsp_bus_off_count(bus);
   }
+  mcp2518fd_copy_diag(&out->can4);
+  taskEXIT_CRITICAL();
   out->heap_free = (uint32_t)xPortGetFreeHeapSize();
   out->rt_overrun_count = g_rt_overrun_count.load(std::memory_order_relaxed);
 }
@@ -493,7 +500,7 @@ static void route_kernel_tx(void) {
     const size_t bytes = batch[i].size <= CAN_TX_FRAME_BYTES
                              ? batch[i].size
                              : CAN_TX_FRAME_BYTES; // 拷贝上界防御
-    can_tx_frame_t frame = {};
+    can_tx_frame_t frame;
     frame.can_id = batch[i].can_id;
     frame.tx_slot = batch[i].tx_slot;
     frame.is_extended = batch[i].is_extended;
@@ -546,7 +553,7 @@ static void pump_tx_schedulers(void) {
       }
     }
     const uint32_t physical_budget =
-        bus == FIRMWARE_CAN4_INDEX ? 4U : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
+        bus == FIRMWARE_CAN4_INDEX ? MCP2518FD_TX_SLOTS : MOTOR_TX_ROUTER_PHYSICAL_BUDGET;
     (void)motor_tx_router_pump_budget(&g_tx_router, scheduler, bus,
         physical_budget, submit_routed_tx, nullptr);
   }
@@ -845,12 +852,14 @@ static void motor_rt_task_fn(void *pv_parameters) {
         supervisor_disable_sent_ms = wake_ms;
       }
     }
-    // 1ms 服务：有界 RX → 内核运行时服务 → SYNC → 待发帧路由。
-    can_bsp_poll_can4(wake_ms);
+    // 1ms 服务：按是否控制边界分配 CAN4 SPI 预算 → 有界 RX → 内核运行时服务 → SYNC → 待发帧路由。
+    const uint32_t ctrl_period = firmware_runtime_motor_command_period_ms();
+    const bool is_control_boundary =
+        (uint32_t)(wake_ms - last_control_ms) >= ctrl_period;
+    can_bsp_poll_can4_budget(wake_ms, is_control_boundary, ctrl_period);
     drain_rx_rings();
     const uint32_t now_ms = millis(); // 以完成 RX 后的实际时间判断授权到期
-    const uint32_t ctrl_period = firmware_runtime_motor_command_period_ms();
-    if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
+    if (is_control_boundary) {
       last_control_ms += ctrl_period;
       if ((uint32_t)(wake_ms - last_control_ms) >= ctrl_period) {
         last_control_ms = wake_ms;
@@ -868,6 +877,10 @@ static void motor_rt_task_fn(void *pv_parameters) {
     // Consume an already queued, fresh replacement at this same boundary
     // before judging the previous snapshot's absolute deadline. Ownership
     // revocation above still wins. No cached target or deadline is extended.
+    for (uint8_t bus = 0U; bus < CAN_TX_BUS_COUNT; ++bus) {
+      motor_control_note_tx_loss(g_motor_control, bus,
+          can_bsp_tx_loss_count(bus), now_ms);
+    }
     motor_control_service(g_motor_control, now_ms);
     sustain_discovery_sync(now_ms);
 

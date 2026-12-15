@@ -1,5 +1,5 @@
 profiles:
-- urdf_sha256: c96cb0641dfb6aaa79419552230142097689f3a4ab680a68a85007caa7c59292
+- urdf_sha256: 8d17fd523dbc8f1ecc8188fc01950cc4825ffd17ade6a4f037c6f2435456bce6
   source_root: Spine3
   source_to_robot: &id001
   - - 1
@@ -11,7 +11,7 @@ profiles:
   - - 0
     - 0
     - 1
-  targets: &id002
+  targets: &id003
     pelvis_pitch: Hips
     right_scapula_roll: RightShoulder
     right_shoulder_yaw: RightUpperArm
@@ -27,34 +27,10 @@ profiles:
     left_hip_yaw: LeftUpperLeg
     left_shank_yaw: LeftLowerLeg
     left_ankle_roll: LeftFoot
-  assembly: full_body_robot (full_body_robot.urdf / standing / mapping)
-- urdf_sha256: e157c5125636f32aaf088b241a0bce81d4d640fa3522f641d2d117941acd8ffc
+    neck_head_link: Head
+  assembly: robot2 (robot2.urdf / standing)
+- urdf_sha256: 36e2d395bd50db225862748ddb025f26ada5358faf4443093f043757d7712e80
   source_root: Spine3
   source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_robot (full_body_robot.standalone.urdf)
-- urdf_sha256: 82caede37c67ac1351be5043f2ef6ac4a0c57df0bc4ccf19b2381b500b587f4d
-  source_root: Spine3
-  source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_robot (full_body_robot.hil.urdf)
-- urdf_sha256: 373037129c1d517c08d5e3375c97a99f5d0759cbccf20403aef7329109818733
-  source_root: Spine3
-  source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_robot (full_body_robot.180deg.urdf)
-- urdf_sha256: cb91128840df7f6f0deb933c0da7f57e937ee9303d055fdc8d7dfb71055fd9cb
-  source_root: Spine3
-  source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_robot (full_body_robot.180deg.standalone.urdf)
-- urdf_sha256: 2984950d77a32cb2c92741e38f5cf1f8ea931dc16f7788e9814a3e0f42c64985
-  source_root: Spine3
-  source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_with_neck (full_body_with_neck.urdf / standing)
-- urdf_sha256: 0802725ed3b17035510a135e76319e36ded65297a65f3abb7ce649035943edca
-  source_root: Spine3
-  source_to_robot: *id001
-  targets: *id002
-  assembly: full_body_with_neck (full_body_with_neck.standalone.urdf)
+  targets: *id003
+  assembly: robot2 (robot2.standalone.urdf)

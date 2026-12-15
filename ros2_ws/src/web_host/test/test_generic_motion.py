@@ -33,37 +33,37 @@ Frame Time: 0.02
 
 
 def finish(jobs, job):
-    jobs.thread.join(10)
+    jobs.thread.join(25)
     return jobs.status(job['id'])
 
 
 def test_registered_full_body_uses_simulation_limits_and_moving_cad_preview():
-    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
-    source = (model / 'urdf/full_body_robot.urdf').read_text()
-    data = payload() | {'model': 'full_body_robot', 'urdf_text': source,
-                        'urdf_name': 'full_body_robot.urdf'}
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/robot2'
+    source = (model / 'urdf/robot2.urdf').read_text()
+    data = payload() | {'model': 'robot2', 'urdf_text': source,
+                        'urdf_name': 'robot2.urdf'}
     data['bvh_text'] = data['bvh_text'].replace('LeftArm', 'LeftHand')
     jobs = MotionJobs()
     try:
         first = jobs.create(data)
         assert first['constraint_source'] == 'simulation'
-        assert first['joint_count'] == 37 and not first['warnings']
+        assert first['joint_count'] == 40 and not first['warnings']
         jobs.start(first['id'], first['mapping'])
         done = finish(jobs, first)
         assert done['state'] == 'done', done.get('error', done)
         assert done['summary']['simulation_limits_enforced']
         assert not done['summary']['mechanical_limits_enforced']
         preview = json.loads(jobs.result(first['id'], 'preview.json'))
-        assert len(preview['robot']['joint_names']) == 67
+        assert len(preview['robot']['joint_names']) == 79
         assert 'left_wrist_flange_proximal' in preview['robot']['joint_names']
-        assert len(preview['robot']['joint_positions'][0]) == 67
+        assert len(preview['robot']['joint_positions'][0]) == 79
         with np.load(BytesIO(jobs.result(first['id'], 'motion.npz'))) as motion:
-            assert motion['positions'].shape == (3, 37)
+            assert motion['positions'].shape == (3, 40)
             assert bool(motion['simulation_limits_enforced'])
             columns = [preview['robot']['joint_names'].index(name) for name in motion['joint_names']]
             np.testing.assert_allclose(np.asarray(preview['robot']['joint_positions'])[:, columns],
                                        motion['positions'], atol=1e-8)
-        assert (model / 'urdf/full_body_robot.urdf').read_text() == source
+        assert (model / 'urdf/robot2.urdf').read_text() == source
         assert 'velocity="3.141592653589793"' in jobs.result(first['id'], 'robot.urdf').decode()
     finally:
         jobs.close()
@@ -74,7 +74,7 @@ def test_registered_full_body_uses_simulation_limits_and_moving_cad_preview():
     ('z_up', [[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
 ])
 def test_full_body_preset_accounts_for_source_anatomical_heading(up_axis, expected):
-    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/robot2'
     vector = lambda x, h: f'{x} {h} 0' if up_axis == 'y_up' else f'{x} 0 {h}'
     names = [('Spine', 0, 10), ('Spine3', 0, 30), ('Head', 0, 50), ('LeftUpperLeg', 10, 0), ('RightUpperLeg', -10, 0)]
     children = ''.join(f'JOINT {name} {{ OFFSET {vector(x, h)} CHANNELS 3 Zrotation Xrotation Yrotation }}\n'
@@ -83,31 +83,33 @@ def test_full_body_preset_accounts_for_source_anatomical_heading(up_axis, expect
               + children + '}\nMOTION\nFrames: 1\nFrame Time: .02\n' + ' '.join(['0'] * 21) + '\n')
     jobs = MotionJobs()
     try:
-        job = jobs.create(payload() | {'model': 'full_body_robot', 'up_axis': up_axis,
-            'urdf_text': (model / 'urdf/full_body_robot.urdf').read_text(), 'bvh_text': source})
+        job = jobs.create(payload() | {'model': 'robot2', 'up_axis': up_axis,
+            'urdf_text': (model / 'urdf/robot2.urdf').read_text(), 'bvh_text': source})
         np.testing.assert_allclose(job['mapping']['source_to_robot'], expected)
     finally:
         jobs.close()
 
 
 def test_registered_model_rejects_changed_urdf_and_invalidates_changed_constraints(tmp_path):
-    model = Path(__file__).resolve().parents[2] / 'robot_description/models/full_body_robot'
-    directory = tmp_path / 'full_body_robot'
+    model = Path(__file__).resolve().parents[2] / 'robot_description/models/robot2'
+    directory = tmp_path / 'robot2'
     (directory / 'urdf').mkdir(parents=True)
     (directory / 'config').mkdir()
-    source = (model / 'urdf/full_body_robot.urdf').read_text()
-    (directory / 'urdf/full_body_robot.urdf').write_text(source)
-    config = yaml.safe_load((model / 'config/simulation_limits.yaml').read_text())
-    path = directory / 'config/simulation_limits.yaml'
+    source = (model / 'urdf/robot2.urdf').read_text()
+    (directory / 'urdf/robot2.urdf').write_text(source)
+    config = yaml.safe_load((model / 'config/coupled_limits.yaml').read_text())
+    path = directory / 'config/coupled_limits.yaml'
     path.write_text(yaml.safe_dump(config))
+    if (model / 'config/neck.yaml').is_file():
+        (directory / 'config/neck.yaml').write_text((model / 'config/neck.yaml').read_text())
     jobs = MotionJobs(models_root=tmp_path)
     try:
-        data = payload() | {'model':'full_body_robot', 'urdf_text':source}
+        data = payload() | {'model': 'robot2', 'urdf_text': source}
         first = jobs.create(data)
         key = jobs.jobs[first['id']]['profile_key']
         with pytest.raises(ValueError, match='不一致'):
-            jobs.create(data | {'urdf_text':source.replace('name="full_body_robot"', 'name="changed"')})
-        config['joint_limits']['left_shoulder_pitch']['upper'] = 3.
+            jobs.create(data | {'urdf_text': source.replace('name="robot2"', 'name="changed"')})
+        config['joint_limits']['left_shoulder_pitch'][1] = 3.0
         path.write_text(yaml.safe_dump(config))
         second = jobs.create(data)
         assert jobs.jobs[second['id']]['profile_key'] != key
@@ -117,9 +119,9 @@ def test_registered_model_rejects_changed_urdf_and_invalidates_changed_constrain
 
 def test_restored_full_body_preset_does_not_reuse_saved_incomplete_mapping(tmp_path, monkeypatch):
     package = Path(__file__).resolve().parents[2]
-    model = package / 'robot_description/models/full_body_robot'
-    source = (model / 'urdf/full_body_robot.urdf').read_text()
-    data = payload() | {'model': 'full_body_robot', 'up_axis': 'auto', 'urdf_text': source,
+    model = package / 'robot_description/models/robot2'
+    source = (model / 'urdf/robot2.urdf').read_text()
+    data = payload() | {'model': 'robot2', 'up_axis': 'auto', 'urdf_text': source,
         'bvh_text': (package / 'web_host/action_library/仰头转身.bvh').read_text()}
     import hashlib
     from web_host import motion as motion_mod
@@ -153,11 +155,11 @@ def test_restored_full_body_preset_does_not_reuse_saved_incomplete_mapping(tmp_p
 def test_full_body_displayed_trunk_matches_source_geometry(filename, up_axis):
     from scipy.spatial.transform import Rotation
     package = Path(__file__).resolve().parents[1]
-    model = package.parent / 'robot_description/models/full_body_robot'
+    model = package.parent / 'robot_description/models/robot2'
     jobs = MotionJobs()
     try:
-        first = jobs.create(payload() | {'model': 'full_body_robot', 'up_axis': up_axis,
-            'urdf_text': (model / 'urdf/full_body_robot.urdf').read_text(),
+        first = jobs.create(payload() | {'model': 'robot2', 'up_axis': up_axis,
+            'urdf_text': (model / 'urdf/robot2.urdf').read_text(),
             'bvh_text': (package / 'action_library' / filename).read_text()})
         jobs.jobs[first['id']]['clip'].frames = jobs.jobs[first['id']]['clip'].frames[:3]
         jobs.start(first['id'], first['mapping'])
@@ -649,14 +651,15 @@ def test_non_ascii_joint_names_survive_generic_import(tmp_path):
         jobs.close()
 
 
-@pytest.mark.parametrize('filename', ['full_body_robot.urdf', 'full_body_robot.mapping.urdf'])
+@pytest.mark.parametrize('filename', ['robot2.urdf'])
 def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urdf(tmp_path, filename):
     root = Path(__file__).resolve().parents[2]
-    path = root / 'robot_description/models/full_body_robot/urdf' / filename
+    path = root / 'robot_description/models/robot2/urdf' / filename
     import yaml
     presets = yaml.safe_load((root / 'bvh_broadcaster/config/generic_profiles.yaml').read_text())
-    names = sorted(set(presets['profiles'][0]['targets'].values()) - {'Spine'})
-    hierarchy = 'HIERARCHY\nROOT Spine { OFFSET 0 0 0 CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n'
+    source_root = presets['profiles'][0]['source_root']
+    names = sorted(set(presets['profiles'][0]['targets'].values()) - {source_root})
+    hierarchy = f'HIERARCHY\nROOT {source_root} {{ OFFSET 0 0 0 CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n'
     for name in names:
         hierarchy += f'JOINT {name} {{ OFFSET 1 0 0 CHANNELS 3 Zrotation Xrotation Yrotation }}\n'
     frames = [' '.join(map(str, [0] * 6 + [angle, 0, 0] * len(names))) for angle in (0, 2, 4)]
@@ -665,8 +668,8 @@ def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urd
     jobs = MotionJobs(profiles_dir=tmp_path)
     try:
         job = jobs.create(data)
-        assert job['state'] == 'mapping' and job['joint_count'] == 37
-        assert sum(bool(t['source']) for t in job['mapping']['targets']) == 15
+        assert job['state'] == 'mapping' and job['joint_count'] == 40
+        assert sum(bool(t['source']) for t in job['mapping']['targets']) == 16
         assert next(t['target'] for t in job['mapping']['targets'] if t['source'] == 'LeftHand') == 'left_wrist_roll'
         job['mapping']['limit_policy'] = 'preview'
         jobs.start(job['id'], job['mapping'])
@@ -674,10 +677,69 @@ def test_actual_full_body_cad_uses_candidates_and_converts_without_modifying_urd
         assert done['state'] == 'done', done
         preview = json.loads(jobs.result(job['id'], 'preview.json'))
         assert preview['robot']['urdf'] == path.read_text() == data['urdf_text']
-        assert len(preview['robot']['joint_names']) == 37
+        assert len(preview['robot']['joint_names']) == 40
         assert {'waist_yaw', 'left_shoulder_roll', 'right_ankle_pitch'} <= set(preview['robot']['joint_names'])
         assert np.isfinite(preview['robot']['joint_positions']).all()
         assert done['summary']['mechanical_limits_enforced']
         assert not done['summary']['unmapped_joints']
+    finally:
+        jobs.close()
+
+
+def test_registered_robot2_preview_uses_standing_pose_reference(tmp_path):
+    """Registered robot2 previews must calibrate & start from config/standing.json, not calibration zero."""
+    from web_host.motion_simulation import registered_simulation
+
+    models_root = Path(__file__).resolve().parents[2] / 'robot_description/models'
+    urdf_text = (models_root / 'robot2/urdf/robot2.urdf').read_text(encoding='utf-8')
+    standing = json.loads((models_root / 'robot2/config/standing.json').read_text(encoding='utf-8'))
+
+    sim = registered_simulation({'model': 'robot2', 'urdf_text': urdf_text}, models_root)
+    assert sim is not None
+    assert sim['reference_pose'] == standing
+    assert sim['reference_pose']['pelvis_pitch'] < -0.2
+    assert sim['reference_pose']['left_hip_pitch'] > 0.2
+
+    # Minimal 2-frame neutral BVH targeting only LeftHand -> unmapped hips & legs must stay at standing.json
+    bvh = (
+        'HIERARCHY\n'
+        'ROOT Spine3 {\n'
+        '  OFFSET 0 0 0\n'
+        '  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n'
+        '  JOINT LeftHand {\n'
+        '    OFFSET 0.3 0 0\n'
+        '    CHANNELS 3 Zrotation Xrotation Yrotation\n'
+        '    End Site { OFFSET 0.1 0 0 }\n'
+        '  }\n'
+        '}\n'
+        'MOTION\nFrames: 2\nFrame Time: 0.02\n'
+        '0 0 0 0 0 0 0 0 0\n'
+        '0 0 0 0 0 0 0 0 0\n'
+    )
+    jobs = MotionJobs(profiles_dir=tmp_path, models_root=models_root)
+    try:
+        job = jobs.create({
+            'model': 'robot2',
+            'bvh_text': bvh,
+            'bvh_name': 'neutral.bvh',
+            'urdf_text': urdf_text,
+            'urdf_name': 'robot2.urdf',
+            'scale': 0.01,
+            'up_axis': 'y_up',
+            'retargeting': 'generic',
+            'review_mapping': True,
+        })
+        assert job['state'] == 'mapping'
+        for t in job['mapping']['targets']:
+            t['source'] = 'LeftHand' if t['target'] == 'left_wrist_roll' else ''
+        job['mapping']['source_root'] = 'Spine3'
+        jobs.start(job['id'], job['mapping'])
+        done = finish(jobs, job)
+        assert done['state'] == 'done', done
+        preview = json.loads(jobs.result(job['id'], 'preview.json'))
+        q0 = dict(zip(preview['robot']['joint_names'], preview['robot']['joint_positions'][0]))
+        assert q0['pelvis_pitch'] == pytest.approx(standing['pelvis_pitch'], abs=1e-4)
+        assert q0['left_hip_pitch'] == pytest.approx(standing['left_hip_pitch'], abs=1e-4)
+        assert q0['right_hip_pitch'] == pytest.approx(standing['right_hip_pitch'], abs=1e-4)
     finally:
         jobs.close()

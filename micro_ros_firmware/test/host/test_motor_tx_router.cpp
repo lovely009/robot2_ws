@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "mcp2518fd.h"
 #include "motor_tx_router.h"
 
 struct submit_capture_t {
@@ -422,6 +423,7 @@ int main() {
   test_p1_batch_does_not_cross_an_unbatchable_frame();
   test_unbatchable_p1_never_exceeds_hardware_fifo_budget(0U, MOTOR_TX_ROUTER_PHYSICAL_BUDGET);
   test_unbatchable_p1_never_exceeds_hardware_fifo_budget(FIRMWARE_CAN4_INDEX, 4U);
+  test_unbatchable_p1_never_exceeds_hardware_fifo_budget(FIRMWARE_CAN4_INDEX, MCP2518FD_TX_SLOTS);
   test_p2_rejection_requeues_in_fifo_order();
   test_p1_lookahead_starts_from_scheduler_cursor();
   test_p1_hardware_reject_requeues_and_rewinds_cursor();

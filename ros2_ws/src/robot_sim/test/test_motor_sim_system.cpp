@@ -17,7 +17,7 @@ namespace {
 
 std::string full_body_config() {
   return std::string(ROBOT_DESCRIPTION_MODELS_DIR) +
-         "/full_body_robot/config/motor_driver.hil.yaml";
+         "/robot2/config/motor_driver.simulation.yaml";
 }
 
 }  // namespace

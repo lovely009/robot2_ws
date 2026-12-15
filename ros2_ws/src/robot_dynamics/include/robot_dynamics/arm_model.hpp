@@ -69,6 +69,8 @@ public:
   const Eigen::VectorXd & compute_gravity_torque_rt() const noexcept;
   int joint_v_index(std::size_t index) const noexcept;
   double joint_effort_limit(std::size_t index) const noexcept;
+  const pinocchio::Model & pinocchio_model() const noexcept { return model_; }
+  const Eigen::VectorXd & current_q() const noexcept { return q_; }
 
 private:
   std::vector<std::string> apply_input(const std::vector<std::string> & names,

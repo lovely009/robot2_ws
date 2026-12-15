@@ -76,15 +76,37 @@ def _bridge_environment() -> dict:
     return environment
 
 
+def _resolve_mjcf_for_base(model_path: Path, fixed_base: bool) -> Path:
+    """When fixed_base is False, switch <name>.xml to sibling <name>.floating.xml."""
+    if fixed_base or model_path.name.endswith(".floating.xml"):
+        return model_path
+    floating_path = model_path.with_name(f"{model_path.stem}.floating.xml")
+    if not floating_path.is_file():
+        raise RuntimeError(
+            f"浮动基座模式需要 {floating_path.name}，但未找到：{floating_path}"
+        )
+    return floating_path
+
+
 def _launch_setup(context):
     """把启动参数写成临时 params 文件交给桥节点（避免在命令行里拼长参数串）。"""
     model = LaunchConfiguration("model").perform(context)
-    model_path = Path(LaunchConfiguration("mujoco_model").perform(context))
+    fixed_base = LaunchConfiguration("fixed_base").perform(context).lower() in TRUTHY
+    gravity = LaunchConfiguration("gravity").perform(context).lower() in TRUTHY
+    spawn_z = float(LaunchConfiguration("spawn_z").perform(context))
+    model_path = _resolve_mjcf_for_base(
+        Path(LaunchConfiguration("mujoco_model").perform(context)), fixed_base
+    )
     model_dir = Path(get_package_share_directory("robot_description")) / "models" / model
     variant = "standalone"
-    if model in ("full_body_robot", "full_body_with_neck") and model_path.resolve() in {
+    if model == "robot2" and model_path.resolve() in {
         (model_dir / "mujoco" / filename).resolve()
-        for filename in (f"{model}.xml", f"{model}.torque.xml", f"{model}.180deg.xml")
+        for filename in (
+            f"{model}.xml",
+            f"{model}.torque.xml",
+            f"{model}.floating.xml",
+            f"{model}.torque.floating.xml",
+        )
     }:
         variant = "standing"
     urdf = (model_dir / "urdf" / f"{model}.{variant}.urdf").read_text()
@@ -109,6 +131,8 @@ def _launch_setup(context):
                     LaunchConfiguration("sim_speed_factor").perform(context)
                 ),
                 "headless": LaunchConfiguration("headless").perform(context).lower() in TRUTHY,
+                "gravity": gravity,
+                "spawn_z": spawn_z,
                 "position_input": LaunchConfiguration('position_input').perform(context).lower() in TRUTHY,
                 "registered_input_topic": "/robot_sim/registered_input_joints",
                 "registry_timeout_s": 0.5,
@@ -146,7 +170,7 @@ def generate_launch_description():
     model = LaunchConfiguration("model")
     return LaunchDescription(
         [
-            DeclareLaunchArgument("model", default_value="full_body_robot",
+            DeclareLaunchArgument("model", default_value="robot2",
                                   description="models/ 下的模型目录名"),
             DeclareLaunchArgument(
                 "mujoco_model",
@@ -163,6 +187,12 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("headless", default_value="false",
                                   description="true = 不开 MuJoCo viewer 窗口"),
+            DeclareLaunchArgument("gravity", default_value="true",
+                                  description="false = 运行期将 MuJoCo 重力清零"),
+            DeclareLaunchArgument("fixed_base", default_value="true",
+                                  description="false = 加载浮动基座 MJCF（<模型>.floating.xml）"),
+            DeclareLaunchArgument("spawn_z", default_value="0.0",
+                                  description="模型根节点生成高度偏移（m）"),
             DeclareLaunchArgument('position_input', default_value='false',
                                   description='接收外部位置数组驱动现有位置执行器（HIL）'),
             DeclareLaunchArgument(

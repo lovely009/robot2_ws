@@ -17,11 +17,12 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from ..actions import bvh_directory
 from ..motion import MotionJobs
+from ..motion_autoparser import MotionAutoParser
 from ..vdmocap_live import LiveStream
 from ..vdmocap_record import DEFAULT_SDK_DIR
 from .context import BffContext
 from .hub import ConnectionHub, dumps_strict
-from .lease import ControlLeaseManager
+from .lease import RosLeaseProxy
 from .ros_gateway import MockRosGateway, RosGatewayProtocol, RosGatewayThread
 from .routers import (
     bench_router,
@@ -29,6 +30,7 @@ from .routers import (
     control_router,
     health_router,
     motion_router,
+    playback_router,
     ws_router,
 )
 from .schemas import LeaseState
@@ -41,12 +43,14 @@ _STATE_CHANNELS = (
     'telemetry:transmission',
     'telemetry:bench',
     'telemetry:sim_position',
+    'telemetry:playback',
     'telemetry:joints',
     'telemetry:imu',
     'telemetry:imu_temp',
     'telemetry:motor_motion',
     'telemetry:motor_state',
     'telemetry:neck_state',
+    'telemetry:neck_status',
 )
 
 __all__ = ['ConnectionHub', 'MockRosGateway', 'create_app']
@@ -73,12 +77,14 @@ def create_app(
     model_url_prefix: str = '/robot_sim',
     motion_data_dir: str | Path | None = None,
     motion_jobs: MotionJobs | None = None,
+    motion_autoparser: MotionAutoParser | None = None,
+    enable_motion_autoparser: bool | None = None,
     vdmocap_sdk_dir: str | Path | None = None,
     vdmocap_ip: str = '192.168.1.9',
     vdmocap_port: int = 7000,
     control_mode: Literal['bench', 'readonly'] = 'bench',
     robot_model: str = '',
-    lease_ttl_s: float = 10.0,
+    lease_ttl_s: float | None = None,
     pin: str | None = None,
     broadcast_hz: float = 30.0,
 ) -> FastAPI:
@@ -109,6 +115,7 @@ def create_app(
         motion_jobs = MotionJobs(
             actions_dir=bvh_directory(str(resolved_web_root)),
             profiles_dir=data_root / 'motion_mappings',
+            templates_dir=data_root / 'motion_templates',
             models_root=models_root,
             cache_dir=data_root / 'motion_results',
         )
@@ -119,6 +126,8 @@ def create_app(
     )
 
     gateway: RosGatewayProtocol = ros_gateway if ros_gateway is not None else RosGatewayThread()
+    if isinstance(gateway, MockRosGateway):
+        gateway.configure_mock_arbiter(ttl_s=10.0 if lease_ttl_s is None else lease_ttl_s, pin=pin)
     hub = ConnectionHub()
     started_mono = time.monotonic()
     metrics: dict[str, float] = {'event_loop_lag_ms': 0.0}
@@ -128,19 +137,63 @@ def create_app(
         payload = json.dumps({'op': 'lease:state', 'lease': state.model_dump()})
         hub.schedule_broadcast('lease:state', payload)
 
-    lease = ControlLeaseManager(
+    lease = RosLeaseProxy(
+        gateway,
         ttl_s=lease_ttl_s,
         pin=pin,
-        on_active_count_changed=lambda count: gateway.publish_client_count(count),
-        on_stop_requested=lambda _reason: gateway.publish_stop(),
         on_state_changed=_on_lease_state_changed,
     )
+    gateway.set_lease_state_callback(lease.on_remote_state)
+
+    owns_autoparser = motion_autoparser is None
+    autoparser_enabled = (
+        (control_mode == 'bench')
+        if enable_motion_autoparser is None
+        else (bool(enable_motion_autoparser) and control_mode == 'bench')
+    )
+    ctx_holder: list[BffContext] = []
+
+    def _autoparser_busy_reason() -> str:
+        if ctx_holder and ctx_holder[0].is_playback_active():
+            return 'playback_active'
+        if live_stream.is_active():
+            return 'live_stream'
+        has_running = getattr(motion_jobs, 'has_running_job', None)
+        if callable(has_running) and has_running():
+            return 'manual_job'
+        return ''
+
+    def _on_motion_library_changed(snap: dict) -> None:
+        frame = dumps_strict({
+            'channel': 'motion:library',
+            'server_ts_ms': int(time.time() * 1000),
+            'data': snap,
+        })
+        hub.schedule_broadcast('motion:library', frame)
+
+    if motion_autoparser is None:
+        jobs_cache = getattr(motion_jobs, 'cache', None)
+        has_full_jobs = hasattr(motion_jobs, 'actions_dir')
+        motion_autoparser = MotionAutoParser(
+            actions_dir=getattr(motion_jobs, 'actions_dir', bvh_directory(str(resolved_web_root))),
+            profiles_dir=getattr(motion_jobs, 'profiles_dir', data_root / 'motion_mappings'),
+            templates_dir=getattr(motion_jobs, 'templates_dir', data_root / 'motion_templates'),
+            models_root=getattr(motion_jobs, 'models_root', models_root),
+            cache_dir=jobs_cache.directory if jobs_cache is not None else (data_root / 'motion_results'),
+            enabled=autoparser_enabled and (owns_motion_jobs or has_full_jobs),
+            get_target_model=lambda: robot_model,
+            is_busy=_autoparser_busy_reason,
+            on_change=_on_motion_library_changed,
+        )
+    if owns_motion_jobs and getattr(motion_jobs, 'on_job_done', None) is None:
+        motion_jobs.on_job_done = lambda _st: motion_autoparser.notify_library_changed()
 
     ctx = BffContext(
         gateway=gateway,
         lease=lease,
         hub=hub,
         motion_jobs=motion_jobs,
+        motion_autoparser=motion_autoparser,
         live_stream=live_stream,
         control_mode=control_mode,
         robot_model=robot_model,
@@ -153,11 +206,13 @@ def create_app(
         metrics=metrics,
         tx_times=tx_times,
     )
+    ctx_holder.append(ctx)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         hub.bind_loop(asyncio.get_running_loop())
         gateway.start()
+        motion_autoparser.start()
 
         async def _watchdog() -> None:
             interval = 0.1
@@ -242,6 +297,8 @@ def create_app(
             telemetry_task.cancel()
             await asyncio.gather(watchdog_task, telemetry_task, return_exceptions=True)
             await hub.close_all()
+            if owns_autoparser:
+                await asyncio.to_thread(motion_autoparser.close)
             await asyncio.to_thread(live_stream.close)
             if owns_motion_jobs:
                 await asyncio.to_thread(motion_jobs.close)
@@ -254,6 +311,10 @@ def create_app(
         if shutdown_started:
             return
         shutdown_started = True
+        try:
+            motion_autoparser.close()
+        except Exception:
+            pass
         try:
             live_stream.request_stop()
         except Exception:
@@ -291,6 +352,7 @@ def create_app(
     app.include_router(bench_router)
     app.include_router(catalog_router)
     app.include_router(motion_router)
+    app.include_router(playback_router)
     app.include_router(ws_router)
 
     # --- Static Files & Model Assets (keep last) ---

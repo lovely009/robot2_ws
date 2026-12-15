@@ -183,50 +183,81 @@ it("读取动作期间换连接，旧播放不得在新会话下发控制", asyn
   ros.disconnect();
 });
 
-it("轨迹取消等待期间换连接，旧播放不得在新会话下发轨迹", async () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("fetch", async () => ({ ok: true, json: async () => action }));
+it("播放意图走 /api/playback/start，取消走 /api/playback/cancel，并消费 telemetry:playback", async () => {
+  const requests: { url: string; body: any }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    requests.push({ url, body });
+    if (url === "/api/playback/start") {
+      return {
+        ok: true,
+        status: 202,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({
+          accepted: true,
+          run_id: "run-42",
+          status: {
+            run_id: "run-42",
+            phase: "playing",
+            kind: "action",
+            action_name: "raw.json",
+            source: "web",
+            owner_id: "web-1",
+            speed: 1,
+            loop: false,
+            detail: "JTC 播放中",
+          },
+        }),
+      };
+    }
+    if (url === "/api/playback/cancel") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ accepted: true, run_id: "run-42", error_code: "", error_message: "" }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({}),
+    };
+  });
   const ros = await import("../src/core/ros.ts");
-  const { store, MODEL } = await import("../src/core/store.ts");
-  const { playAction } = await import("../src/core/playback.ts");
-  store.modelTransmissions = {
-    model: MODEL,
-    driver_file: '',
-    groups: [{
-      name: 'direct_m1',
-      motors: [{ name: 'm1', id: 1 }],
-      joints: ['joint_link1'],
-      direct_mapping: true,
-    }],
-    error: '',
-    direct_mapping: { 1: 'joint_link1' },
-  };
+  const actions = await import("../src/core/playback.ts");
   ros.connect();
-  harness.Socket.instances[0]!.emitHello('bench');
-  store.transmissionStatus={last:Date.now(),data:{model:MODEL,joint_names:['joint_link1'],trajectory_enabled:true}};
-  store.commandStatus={last:Date.now(),data:{model:MODEL,joint_names:['joint_link1'],
-    output_topic:'/motor/command',
-    feedback_fresh:true,controllers_ready:true,active_controllers:[],trajectory_output_topic:'/host_control/trajectory_controller/follow_joint_trajectory'}};
-  store.motors.set(1, {
-    status: { online: true, lifecycle: 4 },
-    motion: { position: 0.15 },
-  });
-  store.controlStates={seen:true,valid:true,at:Date.now(),sourceTimeNs:9000000000,session:42,byId:new Map([[1,{motor_id:1,online:true,control_lifecycle:3,policy_enabled:true,state_age_ms:0,unified_fault_code:0,policy_generation:1}]])};
-  const pending = playAction("old.json", {
+  const sock = harness.Socket.instances[0]!;
+  sock.emitHello("bench");
+
+  await actions.playAction("raw.json", { loop: false, returnToZero: true, speed: 1.5 });
+  expect(requests.some((r) => r.url === "/api/playback/start" && r.body.action_name === "raw.json" && r.body.speed === 1.5)).toBe(true);
+  expect(actions.playbackSnapshot().phase).toBe("running");
+  expect(actions.playbackSnapshot().runId).toBe("run-42");
+
+  // External telemetry:playback updates snapshot reactively (including ROS/HTTP source)
+  sock.emitTelemetry("telemetry:playback", {
+    run_id: "ext-99",
+    phase: "playing",
+    kind: "action",
+    action_name: "打招呼.bvh",
+    source: "ros",
+    owner_id: "ros:action_player",
+    speed: 1,
     loop: false,
+    detail: "ROS 外部播放中",
   });
-  await vi.advanceTimersByTimeAsync(20);
-  expect(Topic.published).toHaveLength(1);
-  expect(Topic.published[0]!.message).toMatchObject({ joint_names: [], points: [] });
-  ros.connect();
-  harness.Socket.instances[1]!.emitHello('bench');
-  store.motors.set(1, {
-    status: { online: true, lifecycle: 4 },
-    motion: { position: 0.15 },
+  expect(actions.playbackSnapshot()).toMatchObject({
+    runId: "ext-99",
+    phase: "running",
+    name: "打招呼.bvh",
+    source: "ros",
   });
-  await vi.advanceTimersByTimeAsync(2000);
-  await pending;
-  expect(Topic.published).toHaveLength(1);
+
+  actions.stopPlayback();
+  await Promise.resolve();
+  expect(requests.some((r) => r.url === "/api/playback/cancel" && r.body.run_id === "")).toBe(true);
   ros.disconnect();
 });
 afterEach(async () => {
@@ -235,37 +266,6 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-});
-
-it('原始动作通过标准JointTrajectory发布到/control/trajectory，取消走空轨迹',async()=>{
-  vi.useFakeTimers();
-  const ros=await import('../src/core/ros.ts');
-  const {store,MODEL}=await import('../src/core/store.ts');
-  const actions=await import('../src/core/playback.ts');
-  ros.connect();harness.Socket.instances[0]!.emitHello('bench');
-  store.controlStates.sourceTimeNs=9000000000;
-  const now=Date.now();
-  store.modelTransmissions={model:MODEL,groups:[1,2].map(id=>({name:`m${id}`,
-    motors:[{id}],joints:[`joint${id}`],direct_mapping:true})),error:''};
-  store.transmissionStatus={last:now,data:{model:MODEL,joint_names:['joint1','joint2'],trajectory_enabled:true}};
-  store.commandStatus={last:now,data:{model:MODEL,joint_names:['joint1','joint2'],
-    output_topic:'/motor/command',feedback_fresh:true,controllers_ready:true,active_controllers:[],trajectory_output_topic:'/host_control/trajectory_controller/follow_joint_trajectory'}};
-  for(const id of [1,2])store.motors.set(id,{status:{online:true,lifecycle:4},motion:{position:.1}});
-  const points=Array.from({length:10},(_,frame)=>[1,2].map(motor_id=>({motor_id,
-    time_from_start_ms:Math.round(frame*100),position:motor_id*.1+frame*.001,
-    velocity:0,effort:0}))).flat();
-  vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({interpolation:'linear',target_ids:[1,2],points})}));
-  const running=actions.playAction('raw.json',{enable:false,loop:false,kp:30,kd:1});
-  await vi.advanceTimersByTimeAsync(1000);
-  const published=Topic.published.filter(p=>p.topic==='/control/trajectory').map(p=>p.message as any);
-  expect(published.some(m=>m.joint_names?.length===2 && m.header?.frame_id?.startsWith('workbench-trajectory-linear/'))).toBe(true);
-  expect(Topic.published.some(p=>p.topic==='/motor/policy_array')).toBe(false);
-  actions.stopPlayback();
-  await vi.advanceTimersByTimeAsync(50);await running;
-  const last=Topic.published.at(-1)!;
-  expect(last.topic).toBe('/control/trajectory');
-  expect(last.message).toMatchObject({joint_names:[],points:[]});
-  ros.disconnect();
 });
 
 it("手动重连后晚到的旧 socket 关闭与错误事件不关闭新连接", async () => {
@@ -471,5 +471,31 @@ it('BFF 遥测通道正确写入运动、事件、传动与 IMU 状态', async (
   expect(data.store.motors.get(1)?.motion?.position).toBe(0.25);
   expect(data.store.events[0]).toMatchObject({ id: 1, name: 'READY', request_id: 7 });
   expect(data.store.imu.count).toBe(1);
+  ros.disconnect();
+});
+
+it('关节快照的小数 age_ms 取整为整数毫秒时间戳且 ageText 只显示整数 ms', async () => {
+  const ros = await import('../src/core/ros.ts');
+  const data = await import('../src/core/store.ts');
+  const { ageText } = await import('../src/core/format.ts');
+  const fixedNow = 1797298237321;
+  vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+  ros.connect();
+  const socket = harness.Socket.instances[0]!;
+  socket.emitHello('bench');
+  data.store.bench.feedback = {
+    source: 'firmware', state: 'running',
+    model: data.MODEL, desired_model: data.MODEL,
+  };
+  socket.emitTelemetry(
+    'telemetry:joints',
+    { names: ['elbow'], positions: [0.1], velocities: [0], efforts: [0], ages_ms: [0.4] },
+    { age_ms: 4.321 },
+  );
+  expect(data.store.jointStates.byName.elbow.at).toBe(fixedNow - 5);
+  expect(Number.isInteger(data.store.jointStates.byName.elbow.at)).toBe(true);
+  expect(ageText(4.321044921875)).toBe('4 ms');
+  expect(ageText(999.6)).toBe('1.0 s');
+  expect(ageText(1540.2)).toBe('1.5 s');
   ros.disconnect();
 });

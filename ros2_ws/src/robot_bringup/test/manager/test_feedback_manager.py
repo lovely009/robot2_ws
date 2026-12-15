@@ -603,14 +603,14 @@ def test_hil_prefers_dedicated_control_urdf_with_motor_limits(setup_feedback, cl
 
 
 
-def test_full_body_simulation_requires_dedicated_hil_control_file(setup_feedback):
+def test_robot2_simulation_falls_back_to_standalone_urdf(setup_feedback):
     import shutil
     manager, _ = setup_feedback
-    full = manager.models_root / 'full_body_robot'
+    full = manager.models_root / 'robot2'
     shutil.copytree(manager.models_root / 'arm_a', full)
     _add_simulation_files(full)
-    with pytest.raises(ValueError, match='HIL 控制 URDF'):
-        manager._model_files('full_body_robot', simulation=True)
+    _driver, urdf = manager._model_files('robot2', simulation=True)
+    assert urdf == full / 'urdf/robot2.standalone.urdf'
 
 
 def test_backoff_recovery_after_three_failures_and_health_reset(setup_feedback, monkeypatch):
@@ -734,33 +734,98 @@ def test_running_session_hides_brief_jitter_reason_and_inventory_tracks_reject_r
     assert inventory.last_reject_skew_ms < -20.0
 
 
-def test_inventory_merges_neck_state_and_allows_45_actuators(tmp_path):
+def test_inventory_tracks_pure_37_can_motors_only(tmp_path):
     from bench_manager.feedback_manager import FeedbackInventory
-    from firmware_msgs.msg import MotorSystemState, MotorState, NeckServoState
+    from firmware_msgs.msg import MotorSystemState, MotorState
+    import pytest
 
     inventory = FeedbackInventory()
+    assert not hasattr(inventory, 'observe_neck')
     now = 2_000_000_000
     motor_msg = MotorSystemState(
         header=_hdr(now), schema_version=8, session_id=200, sequence=1,
         motors=[MotorState(motor_id=i, online=True, state_age_ms=2) for i in range(1, 38)],
     )
-    neck_msg = NeckServoState(
-        header=_hdr(now), session_id=200, sequence=1,
-        startup_state=NeckServoState.STARTUP_READY, online_mask=0xFF,
-    )
     assert inventory.observe(motor_msg, now, 1.0)
-    assert inventory.observe_neck(neck_msg, now, 1.0)
     ids, session = inventory.current(now, 1.0)
     assert session == 200
-    assert ids == list(range(1, 46))
+    assert ids == list(range(1, 38))
 
-    # Model with 45 actuators (37 CAN + 8 neck) validates cleanly
-    model_dir = tmp_path / 'full_45'
+    # Model with 38 actuators (> 37 CAN limit) is rejected
+    model_dir = tmp_path / 'over_37'
     (model_dir / 'config').mkdir(parents=True)
     (model_dir / 'urdf').mkdir()
-    motors_yaml = '\n'.join(f'    m{i}: {{id: {i}, joint: j{i}}}' for i in range(1, 46))
+    motors_yaml = '\n'.join(f'    m{i}: {{id: {i}, joint: j{i}}}' for i in range(1, 39))
     (model_dir / 'config' / 'motor_driver.yaml').write_text(f'motor_hardware:\n  motors:\n{motors_yaml}\n')
-    joints_xml = ''.join(f'<joint name="j{i}" type="continuous"/>' for i in range(1, 46))
-    (model_dir / 'urdf' / 'full_45.urdf').write_text(f'<robot name="full_45">{joints_xml}</robot>')
+    joints_xml = ''.join(f'<joint name="j{i}" type="continuous"/>' for i in range(1, 39))
+    (model_dir / 'urdf' / 'over_37.urdf').write_text(f'<robot name="over_37">{joints_xml}</robot>')
     mgr = FirmwareFeedbackManager(tmp_path)
-    mgr._validate('full_45')
+    with pytest.raises(ValueError, match='37'):
+        mgr._validate('over_37')
+
+
+def test_hil_enables_collision_for_model_with_assets_and_fails_closed_on_missing_robot2_assets(
+    setup_feedback: FeedbackSetup,
+) -> None:
+    manager, fake = setup_feedback
+    model = manager.models_root / 'arm_a'
+    _add_simulation_files(model, standalone=True)
+    # Add sibling primitive collision URDF + SRDF to arm_a
+    (model / 'urdf' / 'arm_a.rl.urdf').write_text('<robot name="arm"/>')
+    (model / 'urdf' / 'arm_a.srdf').write_text('<robot name="arm"/>')
+
+    # Real hardware (hil=False) MUST keep collision_enabled:=false
+    manager.reconcile('arm_a', agent_running=True, simulation_running=False, firmware_simulation=False)
+    starts = [c for c in fake.commands() if c[0] == 'systemd-run']
+    assert len(starts) == 1
+    assert 'collision_enabled:=false' in starts[-1]
+
+    # Workbench HIL simulation (simulation_running=True & firmware_simulation=True) MUST pass collision_enabled:=true
+    manager.reconcile('arm_a', agent_running=True, simulation_running=True, firmware_simulation=True)
+    starts = [c for c in fake.commands() if c[0] == 'systemd-run']
+    assert len(starts) == 2
+    assert 'collision_enabled:=true' in starts[-1]
+
+    # Required model (robot2) missing BOTH .rl.urdf and .srdf under HIL MUST fail closed (no launch!)
+    r2 = manager.models_root / 'robot2'
+    (r2 / 'config').mkdir(parents=True)
+    (r2 / 'urdf').mkdir()
+    (r2 / 'config' / 'motor_driver.yaml').write_text('motor_hardware:\n  motors:\n    m1: {id: 1, joint: j1}\n')
+    (r2 / 'urdf' / 'robot2.urdf').write_text(
+        '<robot name="robot2"><link name="base"/><link name="tip"/>'
+        '<joint name="j1" type="continuous"><parent link="base"/><child link="tip"/>'
+        '<limit velocity="1" effort="10"/></joint></robot>'
+    )
+    before = len([c for c in fake.commands() if c[0] == 'systemd-run'])
+    manager.reconcile('robot2', agent_running=True, simulation_running=True, firmware_simulation=True)
+    after = len([c for c in fake.commands() if c[0] == 'systemd-run'])
+    assert after == before
+    assert '碰撞资产' in manager.status()['error']
+
+
+def test_virtual_mcu_starts_full_model_control_without_agent_and_enables_collision(
+    setup_feedback: FeedbackSetup,
+) -> None:
+    manager, fake = setup_feedback
+    model = manager.models_root / 'arm_a'
+    _add_simulation_files(model, standalone=True)
+    (model / 'urdf' / 'arm_a.rl.urdf').write_text('<robot name="arm"/>')
+    (model / 'urdf' / 'arm_a.srdf').write_text('<robot name="arm"/>')
+
+    # virtual_mcu 不需要 micro-ROS Agent，且使用完整 motor_driver.yaml + arm_a.urdf
+    manager.reconcile(
+        'arm_a',
+        agent_running=False,
+        simulation_running=True,
+        firmware_simulation=False,
+        virtual_mcu_simulation=True,
+    )
+    starts = [c for c in fake.commands() if c[0] == 'systemd-run']
+    assert len(starts) == 1
+    cmd = starts[0]
+    assert f'motor_config_file:={model / "config/motor_driver.yaml"}' in cmd
+    assert f'urdf_file:={model / "urdf/arm_a.urdf"}' in cmd
+    assert 'publish_joint_states:=false' in cmd
+    assert 'publish_robot_state:=false' in cmd
+    assert 'collision_enabled:=true' in cmd
+    assert manager.status()['source'] == 'simulation'

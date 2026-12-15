@@ -78,7 +78,7 @@ const controlsExpanded = ref(true);
 const endpointIp = ref(localStorage.getItem('robot2.vdmocap.ip') || '');
 const endpointPort = ref(localStorage.getItem('robot2.vdmocap.port') || '');
 const selectedRegions = ref<Set<BodyRegion>>(
-  new Set(['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'other']),
+  new Set(['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'neck', 'other']),
 );
 const sceneControlJointNames = ref<string[]>([]);
 const targetStatus = ref<LiveFollowTargetStatus>({
@@ -106,8 +106,8 @@ const availableRegions = computed<BodyRegion[]>(() => {
   for (const name of names) {
     present.add(classifyJointRegion(name));
   }
-  const ordered: BodyRegion[] = ['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'other'];
-  return ordered.filter(r => r !== 'other' || present.has('other'));
+  const ordered: BodyRegion[] = ['left_arm', 'right_arm', 'waist_hips', 'left_leg', 'right_leg', 'neck', 'other'];
+  return ordered.filter(r => (r !== 'other' && r !== 'neck') || present.has(r));
 });
 
 const activeFollowJoints = computed(() =>
@@ -465,10 +465,13 @@ async function connect() {
           if (stepRes.disarmed) {
             if (stepRes.shouldReleaseHold) runtime.releaseHold();
             if (stepRes.disarmReason) disarmReason.value = stepRes.disarmReason;
-          } else if (stepRes.publish) {
-            const ok = pub(stepRes.publish.topic, stepRes.publish.message);
-            if (!ok) {
-              disarmRobot('控制指令发送失败，连接已断开');
+          } else if (stepRes.publishes.length) {
+            for (const item of stepRes.publishes) {
+              const ok = pub(item.topic, item.message);
+              if (!ok) {
+                disarmRobot('控制指令发送失败，连接已断开');
+                break;
+              }
             }
           }
           syncControllerRefs();

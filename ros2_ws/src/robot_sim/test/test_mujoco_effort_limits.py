@@ -53,7 +53,7 @@ def test_full_body_position_targets_reach_closed_loop_corners(monkeypatch):
     from mujoco_effort_bridge import model_text
     from mujoco_joint_position import JointPositionTargets
 
-    path = package.parent / 'robot_description/models/full_body_robot/mujoco/full_body_robot.xml'
+    path = package.parent / 'robot_description/models/robot2/mujoco/robot2.xml'
     model = mujoco.MjModel.from_xml_path(str(path))
     data = mujoco.MjData(model)
     config = json.loads(model_text(model, 'robot_sim_joint_position'))
@@ -88,7 +88,7 @@ def test_full_body_position_targets_reach_closed_loop_corners(monkeypatch):
 
 
 @pytest.mark.parametrize('group_name', [
-    'waist', 'hips', 'left_shoulder', 'right_shoulder', 'left_wrist', 'right_wrist',
+    'waist', 'hips', 'left_shoulder', 'right_shoulder', 'left_wrist', 'right_wrist', 'neck',
 ])
 def test_all_six_groups_accept_dynamic_endpoints_and_reject_invalid_combinations(monkeypatch, group_name):
     mujoco = pytest.importorskip('mujoco')
@@ -97,10 +97,10 @@ def test_all_six_groups_accept_dynamic_endpoints_and_reject_invalid_combinations
     monkeypatch.syspath_prepend(str(scripts))
     from mujoco_effort_bridge import model_text
     from mujoco_joint_position import JointPositionTargets
-    path = scripts.parents[1] / 'robot_description/models/full_body_robot/mujoco/full_body_robot.xml'
+    path = scripts.parents[1] / 'robot_description/models/robot2/mujoco/robot2.xml'
     model = mujoco.MjModel.from_xml_path(str(path))
     config = json.loads(model_text(model, 'robot_sim_joint_position'))
-    assert len(config['coupled_limits']) == 6
+    assert len(config['coupled_limits']) == 7
     controller = JointPositionTargets(model, config)
     data = mujoco.MjData(model)
     joints, lower, step, mask = controller.coupled[group_name]

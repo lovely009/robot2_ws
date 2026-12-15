@@ -32,6 +32,7 @@ class LeaseState(BaseModel):
 
     owner_id: str | None = None
     owner_label: str | None = None
+    owner_source: str | None = None
     acquired_at_ms: int | None = None
     expires_at_ms: int | None = None
     active_controllers: int = Field(ge=0, le=1)
@@ -55,6 +56,21 @@ class LeaseAcquireResponse(BaseModel):
     lease: LeaseState
     token: str
     preempted_previous: bool = False
+
+
+class LeaseHeartbeatRequest(BaseModel):
+    """Request body for HTTP-only lease heartbeat renewal."""
+
+    client_id: str = Field(min_length=1, max_length=64)
+    token: str = Field(min_length=1)
+
+
+class LeaseHeartbeatResponse(BaseModel):
+    """Response returned after HTTP lease heartbeat renewal."""
+
+    ok: bool
+    lease: LeaseState
+    server_ts_ms: int
 
 
 class LeaseReleaseRequest(BaseModel):
@@ -161,6 +177,9 @@ class SubmitPolicyRequest(BaseModel):
     session_id: int = Field(ge=0)
     source_time_ns: int = Field(default=0, ge=0)
     targets: list[dict[str, Any]]
+    update_only: bool = False
+    expected_stop_generation: int | None = Field(default=None, ge=0)
+    expected_stop_policy_id: int | None = Field(default=None, ge=0)
 
 
 class ExecuteConfigRequest(BaseModel):
@@ -201,6 +220,120 @@ class NeckStateResponse(BaseModel):
     available: bool = False
     age_ms: float | None = None
     data: dict[str, Any] | None = None
+
+
+class NeckStatusResponse(BaseModel):
+    """Latest /neck/status snapshot cached by the BFF ROS gateway."""
+
+    available: bool = False
+    age_ms: float | None = None
+    data: dict[str, Any] | None = None
+
+
+class NeckConfigResponse(BaseModel):
+    """Independent neck configuration loaded from models/<model>/config/neck.yaml."""
+
+    model: str = ''
+    available: bool = False
+    joints: list[str] = Field(default_factory=list)
+    servos: list[dict[str, Any]] = Field(default_factory=list)
+    servo_ids: list[int] = Field(default_factory=list)
+    joint_limits: dict[str, list[float]] = Field(default_factory=dict)
+    coupled_limits: dict[str, Any] = Field(default_factory=dict)
+    bus: dict[str, Any] = Field(default_factory=dict)
+    motion_limits: dict[str, float] = Field(default_factory=dict)
+
+
+class NeckJointTargetRequest(BaseModel):
+    """Joint-space target for independent neck_controller (/neck/joint_target)."""
+
+    names: list[str] = Field(min_length=1, max_length=3)
+    positions: list[float] = Field(min_length=1, max_length=3)
+    frame_id: str = Field(default='', max_length=128)
+
+
+class NeckPublishResponse(BaseModel):
+    """Response wrapper for neck topic publishes (/neck/joint_target, /neck/stop)."""
+
+    ok: bool
+    published: bool
+
+
+class PlaybackStartRequest(BaseModel):
+    """Request body for POST /api/playback/start."""
+
+    action_name: str = Field(min_length=1, max_length=128)
+    model: str = Field(default='', max_length=64)
+    speed: float = Field(default=1.0, gt=0.0, le=10.0)
+    loop: bool = False
+    return_to_zero: bool = True
+    regions: list[str] = Field(default_factory=list)
+    preempt: bool = False
+    confirm_unprotected: bool = False
+
+
+class PlaybackReturnToZeroRequest(BaseModel):
+    """Request body for POST /api/playback/return-to-zero."""
+
+    model: str = Field(default='', max_length=64)
+    regions: list[str] = Field(default_factory=list)
+    joint_names: list[str] = Field(default_factory=list)
+    preempt: bool = False
+    confirm_unprotected: bool = False
+
+
+class PlaybackCancelRequest(BaseModel):
+    """Request body for POST /api/playback/cancel (lease-free smooth cancel)."""
+
+    run_id: str = Field(default='', max_length=64)
+    reason: str = Field(default='operator_cancel', max_length=128)
+
+
+class PlaybackStartResponse(BaseModel):
+    """202 Accepted response for POST /api/playback/start and /return-to-zero."""
+
+    accepted: bool
+    run_id: str
+    status: dict[str, Any]
+
+
+class PlaybackCancelResponse(BaseModel):
+    """Response for POST /api/playback/cancel."""
+
+    accepted: bool
+    run_id: str = ''
+    error_code: str = ''
+    error_message: str = ''
+
+
+class PlaybackStatusResponse(BaseModel):
+    """Latest cached /playback/status snapshot."""
+
+    available: bool
+    age_ms: float | None = None
+    data: dict[str, Any] | None = None
+
+
+class PlaybackActionItem(BaseModel):
+    """Single action item from /playback/list_actions."""
+
+    name: str
+    kind: str
+    ready: bool
+    cached: bool
+    target_count: int = 0
+    point_count: int = 0
+    duration_ms: int = 0
+    error: str = ''
+
+
+class PlaybackActionsResponse(BaseModel):
+    """Unified .bvh + .json action list from GET /api/playback/actions."""
+
+    ok: bool
+    model: str = ''
+    actions: list[PlaybackActionItem] = Field(default_factory=list)
+    error_message: str = ''
 
 
 class BenchActionRequest(BaseModel):
@@ -249,6 +382,14 @@ class ActionSaveResponse(BaseModel):
 
     ok: bool
     action: dict[str, Any]
+
+
+class ActionDeleteResponse(BaseModel):
+    """Result of deleting an action file from the action library."""
+
+    ok: bool
+    name: str
+    kind: Literal['json', 'bvh']
 
 
 class TopicHealth(BaseModel):
@@ -319,10 +460,8 @@ class ModelTransmissionsResponse(BaseModel):
     disabled_motor_ids: list[int] = Field(default_factory=list)
     gravity_excluded_groups: list[str] = Field(default_factory=list)
     gravity_excluded_motor_ids: list[int] = Field(default_factory=list)
-    neck_motor_ids: list[int] = Field(default_factory=list)
-    neck_servo_map: dict[str, int] = Field(default_factory=dict)
 
-    @field_validator('direct_joints', 'policy_defaults', 'neck_servo_map', mode='before')
+    @field_validator('direct_joints', 'policy_defaults', mode='before')
     @classmethod
     def _stringify_motor_id_keys(cls, value: Any) -> Any:
         if isinstance(value, dict):
@@ -370,6 +509,59 @@ class MotionSourcesStatusResponse(BaseModel):
     """Batch mapping status for BVH library sources."""
 
     sources: list[MotionSourceStatusItem]
+
+
+class MotionLibraryItem(BaseModel):
+    """Live auto-parse and readiness state for a single BVH file in the action library."""
+
+    name: str
+    state: Literal['ready', 'queued', 'parsing', 'needs_mapping', 'failed']
+    progress: int = 0
+    mapping_origin: str = ''
+    warnings: list[str] = Field(default_factory=list)
+    error: str = ''
+    frames: int = 0
+    duration_s: float = 0.0
+    nonconverged_solves: int = 0
+    direction_mean_deg: float | None = None
+    orientation_mean_deg: float | None = None
+    direction_max_deg: float | None = None
+    orientation_max_deg: float | None = None
+    collision_checked: bool = False
+    collision_ok: bool | None = None
+    collision_min_clearance_mm: float | None = None
+    updated_at_ms: int = 0
+
+
+class MotionLibraryResponse(BaseModel):
+    """Full action library BVH auto-parse status snapshot."""
+
+    model: str = ''
+    enabled: bool = True
+    paused_reason: str = ''
+    json_version: int = 0
+    items: list[MotionLibraryItem] = Field(default_factory=list)
+
+
+class MotionBvhUploadRequest(BaseModel):
+    """Request body to upload a BVH file into the action library."""
+
+    name: str = Field(min_length=1, max_length=255)
+    text: str
+    overwrite: bool = False
+
+
+class MotionBvhUploadResponse(BaseModel):
+    """Uploaded BVH file metadata."""
+
+    ok: bool
+    action: dict[str, Any]
+
+
+class MotionLibraryRetryRequest(BaseModel):
+    """Request body to retry auto-parsing one or all failed BVH items."""
+
+    name: str | None = None
 
 
 class MotionJobCreateRequest(BaseModel):

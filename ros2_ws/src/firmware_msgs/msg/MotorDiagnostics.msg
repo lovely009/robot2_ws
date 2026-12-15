@@ -23,8 +23,8 @@ uint32 tx_dropped
 uint32 p0_retry
 uint32 policy_accepted
 uint32 policy_rejected
-# schema 4 的三组逐路计数保留 CAN1..3；CAN4 有独立的板上诊断。
-uint32[<=3] ring_drop
+# 逐路计数覆盖 CAN1..4，索引 = bus_index（3 = CAN4/MCP2518FD）。
+uint32[<=4] ring_drop
 uint32 heap_free
 
 # mailbox 层拒绝：尚未进入内核的非法快照或越权策略请求。
@@ -32,11 +32,28 @@ uint32 mailbox_rejected_command
 uint32 mailbox_rejected_policy
 # 出站发布失败总数，含 best-effort 单条超过传输上限的丢弃。
 uint32 publish_fail
-# 每总线硬件接收 FIFO 溢出事件计数。
-uint32[<=3] rx_hw_lost
-# 每总线成功提交到硬件 FIFO 的帧数，含 SYNC。
-uint32[<=3] tx_frame_count
+# 每总线硬件接收 FIFO 溢出事件计数（CAN1..4）。
+uint32[<=4] rx_hw_lost
+# 每总线成功提交到硬件 FIFO 的帧数，含 SYNC（CAN1..4）。
+uint32[<=4] tx_frame_count
 # IMU 话题发布失败次数
 uint32 imu_publish_fail
 # 1 ms 电机实时任务超拍次数
 uint32 motor_rt_overrun_count
+# 逐总线 Bus-Off 事件数；CAN4 按 20 ms 窗口合并计数
+uint32[<=4] bus_off_count
+# 总线发送丢失后重新挂起的停机类 P0 帧数
+uint32 p0_rearm
+# CAN4 板上诊断（MCP2518FD）
+# can4_stage: 1 INIT_SPI 2 INIT_RESET 3 INIT_TIMING 4 INIT_LOOPBACK 5 INIT_NORMAL 6 ONLINE 7 IO_FAULT 8 NO_EXT_POWER
+uint8 can4_stage
+# CiTREC 原值：REC[7:0] TEC[15:8] TXBP bit20 TXBO bit21
+uint32 can4_trec
+uint32 can4_spi_errors
+uint32 can4_crc_errors
+uint32 can4_reinit_attempts
+uint32 can4_power_cycles
+# 归类为芯片故障并升级到 reinit 的 TX 卡死
+uint32 can4_tx_stalls
+# FIFO 内容丢失次数（FRESET 冲刷 + 离开 ONLINE）
+uint32 can4_tx_flushes

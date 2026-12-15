@@ -37,6 +37,21 @@ std::vector<double> parse_doubles(const std::string &text, std::size_t count) {
   return result;
 }
 
+std::vector<double> parse_all_doubles(const std::string &text) {
+  std::istringstream stream(text);
+  std::vector<double> result;
+  std::string token;
+  while (stream >> token) {
+    std::istringstream item(token);
+    double v = 0.0;
+    require(bool(item >> v) && std::isfinite(v), "invalid numeric parameter");
+    item >> std::ws;
+    require(item.eof(), "invalid numeric parameter");
+    result.push_back(v);
+  }
+  return result;
+}
+
 std::array<double, 3> solve_3x3(std::array<std::array<double, 3>, 3> a,
                                 std::array<double, 3> b) {
   for (std::size_t col = 0; col < 3; ++col) {
@@ -148,15 +163,20 @@ NeckRbfTransmission::NeckRbfTransmission(const hardware_interface::TransmissionI
   denom_ = ensure_finite(2.0 * sigma_ * sigma_, "denom");
   require(denom_ > 0.0, "denom underflow");
 
-  const auto raw_centers = parse_doubles(info.parameters.at("centers"), kCenters * kJoints);
-  for (std::size_t c = 0; c < kCenters; ++c) {
+  const auto raw_centers = parse_all_doubles(info.parameters.at("centers"));
+  require(!raw_centers.empty() && (raw_centers.size() % kJoints) == 0U,
+          "centers must contain a positive multiple of 3 values");
+  const std::size_t num_centers = raw_centers.size() / kJoints;
+  centers_.resize(num_centers);
+  for (std::size_t c = 0; c < num_centers; ++c) {
     for (std::size_t a = 0; a < kJoints; ++a) {
       centers_[c][a] = raw_centers[c * kJoints + a];
     }
   }
 
-  const auto raw_weights = parse_doubles(info.parameters.at("weights"), kCenters * kActuators);
-  for (std::size_t c = 0; c < kCenters; ++c) {
+  const auto raw_weights = parse_doubles(info.parameters.at("weights"), num_centers * kActuators);
+  weights_.resize(num_centers);
+  for (std::size_t c = 0; c < num_centers; ++c) {
     for (std::size_t s = 0; s < kActuators; ++s) {
       weights_[c][s] = raw_weights[c * kActuators + s];
     }
@@ -268,7 +288,7 @@ void NeckRbfTransmission::evaluate_raw(
       (*out_jac)[s][2] = linear_[3][s];
     }
   }
-  for (std::size_t c = 0; c < kCenters; ++c) {
+  for (std::size_t c = 0; c < centers_.size(); ++c) {
     const double d0 = rot_deg[0] - centers_[c][0];
     const double d1 = rot_deg[1] - centers_[c][1];
     const double d2 = rot_deg[2] - centers_[c][2];

@@ -205,29 +205,23 @@ it('does not expose host internal input axes as page joint targets', () => {
   expect(api.buildJointTarget(s,'arm',{name:'yaw'},.3,1100).position).toEqual([.3]);
 });
 
-it('validates neck_rbf joints against /neck/state without CAN motor entries', () => {
+it('validates independent neck subsystem via neckConfig and /neck/state without CAN motor entries', () => {
   const s: any = state();
-  const neckMotors = Array.from({length: 8}, (_, i) => ({id: 38 + i}));
-  s.modelTransmissions.neck_motor_ids = neckMotors.map(m => m.id);
-  s.modelTransmissions.neck_servo_map = Object.fromEntries(neckMotors.map((m, i) => [String(m.id), i + 1]));
-  s.modelTransmissions.groups = [{
-    name: 'neck_rbf',
-    plugin: 'robot_transmission/NeckRbfTransmission',
-    motors: neckMotors,
+  s.neckConfig = {
+    model: 'arm',
+    available: true,
     joints: ['neck_yaw', 'neck_pitch', 'neck_roll'],
-  }];
-  s.modelJoints = [
-    {name: 'neck_yaw', type: 'revolute', lower: -0.5, upper: 0.5},
-    {name: 'neck_pitch', type: 'revolute', lower: -0.5, upper: 0.5},
-    {name: 'neck_roll', type: 'revolute', lower: -0.4, upper: 0.4},
-  ];
-  s.transmissionStatus.data.joint_names = ['neck_yaw', 'neck_pitch', 'neck_roll'];
-  s.transmissionStatus.data.joint_limits = {
-    neck_yaw: {lower: -0.5, upper: 0.5},
-    neck_pitch: {lower: -0.5, upper: 0.5},
-    neck_roll: {lower: -0.4, upper: 0.4},
+    servos: [],
+    servo_ids: [1, 2, 3, 4, 5, 6, 7, 8],
+    joint_limits: {
+      neck_yaw: [-0.5, 0.5],
+      neck_pitch: [-0.5, 0.5],
+      neck_roll: [-0.4, 0.4],
+    },
+    coupled_limits: {},
+    bus: {},
+    motion_limits: {},
   };
-  s.commandStatus.data.joint_names = ['neck_yaw', 'neck_pitch', 'neck_roll'];
   s.jointStates.byName = {
     neck_yaw: {position: 0, at: 1000},
     neck_pitch: {position: 0, at: 1000},
@@ -237,21 +231,24 @@ it('validates neck_rbf joints against /neck/state without CAN motor entries', ()
   s.controlStates = {seen: true, valid: true, at: 1000, session: 1, byId: new Map()};
 
   // Missing / stale neckState
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('未收到或已过期');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toContain('未收到或已过期');
   s.neckState = {at: 1000, data: {startup_state: 0, fault_latched: false, online_mask: 0xff, enabled_mask: 0xff}};
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('上电自检');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toContain('上电自检');
   s.neckState.data = {startup_state: 1, fault_latched: true, fault_axis: 3, fault_code: 9, online_mask: 0xff, enabled_mask: 0xff};
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('锁存故障');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toContain('锁存故障');
   s.neckState.data = {startup_state: 1, fault_latched: false, online_mask: 0xfe, enabled_mask: 0xff};
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('离线');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toContain('离线');
   s.neckState.data = {startup_state: 1, fault_latched: false, online_mask: 0xff, enabled_mask: 0x7f};
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toContain('未使能');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toContain('未使能');
+  expect(api.isNeckReadyToEnable(s, 'arm', 1100)).toBe(true);
 
   s.neckState.data = {startup_state: 1, fault_latched: false, online_mask: 0xff, enabled_mask: 0xff};
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 1100)).toBe('');
-  expect(api.buildJointTarget(s, 'arm', {name: 'neck_yaw'}, 0.25, 1100).position).toEqual([0.25]);
-  s.transmissionStatus.last = 2500;
-  s.commandStatus.last = 2500;
+  expect(api.neckJointNames(s, 'arm')).toEqual(['neck_yaw', 'neck_pitch', 'neck_roll']);
+  expect(api.isNeckJoint(s, 'arm', 'neck_yaw')).toBe(true);
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 1100)).toBe('');
+  expect(api.buildNeckJointTarget(s, 'arm', {name: 'neck_yaw'}, 0.25, 1100).position).toEqual([0.25]);
+  expect(api.buildNeckJointTarget(s, 'arm', {name: 'neck_yaw'}, 0.9, 1100).position).toEqual([0.5]);
+
   for (const name of ['neck_yaw', 'neck_pitch', 'neck_roll']) s.jointStates.byName[name].at = 2500;
-  expect(api.jointControlError(s, 'arm', 'neck_yaw', 2600)).toContain('过期');
+  expect(api.neckControlError(s, 'arm', 'neck_yaw', 2600)).toContain('过期');
 });

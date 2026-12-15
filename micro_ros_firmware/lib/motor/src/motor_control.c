@@ -21,8 +21,18 @@ motor_control_entry_t *motor_control_find_entry(motor_control_context_t *ctx,
   if (ctx == NULL) {
     return NULL;
   }
+  if (motor_id < sizeof(ctx->id_slot_hint)) {
+    const uint8_t hint = ctx->id_slot_hint[motor_id];
+    if (hint < ctx->entry_count && ctx->entries[hint].used &&
+        ctx->entries[hint].motor_id == motor_id) {
+      return &ctx->entries[hint];
+    }
+  }
   for (size_t i = 0; i < ctx->entry_count; ++i) {
     if (ctx->entries[i].used && ctx->entries[i].motor_id == motor_id) {
+      if (motor_id < sizeof(ctx->id_slot_hint)) {
+        ctx->id_slot_hint[motor_id] = (uint8_t)i;
+      }
       return &ctx->entries[i];
     }
   }
@@ -376,6 +386,9 @@ static bool apply_command_snapshot(
   }
 
   // 校验（ARD §11.3 步骤 2-6 / §15.5）：非法快照整体拒绝，绝不部分采纳。
+  // 用 37B 槽位索引表将查重与下方受控集合匹配均降至 O(N)，消除 37×37 线性扫描。
+  uint8_t target_idx_by_slot[MOTOR_CONTROL_MAX_MOTORS];
+  memset(target_idx_by_slot, 0xFF, sizeof(target_idx_by_slot));
   bool rejected = false;
   uint16_t reject_reason = MOTOR_CONTROL_FAULT_NONE;
   if (snapshot->target_count > MOTOR_CONTROL_MAX_SNAPSHOT_TARGETS) {
@@ -390,18 +403,19 @@ static bool apply_command_snapshot(
       reject_reason = MOTOR_CONTROL_FAULT_PROTOCOL_ERROR;
       break;
     }
-    if (motor_control_find_entry(ctx, t->motor_id) == NULL) {
+    const motor_control_entry_t *found = motor_control_find_entry(ctx, t->motor_id);
+    if (found == NULL) {
       rejected = true; // 不存在/未注册设备（ARD §15.5）
       reject_reason = MOTOR_CONTROL_FAULT_CONFIG_CONFLICT;
       break;
     }
-    for (uint8_t j = (uint8_t)(i + 1U); j < snapshot->target_count; ++j) {
-      if (snapshot->targets[j].motor_id == t->motor_id) {
-        rejected = true; // 重复 motor_id
-        reject_reason = MOTOR_CONTROL_FAULT_CONFIG_CONFLICT;
-        break;
-      }
+    const size_t slot = (size_t)(found - ctx->entries);
+    if (target_idx_by_slot[slot] != 0xFFU) {
+      rejected = true; // 重复 motor_id
+      reject_reason = MOTOR_CONTROL_FAULT_CONFIG_CONFLICT;
+      break;
     }
+    target_idx_by_slot[slot] = i;
   }
   // 序号仅作诊断；时效门采用本地接收时间的 30/100ms 级联。
   if (rejected) {
@@ -461,12 +475,13 @@ static bool apply_command_snapshot(
       continue;
     }
 
-    const motor_control_snapshot_target_t *target = NULL;
-    if (!motor_control_snapshot_contains(snapshot, entry->motor_id, &target)) {
+    const uint8_t target_idx = target_idx_by_slot[i];
+    if (target_idx == 0xFFU) {
       // 受控集合缺席 → 软停（ARD §13.1，禁止沿用旧目标）。
       motor_control_soft_stop_entry(ctx, entry, now_ms);
       continue;
     }
+    const motor_control_snapshot_target_t *target = &snapshot->targets[target_idx];
     // 新鲜快照已显式包含本轴：解除该轴的离线/重连旧快照隔离门禁。
     entry->require_new_snapshot = false;
     if (!motor_control_entry_may_move(ctx, entry, now_ms)) {
@@ -509,6 +524,11 @@ void motor_control_hold_step(motor_control_context_t *ctx, uint32_t now_ms) {
     }
     // 只在"有已受理目标"时保持；缺席快照已在受理时软停并清 has_target。
     if (!entry->has_target) {
+      continue;
+    }
+    // 同拍内刚由 apply_command_snapshot(emit=true) 发出过目标帧，避免 control_boundary 重复编码 37 轴。
+    if (entry->has_commanded && entry->last_commanded_tick_ms == now_ms &&
+        !entry->fresh_target_pending && entry->motion_enabled) {
       continue;
     }
     if ((entry->fresh_target_pending || !entry->motion_enabled) &&

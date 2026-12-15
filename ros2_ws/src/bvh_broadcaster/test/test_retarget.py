@@ -217,7 +217,7 @@ def retarget_packages(arm, tmp_path, monkeypatch):
     mapping = prefix / 'share/bvh_broadcaster/config/arm_mapping.yaml'
     mapping.parent.mkdir(parents=True)
     mapping.write_text(yaml.safe_dump(arm[1]))
-    urdf = prefix / 'share/robot_description/models/full_body_robot/urdf/full_body_robot.urdf'
+    urdf = prefix / 'share/robot_description/models/robot2/urdf/robot2.urdf'
     urdf.parent.mkdir(parents=True)
     urdf.write_text(arm[0].read_text())
     monkeypatch.setenv('AMENT_PREFIX_PATH', str(prefix))

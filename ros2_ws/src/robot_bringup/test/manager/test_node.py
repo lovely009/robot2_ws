@@ -207,6 +207,7 @@ def test_feedback_tick_runs_even_without_status_subscribers() -> None:
     node._tick()
     assert reconciled == [(('',), {'agent_running': False, 'simulation_running': False,
                                    'firmware_simulation': False,
+                                   'virtual_mcu_simulation': False,
                                    'external_publishers': [], 'motor_ids': [], 'session_id': 0,
                                    'faulted_motor_ids': []})]
 
@@ -317,6 +318,125 @@ def test_agent_autostart_failure_keeps_manager_active(monkeypatch):
     assert 'serial port occupied' in logger.warn.call_args.args[0]
 
 
+def test_tick_auto_connects_hotplugged_stm32_and_reconnects_after_unplug(monkeypatch):
+    from types import SimpleNamespace
+    stm32 = '/dev/serial/by-id/usb-STMicroelectronics_STM32H723VG-if00'
+    ports = []
+    systemd = _all_absent()
+    node = _shell(systemd)
+    values = {'auto_start_agent': True, 'agent_device': '', 'feedback_model': ''}
+    node.get_parameter = lambda name: SimpleNamespace(value=values[name])
+    monkeypatch.setattr('bench_manager.node.enumerate_serial_ports',
+                        lambda: [{'path': p, 'label': p} for p in ports])
+    monkeypatch.setattr('bench_manager.node.os.access', lambda _p, _m: True)
+    monkeypatch.setattr('bench_manager.agent_manager.os.access', lambda _p, _m: True)
+    node.agent = AgentProcessManager(
+        port_provider=lambda: [{'path': p, 'label': p} for p in ports],
+        systemd=node._systemd)
+
+    # 启动时未插板：保持未启动
+    node._tick()
+    assert node.agent.status()['state'] == 'stopped'
+
+    # 热插拔接入 STM32：_tick 自动拉起 Agent
+    ports.append(stm32)
+    node._tick()
+    assert node.agent.status()['state'] == 'running'
+    assert node.agent.status()['device'] == stm32
+    assert node.agent.status()['auto_started'] is True
+
+    # 拔出控制板并消抖 2 次：自动停止残留 Agent，但保持 auto_start_agent=True
+    ports.clear()
+    node._tick()
+    assert node.agent.status()['state'] == 'running'
+    node._tick()
+    assert node.agent.status()['state'] == 'stopped'
+    assert values['auto_start_agent'] is True
+
+    # 控制板重启/重新接入后自动重连
+    ports.append(stm32)
+    node._tick()
+    assert node.agent.status()['state'] == 'running'
+    assert node.agent.status()['device'] == stm32
+
+
+def test_manual_stop_pauses_auto_connect_until_replug_or_manual_start(monkeypatch):
+    from types import SimpleNamespace
+    from bench_msgs.srv import StartAgent, StopAgent
+    stm32 = '/dev/serial/by-id/usb-STMicroelectronics_STM32H723VG-if00'
+    ports = [stm32]
+    systemd = _all_absent()
+    node = _shell(systemd)
+    values = {'auto_start_agent': True, 'agent_device': '', 'feedback_model': ''}
+    node.get_parameter = lambda name: SimpleNamespace(value=values[name])
+    monkeypatch.setattr('bench_manager.node.enumerate_serial_ports',
+                        lambda: [{'path': p, 'label': p} for p in ports])
+    monkeypatch.setattr('bench_manager.node.os.access', lambda _p, _m: True)
+    monkeypatch.setattr('bench_manager.agent_manager.os.access', lambda _p, _m: True)
+    node.agent = AgentProcessManager(
+        port_provider=lambda: [{'path': p, 'label': p} for p in ports],
+        systemd=node._systemd)
+
+    node._tick()
+    assert node.agent.status()['state'] == 'running'
+
+    response = node._on_stop_agent(None, StopAgent.Response())
+    assert response.ok is True
+    assert node.agent.status()['state'] == 'stopped'
+
+    # 同一控制板未拔插时，手动停止后不会自动重连
+    node._tick()
+    assert node.agent.status()['state'] == 'stopped'
+
+    # 拔出再重新插入控制板后恢复自动连接
+    ports.clear()
+    node._tick()
+    ports.append(stm32)
+    node._tick()
+    assert node.agent.status()['state'] == 'running'
+
+    # 再次手动停止，然后手动启动应解除暂停
+    assert node._on_stop_agent(None, StopAgent.Response()).ok is True
+    assert node._on_start_agent(SimpleNamespace(device=stm32), StartAgent.Response()).ok is True
+    assert node._agent_auto_paused_ports is None
+
+
+def test_tick_auto_connect_backs_off_on_failure_and_skips_virtual_mcu(monkeypatch):
+    from types import SimpleNamespace
+    stm32 = '/dev/serial/by-id/usb-STMicroelectronics_STM32H723VG-if00'
+    now = [10.0]
+    attempts = []
+    systemd = _all_absent()
+    node = _shell(systemd)
+    values = {'auto_start_agent': True, 'agent_device': '', 'feedback_model': ''}
+    node.get_parameter = lambda name: SimpleNamespace(value=values[name])
+    monkeypatch.setattr('bench_manager.node.time.monotonic', lambda: now[0])
+    monkeypatch.setattr('bench_manager.node.enumerate_serial_ports',
+                        lambda: [{'path': stm32, 'label': stm32}])
+    monkeypatch.setattr('bench_manager.node.os.access', lambda _p, _m: True)
+
+    def fail_start(device, auto=False):
+        attempts.append((now[0], device, auto))
+        raise PermissionError('no dialout')
+
+    monkeypatch.setattr(node.agent, 'start', fail_start)
+
+    node._tick()
+    now[0] = 11.0
+    node._tick()  # 退避期内不重试
+    assert len(attempts) == 1
+    now[0] = 13.5
+    node._tick()  # 退避到期后重试
+    assert len(attempts) == 2
+
+    # virtual_mcu 仿真运行时不自动拉起硬件 Agent
+    now[0] = 20.0
+    monkeypatch.setattr(node.simulation, 'status', lambda: {
+        'state': 'running', 'config': {'controller_mode': 'virtual_mcu'}, 'returncode': None})
+    node._tick()
+    assert len(attempts) == 2
+
+
 def test_configure_fails_fast_without_a_user_manager() -> None:
     """没有 systemd user manager 就没法承载会话——在 configure 阶段就说清楚。
 
@@ -369,7 +489,7 @@ def test_unit_log_accepts_contract_units(unit: str) -> None:
     response = BenchManager._on_get_unit_log(node, _Request(), _Response())
 
     assert response.ok
-    assert ['journalctl', '--user', '-u', unit, '-n', '40',
+    assert ['journalctl', '--user', '-b', '-u', unit, '-n', '40',
             '--output=cat', '--no-pager'] in systemd.commands()
 
 
@@ -501,10 +621,9 @@ def test_configure_subscribes_to_real_control_status_without_creating_a_ros_grap
     node.create_service = lambda kind, name, callback: services.append(name)
     node.create_timer = lambda *args: object()
     assert node.on_configure(None) is TransitionCallbackReturn.SUCCESS
-    from firmware_msgs.msg import MotorSystemState, NeckServoState
+    from firmware_msgs.msg import MotorSystemState
     from rclpy.qos import qos_profile_sensor_data
     assert subscriptions == [(MotorSystemState, '/motor/state', node._on_motor_state, qos_profile_sensor_data),
-                             (NeckServoState, '/neck/state', node._on_neck_state, qos_profile_sensor_data),
                              (String, '/control/status', node._on_control_status, 10)]
     assert '/bench/start_gravity_feedforward' in services
     assert '/bench/stop_gravity_feedforward' in services

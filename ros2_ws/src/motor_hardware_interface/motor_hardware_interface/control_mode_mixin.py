@@ -97,7 +97,13 @@ class _ControlModeMixin:
             measured = self._measured()
             msg = JointState(name=list(angles), position=list(angles.values()))
             msg.header.stamp = self.get_clock().now().to_msg()
-            self.mapping.joint_target(msg, measured, self.get_clock().now().nanoseconds)
+            follow_active = (
+                getattr(self, '_mode', '') in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            self.mapping.joint_target(
+                msg, measured, self.get_clock().now().nanoseconds,
+                reset_guard=not follow_active, dry_run=True)
         return {
             'enabled': enabled,
             'max_error_deg': max_error_deg,
@@ -163,17 +169,24 @@ class _ControlModeMixin:
         return True
 
     def _enter_enable_hold(self):
-        def build(measured, now):
+        def build(measured, now, *, dry_run=False):
             msg = JointState(
                 name=list(self.mapping.joint_names),
                 position=[measured[n].position for n in self.mapping.joint_names],
             )
             msg.header.stamp = self.get_clock().now().to_msg()
-            output = self.mapping.joint_target(msg, measured, now, commanded=set())
-            self._follow_targets = {
-                name: Axis(value) for name, value in zip(output.name, output.position)
-            }
-            self._follow_commanded = set()
+            follow_active = (
+                getattr(self, '_mode', '') in ('follow', 'return')
+                or 'follow_controller' in getattr(self, '_active', ())
+            )
+            output = self.mapping.joint_target(
+                msg, measured, now, commanded=set(),
+                reset_guard=not follow_active, dry_run=dry_run)
+            if not dry_run:
+                self._follow_targets = {
+                    name: Axis(value) for name, value in zip(output.name, output.position)
+                }
+                self._follow_commanded = set()
             return output
         self._enable_hold = True
         if not self._submit('follow', build):
@@ -225,7 +238,7 @@ class _ControlModeMixin:
             request.header.stamp = self._motor_state_stamp
         eligible_ids = getattr(self.mapping, 'gravity_eligible_motor_ids', None)
         prev_mode = getattr(self, '_policy_mode', 'default')
-        reset_spring = prev_mode == 'return' and mode != 'return'
+        gravity_active = mode in ('gravity', 'return') or getattr(self, '_gravity_enabled', None) is True
         return_cfg = getattr(self, '_return_mode', {}) or {}
         locked_groups = set(return_cfg.get('locked_groups') or ())
         max_error_deg = float(return_cfg.get('max_error_deg', 5.0) or 5.0)
@@ -241,11 +254,17 @@ class _ControlModeMixin:
             gains = self.mapping.policy_defaults.get(mid) or {}
             kp_def = float(gains.get('kp', 0.0) or 0.0)
             kd_def = float(gains.get('kd', 0.0) or 0.0)
+            is_eligible = eligible_ids is None or mid in eligible_ids
+            default_cap = (
+                _default_spring_cap(self.mapping, mid)
+                if (gravity_active and is_eligible)
+                else MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+            )
             if mode == 'return':
                 if group_by_mid.get(mid) in locked_groups or mid in excluded_ids:
                     kp = kp_def
                     kd = kd_def
-                    spring_cap = (_default_spring_cap(self.mapping, mid)
+                    spring_cap = (default_cap
                                   if prev_mode == 'return'
                                   else MotorPolicyTarget.SPRING_TORQUE_KEEP)
                 elif max_return_torque <= 0.0:
@@ -261,23 +280,31 @@ class _ControlModeMixin:
                     kd = kd_def * kd_scale
                     spring_cap = float(max_return_torque)
             else:
-                use_gravity_gains = mode == 'gravity' and (eligible_ids is None or mid in eligible_ids)
+                use_gravity_gains = mode == 'gravity' and is_eligible
                 kp = 0.0 if use_gravity_gains else kp_def
                 kd = kd_def * GRAVITY_KD_SCALE if use_gravity_gains else kd_def
-                spring_cap = (_default_spring_cap(self.mapping, mid)
-                              if reset_spring else MotorPolicyTarget.SPRING_TORQUE_KEEP)
+                spring_cap = default_cap
             request.targets.append(MotorPolicyTarget(
                 motor_id=mid, enabled=True, kp=kp, kd=kd, confirm_unprotected=True,
                 max_spring_torque_nm=spring_cap))
         return request
 
     def _switch_policy_gains(self, target_mode, epoch, on_done, on_error=None, *, _attempt=0, force=False):
-        if not force and target_mode == self._policy_mode:
+        want_spring_limited = (
+            target_mode in ('gravity', 'return')
+            or getattr(self, '_gravity_enabled', None) is True
+        )
+        if (
+            not force
+            and target_mode == self._policy_mode
+            and getattr(self, '_policy_spring_limited', None) == want_spring_limited
+        ):
             on_done()
             return
         if not self._policy_enabled_ids or self._motor_session_id <= 0:
             if target_mode == 'default':
                 self._policy_mode = 'default'
+                self._policy_spring_limited = False
                 on_done()
             else:
                 (on_error or self._fail)('电机未使能，无法切换刚度策略')
@@ -285,7 +312,14 @@ class _ControlModeMixin:
         if not self._submit_policy.service_is_ready():
             (on_error or self._fail)('电机策略服务 /motor/submit_policy 不可达')
             return
+        # Mark spring-limit cache unknown as soon as an RPC is dispatched so an epoch bump
+        # (e.g. _cancel() while in flight) can never leave a stale cached state behind.
+        self._policy_spring_limited = None
         future = self._submit_policy.call_async(self._build_policy_request(target_mode))
+        def late(_result):
+            if self._policy_enabled_ids:
+                self._policy_mode = 'unknown'
+                self._policy_spring_limited = None
         def done(result):
             if not result.accepted:
                 reason = result.reason or 'MCU 拒绝刚度策略切换'
@@ -302,5 +336,9 @@ class _ControlModeMixin:
                     return
                 raise ValueError(reason)
             self._policy_mode = target_mode
+            self._policy_spring_limited = want_spring_limited
+            self._policy_sync_seq = getattr(self, '_policy_sync_seq', 0) + 1
+            if hasattr(self, '_publish_status'):
+                self._publish_status(only_if_changed=True)
             on_done()
-        self._watch(future, epoch, '切换电机刚度策略', done, on_error=on_error)
+        self._watch(future, epoch, '切换电机刚度策略', done, late=late, on_error=on_error)

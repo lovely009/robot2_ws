@@ -203,18 +203,20 @@ static bool cerb_decode_frame(const motor_protocol_model_profile_t *profile,
     return true;
   }
 
-  motor_protocol_joint_state_t wire = {0.0, 0.0, 0.0};
-  if (!motor_protocol_unpack_cerb_feedback(frame->data, frame->dlc, &wire)) {
+  float pos_rad = 0.0f;
+  float motor_vel_rad_s = 0.0f;
+  float current_a = 0.0f;
+  if (!motor_protocol_unpack_cerb_feedback_f(
+      frame->data, frame->dlc, &pos_rad, &motor_vel_rad_s, &current_a)) {
     return false;
   }
   out->has_motion_state = true;
-  out->position_rad = (float)wire.position; // 关节侧原样
-  out->current_a = (float)wire.effort;      // codec 暂存 Iq(A)
+  out->position_rad = pos_rad; // 关节侧原样
+  out->current_a = current_a;  // codec 暂存 Iq(A)
   if (profile != NULL && profile->gear_ratio > 0.0f) {
-    out->velocity_rad_s =
-        (float)(wire.velocity / profile->gear_ratio); // 电机侧 → 关节侧
-    out->effort_nm = (float)(wire.effort * profile->torque_constant_nm_per_amp *
-        profile->gear_ratio * profile->gear_efficiency);
+    out->velocity_rad_s = motor_vel_rad_s / profile->gear_ratio; // 电机侧 → 关节侧
+    out->effort_nm = current_a * profile->torque_constant_nm_per_amp *
+        profile->gear_ratio * profile->gear_efficiency;
   } else {
     out->velocity_rad_s = NAN;
     out->effort_nm = NAN;
@@ -240,23 +242,12 @@ static bool cerb_encode_mit_command(const motor_protocol_model_profile_t *profil
     return false;
   }
   // 命令为关节侧量，速度不乘减速比；反馈侧 RPM 换算才除以减速比。
-  motor_protocol_joint_command_t wire = {0};
-  wire.position = intent->position_rad;
-  wire.velocity = intent->velocity_rad_s;
-  wire.kp = intent->kp;
-  wire.kd = intent->kd;
-  wire.feedforward = intent->effort_nm;
-  const motor_protocol_cerb_limits_t limits = {
-    profile->mit_position_limit_rad,
-    profile->mit_velocity_limit_rad_s,
-    profile->mit_torque_limit_nm,
-    profile->mit_kp_limit,
-    profile->mit_kd_limit,
-  };
-  memset(out, 0, sizeof(*out));
   out->bus_index = bus_index;
   out->tx_class = MOTOR_PROTOCOL_TX_CLASS_P1;
+  out->tx_slot = 0U;
   out->node = (uint8_t)node;
+  out->aggregate_only = false;
+  out->valid_until_tick_ms = 0U;
   if (motor_protocol_cerb_single_node_valid(node)) {
     // 命令 ID 走 motor_protocol.h 的规范推导（唯一来源，勿内联重算）。
     if (!motor_protocol_cerb_command_id(node, &out->can_id)) {
@@ -273,8 +264,12 @@ static bool cerb_encode_mit_command(const motor_protocol_model_profile_t *profil
   out->is_fd = true;
   out->is_extended = false;
   out->is_brs = true;
-  if (!motor_protocol_pack_cerb_mit_frame(&wire, &limits, intent->enable,
-      out->data)) {
+  if (!motor_protocol_pack_cerb_mit_frame_f(
+      intent->position_rad, intent->velocity_rad_s,
+      intent->kp, intent->kd, intent->effort_nm,
+      profile->mit_position_limit_rad, profile->mit_velocity_limit_rad_s,
+      profile->mit_torque_limit_nm, profile->mit_kp_limit, profile->mit_kd_limit,
+      intent->enable, out->data)) {
     return false;
   }
   return true;

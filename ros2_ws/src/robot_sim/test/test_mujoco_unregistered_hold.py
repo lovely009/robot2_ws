@@ -24,7 +24,7 @@ def hold_module(monkeypatch):
 
 
 MODEL = Path(__file__).parents[2] / (
-    "robot_description/models/full_body_robot/mujoco/full_body_robot.xml")
+    "robot_description/models/robot2/mujoco/robot2.xml")
 WAIST_INPUTS = ["waist_flange_plus_x", "waist_flange_minus_x"]
 HIPS_INPUTS = ["hips_flange_plus_x", "hips_flange_minus_x"]
 GROUPS = [

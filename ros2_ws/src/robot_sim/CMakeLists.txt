@@ -103,6 +103,8 @@ install(PROGRAMS
   scripts/mujoco_command_mapping.py
   scripts/mujoco_joint_position.py
   scripts/mujoco_unregistered_hold.py
+  scripts/virtual_mcu_bridge.py
+  scripts/virtual_neck_bridge.py
   DESTINATION lib/${PROJECT_NAME})
 ament_export_targets(export_robot_sim HAS_LIBRARY_TARGET)
 ament_export_include_directories(include)
@@ -118,6 +120,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_mujoco_position_input test/test_mujoco_position_input.py)
   ament_add_pytest_test(test_mujoco_unregistered_hold test/test_mujoco_unregistered_hold.py)
   ament_add_pytest_test(test_simulation_config test/test_simulation_config.py)
+  ament_add_pytest_test(test_virtual_mcu_bridge test/test_virtual_mcu_bridge.py)
   ament_add_gtest(test_package_surface test/test_package_surface.cpp)
   target_compile_features(test_package_surface PUBLIC cxx_std_17)
   target_include_directories(test_package_surface PRIVATE include)

@@ -1377,8 +1377,7 @@ static void test_cerb_direction_write_frames() {
 }
 
 // 保存事务（SAVE_DEVICE_FLASH）：0x2539 保存码按"哪些槽位脏"选表，全部无应答、
-// 发完即推进。**写事务里不再跟保存阶段**——"写"与"保存"是两次独立动作
-// （见 docs/plans/active/param-authority-reversal-design.md §3.2）。
+// 发完即推进。**写事务里不再跟保存阶段**——"写"与"保存"是两次独立动作。
 static void test_cerb_save_flash_transaction() {
   const motor_protocol_model_profile_t *profile = nullptr;
   assert(find_profile("cerb_r58_101", &profile));

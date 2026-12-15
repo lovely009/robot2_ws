@@ -1,4 +1,4 @@
-# 单台电机的合并控制与诊断状态（Schema 7）。
+# 单台电机的合并控制与诊断状态（Schema 8）。
 # 控制生命周期（ROS 2 控制授权态）与设备生命周期（内核九态）正交，各自独立命名。
 uint8 CONTROL_LIFECYCLE_UNKNOWN=0
 uint8 CONTROL_LIFECYCLE_UNCONFIGURED=1

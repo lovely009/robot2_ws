@@ -1,8 +1,8 @@
 # Robot2
 
-ROS 2 Humble 机器人控制工程，包含 STM32/micro-ROS 固件、传动模型、MuJoCo 仿真和网页工作台。
+ROS 2 Humble 机器人控制工程。当前整机为 40 自由度：37 台 CAN 电机（CAN1～CAN4，MCU 命令 500 Hz、反馈 200 Hz）及 3-DOF / 8-舵机 UART9 颈部。
 
-电机控制链为 `JTC / follow_controller → MicroRosSystem → micro_ros_agent → MCU → 电机`。主机生成周期目标，MCU 执行目标并处理本地故障和超时。
+固件与主机共用 firmware_msgs **Schema 8**。控制链为 `JTC / JointFollowController → MicroRosSystem → micro_ros_agent → MCU → 电机`；颈部由独立 `neck_controller` 控制。
 
 ## 目录
 
@@ -20,6 +20,15 @@ ROS 2 Humble 机器人控制工程，包含 STM32/micro-ROS 固件、传动模�
 | `bvh_broadcaster` | BVH 回放与离线动作映射 |
 
 模型位于 `ros2_ws/src/robot_description/models`。主机、Agent 与 STM32 固件共用 `firmware_msgs`（Schema 8，版本定义于 `MotorSystemState.msg` 与 `MotorDeviceInfo.msg`）；纯主机台架服务位于 `bench_msgs`，上游图内省消息位于 `micro_ros_msgs`。
+
+## 当前控制架构
+
+- 单端口 FastAPI BFF（默认 8080）同时提供网页和 WebSocket `/ws`，写操作与 WebSocket 均校验 Origin 和控制 Lease。
+- `control_arbiter` 提供单控制器租约，默认 10 s TTL；超时、抢占或释放会停止控制。
+- `neck_controller` 控制 3-DOF / 8-舵机 UART9 颈部；`action_player` 使用 C2 平滑的 BVH 播放。
+- `JointFollowController` 使用 S-curve jerk-limited `PositionProfile` 发布 `~/command_state`（50 Hz），并接受 `follow_velocity_limits` 限速。
+- 自碰撞保护包含 200 Hz、20 mm 的 L1 弹性避让，以及 25 mm/20 mm 的 L2 跟随保护；L2 会锚定实时 `command_state`。
+- 电机使能后默认自动开启重力补偿和碰撞检测。Release Hold 只在重力补偿开启时出现，用于干净返回零重力状态。
 
 ## 构建与启动
 
@@ -50,6 +59,8 @@ ros2 launch robot_bringup robot.launch.py
 - MCU 容量和频率在 `micro_ros_firmware/include/firmware_config.h` 配置。W25 电机记录在启动时读取。
 
 控制器、轨迹插值和限位参数见 [motor_hardware_interface](ros2_ws/src/motor_hardware_interface/README.md)。模拟电机和 HIL 用法见 [robot_sim](ros2_ws/src/robot_sim/README.md)。
+
+维护工具包括 [tools/motor_tui](tools/motor_tui)、[tools/mujoco_zh](tools/mujoco_zh/README.md)、[scripts/sync_dev_to_main.sh](scripts/sync_dev_to_main.sh) 和板端 [scripts/update_board.sh](scripts/update_board.sh)。分支边界与同步规则以 [AGENTS.md](AGENTS.md) 为准。
 
 ## 测试
 

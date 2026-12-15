@@ -1,4 +1,4 @@
-// motor_control 宿主测试：发现与生命周期、命令/轨迹仲裁、配置事务、
+// motor_control 宿主测试：发现与生命周期、命令快照仲裁、配置事务、
 // 参数比对、限值钳制与安全帧重试。含内部状态白盒断言。
 // tick 为 MCU 单调毫秒，支持 uint32 回绕。
 
@@ -4146,7 +4146,7 @@ static void test_device_param_view_exposes_record() {
 }
 
 // 参数视图要把"两行"（固件记录 / 驱动板回读）和两张位图都端出来：
-// DeviceParamReport 靠它填。两行必须同一把尺子（关节侧 SI：rad / rad/s / N·m），
+// DeviceParamEntry 靠它填。两行必须同一把尺子（关节侧 SI：rad / rad/s / N·m），
 // 否则人没法逐格对，两行就成了两串不可比的数字。
 static void test_param_view_carries_report_fields() {
   motor_control_context_t ctx;
@@ -4382,7 +4382,7 @@ static void test_copy_topology() {
 }
 
 // ---------------------------------------------------------------------------
-// 多点轨迹（MotorTrajectory）：归属仲裁、段内插值、通道级 freshness
+// 命令快照测试助手：双电机激活与 Vaxor 心跳
 // ---------------------------------------------------------------------------
 
 static void bring_two_active(motor_control_context_t *ctx, uint16_t first,
@@ -4407,7 +4407,6 @@ static void feed_vaxor_heartbeat(motor_control_context_t *ctx, uint16_t first,
   motor_control_on_raw_frame(ctx, &f);
 }
 
-// 轨迹在播期间是所属电机的唯一命令权威：快照对它既不下发也不软停。
 static void test_clear_fault_protocol_capability() {
   size_t idx = 0;
   assert(find_profile("cerb_r58_101", &idx));

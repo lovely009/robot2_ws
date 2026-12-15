@@ -1,10 +1,10 @@
 """启动 Ignition Gazebo 仿真：空世界 + 生成模型 + gz_ros2_control 控制器。
 
 模型由 `model:=` 选择（`models/<模型名>/`），默认 `robot2`。
-控制方式（启动完成后；命令个数 = 该模型 `arm_effort_controller` 的关节数）：
+控制方式（启动完成后；命令个数 = 该模型 `arm_effort_controller` 的关节数，robot2 为 40）：
 
   ros2 topic pub --once /arm_effort_controller/commands \\
-    std_msgs/msg/Float64MultiArray "{data: [1.0, 0.0, 0.0, 0.0]}"
+    std_msgs/msg/Float64MultiArray "{data: [1.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}"
 """
 
 import os

@@ -35,3 +35,9 @@
 
 4. **构建与同步**
    - 前端变更后在 `ros2_ws/src/web_host/frontend/` 执行 `npm run check && npm run build`（输出至 `ros2_ws/src/web_host/web/workbench/`），并在 `ros2_ws/` 目录内重编 `web_host` 同步安装树。
+
+## Git 分支与同步规范（dev 与 main 边界）
+
+- **`dev`（全量开发分支）**：保存全量研发资料与源码，包括 STM32 固件（`micro_ros_firmware/`）、MuJoCo/Gazebo/HIL 仿真（`robot_sim/`、`tools/mujoco_zh/`、模型与仿真资产 `mujoco/`、`cad/`、`tools/`、`*.simulation.*`）、全量研发测试以及完整硬件厂商手册、协议和图纸资料（`docs/`）。日常开发通过 PR 合入 `dev`。
+- **`main`（板端部署核心分支）**：**仅保留板端部署所需的核心源码、同步更新的说明文档与必要资料**，核心范围包括 `ros2_ws/src/` 中的非仿真核心包、`README.md`、`AGENTS.md`、`docs/README.md`、`docs/机器人37自由度_关节命名与正方向.xlsx`、`scripts/update_board.sh` 和 `tools/motor_tui*`。不得存放 STM32 固件、仿真/HIL/CAD 资产、过时开发草稿（`docs/architecture/`、`docs/outputs/`、`docs/superpowers/`）或百兆级厂商手册压缩资料。
+- **单向同步流**：通过 `scripts/sync_dev_to_main.sh` 从 `dev` 同步共享核心包与文档至 `main`，并构建板端前端。板端 RK3588 通过 `scripts/update_board.sh` 拉取 `main`、重编变更包并重启 `robot2-workbench.service`。

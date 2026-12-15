@@ -529,8 +529,8 @@ typedef struct {
   // 固件记录原值是上电比对基准；设备回读缺失时，存储投影保留此基准。
   uint16_t record_raw_present;
   uint32_t record_raw[MOTOR_PROTOCOL_PARAM_SLOT_COUNT];
-  // 设备端原值对应的关节侧换算值（与 dev_raw 同槽位索引）：DeviceParamReport
-  // 的"驱动板"那一行。缺失槽位为 NaN。
+  // 设备端原值对应的关节侧换算值（与 dev_raw 同槽位索引）：DeviceParamEntry
+  // 的"驱动板"那一行（dev_*）。缺失槽位为 NaN。
   float dev_si[MOTOR_PROTOCOL_PARAM_SLOT_COUNT];
   // 记录的关节侧换算值："固件"那一行。缺失槽位为 NaN。
   float record_si[MOTOR_PROTOCOL_PARAM_SLOT_COUNT];

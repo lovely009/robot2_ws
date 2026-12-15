@@ -16,7 +16,7 @@
 ## 构建与回放
 
 ```bash
-cd /home/ly/robot2_ws/ros2_ws
+cd <repo>/ros2_ws
 source /opt/ros/humble/setup.bash
 colcon build --packages-select bvh_broadcaster --symlink-install
 source install/setup.bash
@@ -62,7 +62,7 @@ ros2 launch bvh_broadcaster play.launch.py \
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /home/ly/robot2_ws/ros2_ws/install/setup.bash
+source <repo>/ros2_ws/install/setup.bash
 ros2 run bvh_broadcaster retarget_bvh \
   /absolute/path/to/full-body.bvh \
   --urdf /path/to/robot.urdf \
@@ -101,7 +101,7 @@ ros2 launch bvh_broadcaster retarget.launch.py \
 ## 测试
 
 ```bash
-cd /home/ly/robot2_ws/ros2_ws/src/bvh_broadcaster
+cd <repo>/ros2_ws/src/bvh_broadcaster
 python3 -m pytest test
 ```
 

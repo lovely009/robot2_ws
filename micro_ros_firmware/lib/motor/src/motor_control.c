@@ -220,10 +220,9 @@ bool motor_control_bind_profile_ptr(motor_control_context_t *ctx, uint16_t motor
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// 逐电机目标应用（快照通道与轨迹通道共用）
+// 逐电机目标应用（完整命令快照通道）
 //
-// 两条命令源（完整快照 / 多点轨迹）必须共用同一套门禁与钳制：否则会
-// 出现「快照走限位、轨迹不走」这类只有一条路径才有的安全缺口。
+// 所有运动目标都必须共用同一套门禁与钳制，不得绕过限位与授权校验。
 // ---------------------------------------------------------------------------
 
 #define MOTOR_CONTROL_MOTION_FEEDBACK_TIMEOUT_MS 100U
@@ -789,7 +788,7 @@ void motor_control_stop_all(motor_control_context_t *ctx, uint32_t now_ms) {
   for (size_t i = 0; i < ctx->entry_count; ++i) ctx->entries[i].policy_enable = false;
 }
 
-// 租约断流对全部运动源生效；软停后轨迹不因心跳恢复而续播。
+// 租约断流对全部运动源生效；软停后目标不因心跳恢复而自动续播。
 void motor_control_soft_stop_all(motor_control_context_t *ctx, uint32_t now_ms) {
   if (ctx == NULL) return;
   for (size_t i = 0; i < ctx->entry_count; ++i) {

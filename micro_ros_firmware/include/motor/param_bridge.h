@@ -1,4 +1,4 @@
-// 原生配置/策略/设备信息服务桥（Schema 6）。
+// 原生配置/策略/设备信息服务桥（Schema 8）。
 #ifndef PARAM_BRIDGE_H
 #define PARAM_BRIDGE_H
 

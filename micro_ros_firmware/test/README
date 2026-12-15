@@ -43,7 +43,7 @@ DM-MC-Board02 扩展板 H1 接 SPI-CANFD V1.01（MCP2518FD，40 MHz 晶振）。
 
 H1-10 由主板对外电源 `VCC_5V` 供电。主板电源输入规格为 12–24 V，固件启动时默认拉低 PC15（并置 SPI/INT 为防反灌态），检测到外接电源 `VCC_IN >= 8 V` 后再使能，低于 `6.5 V` 经连续采样确认后断电释放引脚；若先仅接 USB 再补上主电源或模块因欠压卡死，运行期 `mcp2518fd_drain` 会按退避自动非阻塞重初始化，连续失败两次后自动拉低 PC15 断电 60 ms 后重新上电恢复，模块缺失或持续故障时按退避拉长重连间隔。
 
-CAN4 使用 SPI3 模式 0、15 MHz，CAN FD 仲裁 1 Mbps、数据 5 Mbps。启动时先确认内部回环收发和 INT，再切换正常模式。探测失败时仍启动三路片内 FDCAN。固件通过 USB 的 Status 和 Info 上报 CAN4 设备时使用 `bus_index=3`，工作台显示 `CAN4 (MCP2518FD)`。schema 4 的原有三组逐路诊断保留 CAN1..3。
+CAN4 使用 SPI3 模式 0、15 MHz，CAN FD 仲裁 1 Mbps、数据 5 Mbps。启动时先确认内部回环收发和 INT，再切换正常模式。探测失败时仍启动三路片内 FDCAN。固件通过 USB 的 Status 和 Info 上报 CAN4 设备时使用 `bus_index=3`，工作台显示 `CAN4 (MCP2518FD)`。Schema 8 的逐路诊断（`ring_drop`/`rx_hw_lost`/`tx_frame_count`/`bus_off_count`）覆盖 CAN1..4。
 
 SWD 可在主控运行时读取 ELF 中的 `g_can4_diag`。阶段 `ONLINE` 表示回环通过并已进入正常模式。`tx_submitted` 统计进入硬件 FIFO 的帧，`rx_frames` 和 `last_rx_id` 记录正常模式收到的标准数据帧。
 

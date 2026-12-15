@@ -235,7 +235,7 @@ def _mjcf_actuator_joints(root):
 
 @pytest.mark.parametrize("model_dir", _mujoco_model_dirs(), ids=_model_ids)
 def test_mujoco_model_matches_urdf_joints(model_dir):
-    """MJCF 是**独立生成件**（tools/build_mujoco_model.py），网格与执行器关节必须完整有效。"""
+    """MJCF 是**独立生成件**（models/robot2/tools/sync_robot2_assets.py），网格与执行器关节必须完整有效。"""
     name = model_dir.name
     mjcf_root = ET.parse(model_dir / "mujoco" / f"{name}.xml").getroot()
 

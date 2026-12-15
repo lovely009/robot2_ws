@@ -17,7 +17,7 @@
 #     reason==3 (MISMATCH)：位图 = **对不上**的槽位（记录有、设备读到的值不同）；
 #     reason==4 (UNVERIFIED)：位图 = **没读到**的槽位（回读未到齐，非值不符）。
 #   槽位号与 firmware 的 device_raw 槽索引一一对应；新增槽位必须同时改这里与
-#   web_host 的 DEV_SLOT_NAMES（web/app.js）。
+#   web_host 前端设备参数面板（DeviceParameters.vue）。
 uint8 EVENT_DISCOVERED=0
 uint8 EVENT_PROFILE_BOUND=1
 uint8 EVENT_PROFILE_REJECTED=2

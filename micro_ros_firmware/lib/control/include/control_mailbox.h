@@ -54,7 +54,7 @@ typedef enum {
   CONTROL_MAILBOX_CONFIG_SET_DIRECTION = 13U,
   // 设备侧保存（仅 CERB，写 0x2539 保存码）：把设备 RAM 里的值落到驱动器
   // flash。**与写分开**——写只改设备 RAM + 固件记录，保存才落盘；两次动作
-  // 之间该台处于「未保存」（DeviceParamReport.record_dirty）。
+  // 之间该台处于「未保存」（DeviceParamEntry.record_dirty）。
   // 载荷 = 待保存槽位位图，非空即可；哪些槽真有厂家保存码由内核按掩码决定。
   CONTROL_MAILBOX_CONFIG_SAVE_DEVICE_FLASH = 14U,
   CONTROL_MAILBOX_CONFIG_SET_T_MAX = 15U,

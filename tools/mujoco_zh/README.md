@@ -7,19 +7,19 @@
 直接打开当前工程的整机模型。
 
 ```bash
-/home/ly/robot2_ws/tools/mujoco_zh/run.sh
+<repo>/tools/mujoco_zh/run.sh
 ```
 
 打开其他模型。
 
 ```bash
-/home/ly/robot2_ws/tools/mujoco_zh/run.sh --mjcf /absolute/path/model.xml
+<repo>/tools/mujoco_zh/run.sh --mjcf /absolute/path/model.xml
 ```
 
 已有 Python Viewer 程序可使用汉化运行环境启动。
 
 ```bash
-/home/ly/robot2_ws/tools/mujoco_zh/python_zh.sh /absolute/path/viewer_script.py
+<repo>/tools/mujoco_zh/python_zh.sh /absolute/path/viewer_script.py
 ```
 
 运行包放在 `~/.cache/robot2-mujoco-zh/runtime`。工作台通过 `robot_sim/launch/mujoco.launch.py` 自动检测此运行包和 Noto CJK 字体，并给 MuJoCo 桥进程加载中文环境。缺少运行包或字体时继续使用原环境。已经运行的仿真需要重新启动才能切换界面语言。上面的脚本也可独立启动 Viewer。
@@ -29,8 +29,8 @@
 使用本机已安装 MuJoCo 3.6.0 的 Python。构建需要 Git、GCC/G++、pkg-config、FreeType 开发文件和 Noto CJK 字体，首次构建需要下载同版本官方源码。
 
 ```bash
-/home/ly/.ros/ros2_control/.venv/bin/python /home/ly/robot2_ws/tools/mujoco_zh/build.py
-/home/ly/robot2_ws/tools/mujoco_zh/python_zh.sh /home/ly/robot2_ws/tools/mujoco_zh/verify.py
+<repo>/.venv/bin/python <repo>/tools/mujoco_zh/build.py
+<repo>/tools/mujoco_zh/python_zh.sh <repo>/tools/mujoco_zh/verify.py
 ```
 
 检查覆盖原生控件标签、六档字号、快捷键和滑块事件，截图写入缓存目录的 `native-ui-*.png`。验证额外使用已安装的 NumPy、Pillow 和 EGL。

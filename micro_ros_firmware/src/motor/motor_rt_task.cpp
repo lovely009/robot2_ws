@@ -43,9 +43,9 @@ static const uint32_t kMotorRtTaskStack = 1024U;
 static const UBaseType_t kMotorRtTaskPrio = 3U;
 static const TickType_t kServicePeriodTicks = pdMS_TO_TICKS(1U);
 static_assert(pdMS_TO_TICKS(1U) > 0U, "1kHz 控制需要至少 1kHz 的 RTOS tick");
-// 默认 2ms/500Hz、可配至 1ms/1kHz：轨迹插值与快照保持每台每边界一条命令。
+// 默认 2ms/500Hz、可配至 1ms/1kHz：快照插值与保持每台每边界一条命令。
 // P1 槽 latest-wins；CERB 出队后聚合为每帧最多 6 轴的 0x210。
-// 按总线动态 0x080 SYNC（全控且新鲜 0Hz / 部分或超龄兜底 50Hz / 空闲按 max(50Hz, 上行)）与 50Hz ROS 上行状态独立；总线负载和 WCET/jitter 需无负载台架验证。
+// 按总线动态 0x080 SYNC（全控且新鲜 0Hz / 部分或超龄兜底 50Hz / 空闲按 max(50Hz, 上行)）与默认 200Hz ROS 运动反馈 / 10Hz 状态上报独立；总线负载和 WCET/jitter 需无负载台架验证。
 
 // 每周期配额，需按台架数据验证。
 static const uint32_t kRxDrainBudgetPerBus = 16U;   // 每 1ms 每总线最多解码帧数

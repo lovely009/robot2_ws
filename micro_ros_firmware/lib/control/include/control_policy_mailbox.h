@@ -38,7 +38,7 @@ typedef struct {
   uint32_t valid_until_tick_ms;
   // 消息级请求号：逐台结果经 /micro_ros_up/events 的 CONFIG_RESULT 回，用它关联。
   uint32_t request_id;
-  // 整条消息共用的代数（见 MotorPolicyArray.msg 的防复权说明）。
+  // 整条消息共用的代数（见 MotorPolicyTarget.msg / SubmitPolicy.srv 的防复权说明）。
   uint32_t policy_generation;
   uint8_t target_count;
   control_policy_target_t targets[CONTROL_POLICY_MAILBOX_MAX_TARGETS];

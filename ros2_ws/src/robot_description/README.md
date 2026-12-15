@@ -14,4 +14,4 @@
 
 这些模型和默认参数不是装配验收记录。修改模型或传动后需重新核验实机映射、方向和限位。`dist/` 与可选 MJCF 是由工具生成的派生产物，未生成时不构成已验证的仿真后端。
 
-`robot2` 是当前工程唯一的整机模型（40 自由度：37 轴全身 CAN 电机 `motor_01..motor_37` + 3 自由度颈部 8 轴 HLS3640M 舵机），包含完全独立的视觉/碰撞网格、运行 URDF、电机映射与传动配置、机械限位块限位及 MuJoCo 仿真资产，详见 [robot2 README](models/robot2/README.md)。
+`robot2` 是当前唯一整机模型（40 自由度：37 轴全身 CAN 电机 `motor_01..motor_37`，分布于 CAN1～CAN4；另有 3 自由度颈部，由 UART9 的 8 台 HLS3640M 舵机实现），包含视觉/碰撞网格、运行 URDF、电机映射与传动配置、机械限位及可选仿真资产，详见 [robot2 README](models/robot2/README.md)。

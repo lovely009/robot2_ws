@@ -142,7 +142,11 @@ function onSliderUnlockChange() {
   manualNotice.value = null;
   if (!slidersUnlocked.value) {
     cancelAllRows();
-    if (!simulationSelected() && store.commandStatus.data?.mode === "follow") {
+    if (
+      !simulationSelected()
+      && store.commandStatus.data?.mode === "follow"
+      && store.commandStatus.data?.gravity_enabled === true
+    ) {
       releaseHold();
     }
   }

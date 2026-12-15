@@ -30,14 +30,30 @@ private:
     std::size_t count{0};
     std::array<double, kMaxJoints> position{};
   };
+  struct CommandStateSample {
+    int64_t stamp_ns{0};
+    int64_t target_stamp_ns{0};
+    std::size_t count{0};
+    bool active{false};
+    std::array<double, TargetSample::kMaxJoints> position{};
+    std::array<double, TargetSample::kMaxJoints> velocity{};
+  };
+  void publish_command_state_rt(int64_t stamp_ns, bool active);
+  bool read_command_state_nonrt(CommandStateSample &out) const;
+
   realtime_tools::RealtimeBuffer<TargetSample> target_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr subscription_;
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr command_state_pub_;
+  rclcpp::TimerBase::SharedPtr command_state_timer_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_;
   int64_t activation_stamp_{0}, target_stamp_{0};
   std::atomic<int64_t> fault_stamp_{0};
   std::atomic<int> fault_joint_{-1};
+  mutable std::atomic<uint64_t> command_state_seq_{0};
+  CommandStateSample command_state_slot_{};
+  double jerk_smoothing_s_{0.05};
   bool active_{false};
 };
 }  // namespace motor_hardware_interface

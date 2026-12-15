@@ -117,6 +117,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._follow_commanded = set()
         self._follow_stamp = 0
         self._last_published_follow_ns = 0
+        self._follow_cmd_state_sample = None
+        self._follow_cmd_state_received = 0.0
         self._return_hot_seq = 0
         self._last_trajectory_state = TrajectoryStateSnapshot()
         self._waits, self._runs, self._switching = [], [], set()
@@ -129,6 +131,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._motor_state_received = 0.0
         self._policy_enabled_ids = set()
         self._enable_hold = False
+        self._enable_hold_reason = '整机使能位置保持中'
         self._pending_enable_hold = False
         self._policy_mode = 'default'
         self._policy_spring_limited = False
@@ -179,6 +182,10 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._feedback_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(
             JointState, '/host_control/joint_states', self._on_feedback,
+            qos_profile_sensor_data, callback_group=self._feedback_group)
+        self.create_subscription(
+            JointState, '/host_control/follow_controller/command_state',
+            self._on_follow_command_state,
             qos_profile_sensor_data, callback_group=self._feedback_group)
         # 始终监听 /joint_states 以吸收独立子系统（如 neck_controller）或仿真发布的外部关节姿态，供自碰撞单向避让。
         self.create_subscription(
@@ -384,6 +391,49 @@ class WorkbenchControl(_ControlModeMixin, Node):
         if self._joint_pub:
             self._joint_pub.publish(message)
 
+    def _on_follow_command_state(self, message):
+        if len(message.name) != len(message.position) or len(message.name) != len(message.velocity):
+            return
+        now = time.monotonic()
+        with self._feedback_lock:
+            self._follow_cmd_state_sample = message
+            self._follow_cmd_state_received = now
+
+    def _follow_controller_state(self, now_ns):
+        with self._feedback_lock:
+            sample = getattr(self, '_follow_cmd_state_sample', None)
+            received = getattr(self, '_follow_cmd_state_received', 0.0)
+        if sample is None or (time.monotonic() - received) > 0.25:
+            return None
+        st_ns = stamp_ns(sample.header.stamp)
+        if st_ns <= 0 or st_ns < self._input_floor_ns:
+            return None
+        if abs(now_ns - st_ns) > FRESH_NS:
+            return None
+        try:
+            applied_target_ns = int(sample.header.frame_id) if sample.header.frame_id else 0
+        except ValueError:
+            applied_target_ns = 0
+        pos = {}
+        vel = {}
+        for name, p, v in zip(sample.name, sample.position, sample.velocity):
+            if math.isfinite(p) and math.isfinite(v):
+                pos[name] = float(p)
+                vel[name] = float(v)
+        if not pos:
+            return None
+        synced = (
+            self._last_published_follow_ns > 0
+            and applied_target_ns == self._last_published_follow_ns
+        )
+        return {
+            'position': pos,
+            'velocity': vel,
+            'stamp_s': st_ns * 1e-9,
+            'target_stamp_ns': applied_target_ns,
+            'synced': synced,
+        }
+
     def _on_external_joint_states(self, message):
         if len(message.name) != len(message.position) or not message.name:
             return
@@ -468,10 +518,14 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._follow_stamp = 0
         if reset_guard:
             self._last_published_follow_ns = 0
+            with self._feedback_lock:
+                self._follow_cmd_state_sample = None
+                self._follow_cmd_state_received = 0.0
             if getattr(self.mapping, 'follow_collision_guard', None) is not None:
                 self.mapping.follow_collision_guard.reset()
         self._return_hot_seq += 1
         self._enable_hold = False
+        self._enable_hold_reason = '整机使能位置保持中'
 
     def _build_follow(self, measured, now, *, dry_run=False):
         if self._pending_follow is None:
@@ -480,9 +534,11 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._mode in ('follow', 'return')
             or 'follow_controller' in getattr(self, '_active', ())
         )
+        ctrl_state = self._follow_controller_state(now) if follow_active else None
         return self.mapping.joint_target(
             self._pending_follow, measured, now, commanded=self._follow_commanded,
-            reset_guard=not follow_active, dry_run=dry_run)
+            reset_guard=not follow_active, dry_run=dry_run,
+            controller_state=ctrl_state)
 
     def _publish_follow(self, output):
         if not self._follow_pub.get_subscription_count():
@@ -515,11 +571,14 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._mode in ('follow', 'return')
                 or 'follow_controller' in getattr(self, '_active', ())
             )
+            now_ns = self.get_clock().now().nanoseconds
+            ctrl_state = self._follow_controller_state(now_ns) if follow_active else None
             output = self.mapping.joint_target(
                 message, self._measured(),
-                self.get_clock().now().nanoseconds,
+                now_ns,
                 self._follow_targets, commanded=next_commanded,
-                reset_guard=not follow_active, dry_run=not direct_publish)
+                reset_guard=not follow_active, dry_run=not direct_publish,
+                controller_state=ctrl_state)
         except ValueError as error:
             self._reject_input(error)
             return
@@ -542,7 +601,11 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._reject = ''
                 self._publish_status(only_if_changed=True)
             except ValueError as error:
-                self._fail(str(error))
+                err_text = str(error)
+                if '超出有效时间窗' in err_text or '未严格递增' in err_text:
+                    self._reject_input(error)
+                else:
+                    self._fail(err_text)
         elif not self._submit('follow', self._build_follow):
             self._clear_follow()
 
@@ -661,11 +724,15 @@ class WorkbenchControl(_ControlModeMixin, Node):
                                 ):
                                     cache_ok = False
                 if cache_ok:
-                    self.mapping._interval(
-                        measured, first_point_values, first_dt_s, linear=False,
-                        commanded=commanded_names, after_accel=first_point_accel)
-                    self.mapping.last_clamp_notice = cached_notice
-                    return output
+                    try:
+                        self.mapping._interval(
+                            measured, first_point_values, first_dt_s, linear=False,
+                            commanded=commanded_names, after_accel=first_point_accel)
+                    except ValueError:
+                        cache_ok = False
+                    else:
+                        self.mapping.last_clamp_notice = cached_notice
+                        return output
             try:
                 output = self.mapping.joint_trajectory(message, measured, received_at_ns)
             except ValueError as error:
@@ -696,7 +763,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._pending_enable_hold = False
         self._submit('trajectory', build, state, raw_linear=raw_linear)
 
-    def _submit(self, mode, build, state=None, *, raw_linear=False):
+    def _submit(self, mode, build, state=None, *, raw_linear=False, reset_follow=False):
         try:
             if self._connected_clients == 0 or self._stopping or self._busy:
                 raise ValueError('客户端归零或控制切换尚未完成')
@@ -733,7 +800,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._runs.append(run)
         def ready():
             self._watch(self._list.call_async(ListControllers.Request()), epoch, '查询控制器',
-                lambda response: self._prepare(response, mode, build, run, epoch))
+                lambda response: self._prepare(
+                    response, mode, build, run, epoch, reset_follow=reset_follow))
         self._cancel_handles(epoch, ready)
         self._publish_status()
         return True
@@ -757,11 +825,18 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 raise ValueError(f'{name} 实际占用接口与配置不一致')
         return controllers, desired
 
-    def _prepare(self, response, mode, build, run, epoch):
+    def _prepare(self, response, mode, build, run, epoch, *, reset_follow=False):
         controllers, desired = self._controllers(response, mode)
         self._active = [name for name in self.motion_names if controllers[name].state == 'active']
         build(self._measured(), self.get_clock().now().nanoseconds, dry_run=True)
+        need_reset_follow = (
+            reset_follow
+            and 'follow_controller' in desired
+            and controllers['follow_controller'].state == 'active'
+        )
         activate = [n for n in desired if controllers[n].state != 'active']
+        if need_reset_follow and 'follow_controller' not in activate:
+            activate.append('follow_controller')
         deactivate = [n for n in self.motion_names if n not in desired and controllers[n].state == 'active']
         def confirm(_=None):
             self._watch(self._list.call_async(ListControllers.Request()), epoch, '确认控制器状态',
@@ -791,8 +866,34 @@ class WorkbenchControl(_ControlModeMixin, Node):
                     self._switching.discard(future)
                 self._fail(reason)
             self._watch(future, epoch, '切换控制器', switched, late=late, on_error=failed)
-        self._switch_policy_gains('return' if mode == 'return' else 'default',
-                                  epoch, proceed, force=(mode == 'return'))
+        def switch_gains():
+            self._switch_policy_gains('return' if mode == 'return' else 'default',
+                                      epoch, proceed, force=(mode == 'return'))
+        if need_reset_follow:
+            reset_req = SwitchController.Request(
+                activate_controllers=[], deactivate_controllers=['follow_controller'],
+                strictness=SwitchController.Request.STRICT, timeout=Duration(sec=1))
+            reset_future = self._switch.call_async(reset_req)
+            self._switching.add(reset_future)
+            def follow_deactivated(result):
+                self._switching.discard(reset_future)
+                if not result.ok:
+                    raise ValueError('STRICT 重置跟随控制器失败')
+                self._last_published_follow_ns = 0
+                if getattr(self.mapping, 'follow_collision_guard', None) is not None:
+                    self.mapping.follow_collision_guard.reset()
+                switch_gains()
+            def reset_late(_):
+                self._switching.discard(reset_future)
+                self._request_stop()
+            def reset_failed(reason):
+                if reset_future.done():
+                    self._switching.discard(reset_future)
+                self._fail(reason)
+            self._watch(reset_future, epoch, '重置跟随控制器', follow_deactivated,
+                        late=reset_late, on_error=reset_failed)
+            return
+        switch_gains()
 
     def _execute(self, response, mode, build, run, epoch):
         controllers, desired = self._controllers(response, mode)
@@ -807,7 +908,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
             self._publish_follow(output)
             self._busy, self._mode = False, mode
             self._reason = ('标准姿态回正中' if mode == 'return'
-                            else '整机使能位置保持中' if self._enable_hold else '连续目标跟随中')
+                            else getattr(self, '_enable_hold_reason', '整机使能位置保持中')
+                            if self._enable_hold else '连续目标跟随中')
             if mode == 'follow' and self._enable_hold and self._can_enter_gravity():
                 self._enter_gravity('零重力模式')
                 return
@@ -1324,8 +1426,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._publish_status(only_if_changed=True)
                 if not self._busy and not self._stopping:
                     if self._mode in ('gravity', 'return') and self._gravity_enabled is False:
-                        self._clear_return_mode_state()
-                        self._release_hold('已关闭重力补偿')
+                        self._exit_gravity_to_hold('已关闭重力补偿')
                     else:
                         self._try_enter_idle_mode()
                         want_spring = self._gravity_enabled is True
@@ -1399,8 +1500,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 self._publish_status(only_if_changed=True)
                 if not self._busy and not self._stopping:
                     if self._mode in ('gravity', 'return') and self._gravity_enabled is False:
-                        self._clear_return_mode_state()
-                        self._release_hold('已关闭重力补偿')
+                        self._exit_gravity_to_hold('已关闭重力补偿')
                     else:
                         self._try_enter_idle_mode()
             self._watch(self._poll_future, epoch, '读取控制器状态', observed)

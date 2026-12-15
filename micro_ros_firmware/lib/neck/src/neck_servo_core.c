@@ -341,14 +341,13 @@ static neck_fault_code_t read_safe_position_retry(
     neck_servo_core_t *core, uint8_t id, int16_t *position, uint8_t attempts) {
   neck_fault_code_t code = NECK_FAULT_FEEDBACK_INVALID;
   for (uint8_t i = 0U; i < attempts; ++i) {
-    bool io_err = false;
-    code = read_encoder_position(core, id, position, &io_err);
-    if (code == NECK_FAULT_NONE) {
-      return position_in_limits(&core->axes[id - 1U], *position)
-                 ? NECK_FAULT_NONE
-                 : NECK_FAULT_FEEDBACK_INVALID;
+    code = read_encoder_position(core, id, position, NULL);
+    if (code == NECK_FAULT_NONE &&
+        position_in_limits(&core->axes[id - 1U], *position)) {
+      return NECK_FAULT_NONE;
     }
-    if (!io_err || core->estop_requested || bus_estop_pending(core)) {
+    code = NECK_FAULT_FEEDBACK_INVALID;
+    if (core->estop_requested || bus_estop_pending(core)) {
       return code;
     }
   }
@@ -819,15 +818,30 @@ static void update_protection(
     neck_servo_core_t *core, uint8_t id,
     const neck_servo_status_packet_t *status) {
   neck_servo_axis_t *axis = &core->axes[id - 1U];
-  const int16_t current_position = neck_servo_decode_signed(get16(status->data));
+  neck_servo_status_packet_t confirmed;
+  int16_t current_position = neck_servo_decode_signed(get16(status->data));
+  uint8_t err_byte =
+      (uint8_t)(status->servo_error |
+                status->data[HLS_STATUS_REGISTER - NECK_SERVO_REG_PRESENT_POSITION_L]);
+  // 单帧越限或磁编码器报错时立即二次回读确认，过滤 8 位校验和偶发误判或总线毛刺；
+  // 若回读超时、再次报错或存在待处理急停，则保持保守判故障。
+  if ((!position_in_limits(axis, current_position) ||
+       (err_byte & HLS_ENCODER_ERROR) != 0U) &&
+      !core->estop_requested && !bus_estop_pending(core)) {
+    if (read_data(core, id, NECK_SERVO_REG_PRESENT_POSITION_L,
+                  NECK_SERVO_READ_DATA_MAX, &confirmed) == NECK_BUS_OK) {
+      status = &confirmed;
+      current_position = neck_servo_decode_signed(get16(status->data));
+      err_byte =
+          (uint8_t)(status->servo_error |
+                    status->data[HLS_STATUS_REGISTER - NECK_SERVO_REG_PRESENT_POSITION_L]);
+    }
+  }
   const uint8_t moving =
       status->data[NECK_SERVO_REG_MOVING - NECK_SERVO_REG_PRESENT_POSITION_L];
   const int32_t delta =
       axis->position_valid ? (int32_t)current_position - (int32_t)axis->position
                            : 0;
-  const uint8_t err_byte =
-      (uint8_t)(status->servo_error |
-                status->data[HLS_STATUS_REGISTER - NECK_SERVO_REG_PRESENT_POSITION_L]);
   axis->servo_error = err_byte;
   if (!position_in_limits(axis, current_position) ||
       (err_byte & HLS_ENCODER_ERROR) != 0U) {
@@ -1390,7 +1404,12 @@ void neck_servo_core_tick(neck_servo_core_t *core) {
   }
   if (!probed && (int32_t)(now - core->next_monitor_ms) >= 0) {
     monitor_one(core);
-    core->next_monitor_ms = bus_now_ms(core) + (1000U / NECK_SERVO_MONITOR_RATE_HZ);
+    const uint32_t period_ms = 1000U / NECK_SERVO_MONITOR_RATE_HZ;
+    uint32_t next_ms = core->next_monitor_ms + period_ms;
+    if ((int32_t)(now - next_ms) >= 0) {
+      next_ms = now + period_ms;
+    }
+    core->next_monitor_ms = next_ms;
   }
   update_startup_state(core);
 }
@@ -1431,7 +1450,7 @@ bool neck_servo_core_apply_motion(
     }
     if (!position_fresh(axis, now)) {
       int16_t current = 0;
-      if (read_safe_position(core, id, &current) != NECK_FAULT_NONE) {
+      if (read_safe_position_retry(core, id, &current, 2U) != NECK_FAULT_NONE) {
         group_fault(core, id, NECK_FAULT_FEEDBACK_INVALID);
         return false;
       }

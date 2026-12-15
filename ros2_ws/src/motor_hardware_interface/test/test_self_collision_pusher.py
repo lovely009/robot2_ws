@@ -145,28 +145,38 @@ def test_follow_collision_guard_hysteresis_and_hold_last_safe(tmp_path: Path):
     assert p_sw['j1'] == pytest.approx(0.0)
 
 
-def test_align_segment_through_obstacle_is_rejected_and_partial_assets_fail_closed(tmp_path: Path):
+def test_align_segment_through_obstacle_is_held_and_partial_assets_fail_closed(tmp_path: Path):
     urdf = tmp_path / 'two_sphere_wide.urdf'
     urdf.write_text(TWO_SPHERE_URDF.replace('lower="-0.2"', 'lower="-0.35"'), encoding='utf-8')
     pusher = SelfCollisionPusher(urdf, urdf)
     groups = [{'name': 'g1', 'motors': [{'id': 1}], 'joints': ['j1']}]
 
     # Start base_pose at j1=0.0 (+50mm clearance), BVH waypoint at j1=-0.30 (+50mm clearance on far side):
-    # Align segment passes straight through j1=-0.15 (-100mm overlap) -> MUST be rejected!
+    # Align segment would sweep through j1=-0.15 (-100mm overlap) -> MUST clamp/hold at base without blocking!
     motion = {'joint_names': ['j1'], 'frame_time': 0.1, 'positions': [[-0.30], [-0.30]]}
-    with pytest.raises(PlannerError) as exc_info:
-        build_bvh_plan(
-            motion,
-            ['j1'],
-            groups,
-            {'j1': 2.0},
-            align_ms=ALIGN_MS,
-            speed=1.0,
-            collision_pusher=pusher,
-            base_pose={'j1': 0.0, 'j2': 0.0},
-            joint_limits_map={'j1': (-0.35, 0.2)},
-        )
-    assert exc_info.value.code == 'self_collision'
+    plan = build_bvh_plan(
+        motion,
+        ['j1'],
+        groups,
+        {'j1': 2.0},
+        align_ms=ALIGN_MS,
+        speed=1.0,
+        collision_pusher=pusher,
+        base_pose={'j1': 0.0, 'j2': 0.0},
+        joint_limits_map={'j1': (-0.35, 0.2)},
+    )
+    assert plan.collision_clamped is True
+    for pt in plan.points:
+        assert pt.positions[0] == pytest.approx(0.0)
+    pos_arr = np.array([pt.positions for pt in plan.points], dtype=np.float64)
+    vel_arr = np.array([pt.velocities for pt in plan.points], dtype=np.float64)
+    acc_arr = np.array([pt.accelerations for pt in plan.points], dtype=np.float64)
+    t_arr = np.array([pt.time_from_start_ns * 1e-9 for pt in plan.points], dtype=np.float64)
+    ok_q, _, _ = pusher.verify_quintic_clearance(
+        pos_arr, vel_arr, acc_arr, t_arr, ['j1'],
+        base_pose={'j1': 0.0, 'j2': 0.0}, adaptive_subset=True, ignore_static=True,
+    )
+    assert ok_q is True
 
     # Incomplete collision asset pair (.rl.urdf without .srdf) MUST raise ValueError (fail closed)
     (tmp_path / 'broken.urdf').write_text(TWO_SPHERE_URDF, encoding='utf-8')
@@ -182,7 +192,7 @@ def test_align_segment_through_obstacle_is_rejected_and_partial_assets_fail_clos
         resolve_collision_assets(req_dir / 'robot2.urdf')
 
 
-def test_bvh_plan_pushes_out_collision_and_fails_closed_when_trapped(tmp_path: Path):
+def test_bvh_plan_pushes_out_collision_and_clamps_when_trapped(tmp_path: Path):
     urdf = tmp_path / 'two_sphere.urdf'
     urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
     pusher = SelfCollisionPusher(urdf, urdf)
@@ -204,12 +214,57 @@ def test_bvh_plan_pushes_out_collision_and_fails_closed_when_trapped(tmp_path: P
         base_pose={'j2': 0.0},
         joint_limits_map={'j1': (-0.2, 0.2)},
     )
-    # Dense 200Hz quintic verification passed -> every waypoint stays >= 1cm clear!
+    # Dense 200Hz quintic verification passed -> every waypoint stays >= 2cm clear!
     for pt in plan.points:
         assert pusher.min_distance({'j1': pt.positions[0], 'j2': 0.0}) >= DEFAULT_L1_MARGIN_M - 5e-4
 
-    # Trapped limits (j1 upper bound pinned at -0.055 -> impossible to clear 1cm) MUST fail closed!
-    with pytest.raises(PlannerError) as exc_info:
+    # Trapped limits (j1 upper bound pinned at -0.042 -> 8mm inside buffer): MUST clamp without blocking,
+    # stay inside box limits, and strictly preserve clearance (>= 8.0mm, zero downward creep).
+    plan_trapped = build_bvh_plan(
+        motion,
+        ['j1'],
+        groups,
+        {'j1': 2.0},
+        align_ms=ALIGN_MS,
+        speed=1.0,
+        collision_pusher=pusher,
+        base_pose={'j1': -0.042, 'j2': 0.0},
+        joint_limits_map={'j1': (-0.2, -0.042)},
+    )
+    assert plan_trapped.collision_clamped is True
+    for pt in plan_trapped.points:
+        assert pt.positions[0] <= -0.042 + 1e-9
+        assert pusher.min_distance({'j1': pt.positions[0], 'j2': 0.0}) >= 0.008 - 1e-4
+    ok_trapped, d_trapped, _ = pusher.verify_quintic_clearance(
+        np.array([pt.positions for pt in plan_trapped.points], dtype=np.float64),
+        np.array([pt.velocities for pt in plan_trapped.points], dtype=np.float64),
+        np.array([pt.accelerations for pt in plan_trapped.points], dtype=np.float64),
+        np.array([pt.time_from_start_ns * 1e-9 for pt in plan_trapped.points], dtype=np.float64),
+        ['j1'],
+        base_pose={'j1': -0.042, 'j2': 0.0},
+        adaptive_subset=True,
+        min_margin_m=0.008 + 3e-4 - 1e-9,
+        ignore_static=True,
+    )
+    assert ok_trapped is True and d_trapped >= 0.008 - 1e-4
+
+    # Pathological cases where box limits force physical penetration (out-of-box start or missing base_pose joint)
+    # MUST NOT return an uncertified penetrating trajectory!
+    with pytest.raises(PlannerError) as exc_outbox:
+        build_bvh_plan(
+            {'joint_names': ['j1'], 'frame_time': 0.1, 'positions': [[-0.06], [-0.06]]},
+            ['j1'],
+            groups,
+            {'j1': 2.0},
+            align_ms=ALIGN_MS,
+            speed=1.0,
+            collision_pusher=pusher,
+            base_pose={'j1': -0.038, 'j2': 0.0},
+            joint_limits_map={'j1': (-0.2, -0.05)},
+        )
+    assert exc_outbox.value.code == 'self_collision'
+
+    with pytest.raises(PlannerError) as exc_missing:
         build_bvh_plan(
             motion,
             ['j1'],
@@ -221,7 +276,7 @@ def test_bvh_plan_pushes_out_collision_and_fails_closed_when_trapped(tmp_path: P
             base_pose={'j2': 0.0},
             joint_limits_map={'j1': (-0.2, -0.055)},
         )
-    assert exc_info.value.code == 'self_collision'
+    assert exc_missing.value.code == 'self_collision'
 
 
 def test_workbench_model_robot2_auto_loads_follow_collision_guard():
@@ -312,7 +367,7 @@ def test_subset_motor_ids_uses_full_measured_posture_and_fails_closed_if_missing
             pose_tilted['waist_roll'] = waist_tilt
             if (
                 sub_wm.collision_pusher.min_distance(pose_neutral) >= 0.015
-                and sub_wm.collision_pusher.min_distance(pose_tilted) < 0.009
+                and sub_wm.collision_pusher.min_distance(pose_tilted) < 0.0
             ):
                 target_roll = float(cand)
                 target_pitch = float(pitch)
@@ -359,8 +414,12 @@ def test_subset_motor_ids_uses_full_measured_posture_and_fails_closed_if_missing
             time_from_start=Duration(sec=1, nanosec=0),
         ),
     ]
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        sub_wm.joint_trajectory(traj, measured_full, now_ns)
+    out_clamped = sub_wm.joint_trajectory(traj, measured_full, now_ns)
+    idx_pitch = out_clamped.joint_names.index('right_shoulder_pitch')
+    idx_roll = out_clamped.joint_names.index('right_shoulder_roll')
+    assert out_clamped.points[-1].positions[idx_pitch] == pytest.approx(0.0)
+    assert out_clamped.points[-1].positions[idx_roll] == pytest.approx(0.0)
+    assert '自碰撞' in sub_wm.last_clamp_notice
 
 
 def test_follow_guard_catches_lagged_measured_sweep_and_independent_axis_l_path(tmp_path: Path):
@@ -482,14 +541,16 @@ def test_follow_guard_catches_exact_position_profile_penetration_when_diagonal_a
     assert d_lin_l >= 0.045, f'expected diagonal & L-paths clear (>=45mm), got {d_lin_l}'
     assert d_prof < -0.05, f'expected exact PositionProfile penetration (<-50mm), got {d_prof}'
 
-    # FollowCollisionGuard MUST reject/block this move when given velocity_limits!
+    # FollowCollisionGuard MUST clamp/hold at safe start instead of passing through penetration or rejecting!
     guard = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010, max_call_delta_rad=1.0)
     limits = {'j1': (-0.5, 0.5), 'j2': (-0.5, 0.5)}
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        guard.guard(
-            target, ['j1'], limits,
-            measured_pose=start, velocity_limits=vel_lim,
-        )
+    out_prof, mod_prof, held_prof = guard.guard(
+        target, ['j1'], limits,
+        measured_pose=start, velocity_limits=vel_lim,
+    )
+    assert mod_prof and held_prof
+    assert out_prof == start
+    assert pusher.min_profile_distance(start, None, out_prof, vel_lim) >= 0.010 - 3e-4
 
 
 def test_workbench_control_cached_trajectory_revalidates_all_segments_when_uncontrolled_joint_moves(
@@ -561,9 +622,29 @@ def test_workbench_control_cached_trajectory_revalidates_all_segments_when_uncon
 
     # Controller switching delay: uncontrolled j2 shifts from 0.17 -> 0.0!
     wm._last_measured_full = {'j1': 0.0, 'j2': 0.0}
-    # Call #2 MUST invalidate cache and reject segment 2 (-100mm penetration at j1=-0.15, j2=0.0)!
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        build(measured, now_ns)
+    # Call #2 MUST invalidate cache and clamp segment 2 (hold at j1=0.0 instead of reaching -0.15)!
+    out2 = build(measured, now_ns)
+    assert len(out2.points) == 2
+    for pt in out2.points:
+        assert pt.positions[0] == pytest.approx(0.0)
+    ok_out2, d_out2, _, _, _, _ = pusher.verify_trajectory_clearance_detailed(
+        np.array([0.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([pt.positions for pt in out2.points], dtype=np.float64),
+        np.array([pt.velocities for pt in out2.points], dtype=np.float64),
+        None,
+        np.array([pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in out2.points], dtype=np.float64),
+        ['j1'],
+        base_pose={'j1': 0.0, 'j2': 0.0},
+        adaptive_subset=True,
+        ignore_static=True,
+    )
+    assert ok_out2 is True and d_out2 >= DEFAULT_L1_MARGIN_M - 3e-4
+    assert '自碰撞' in wm.last_clamp_notice
+    # Call #3 with unchanged posture reuses the clamped cache entry safely and preserves the notice
+    out3 = build(measured, now_ns)
+    assert [pt.positions[0] for pt in out3.points] == [pytest.approx(0.0), pytest.approx(0.0)]
+    assert '自碰撞' in wm.last_clamp_notice
 
 
 def test_workbench_control_subset_reads_production_external_full_state_sources(tmp_path: Path):
@@ -758,14 +839,28 @@ def test_follow_guard_tracks_inflight_commanded_position_profile_when_measured_l
     assert r3_out == t1
 
     # 3-target mid-flight perturbed target counterexample: Call #2 at 650ms sends T1' != T1 while Call #1
-    # could still be executing -> propagated (ep, ev) envelope MUST fail-closed / block unsafe Call #3 at 720ms!
+    # could still be executing -> exact reachable-box tracking MUST still block unsafe T2 by safely holding T1'!
     guard4 = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010, max_call_delta_rad=1.0)
     guard4.guard(t1, ['j1', 'j2'], limits, measured_pose=start, velocity_limits=vel_fast, now_s=0.0)
     t1_perturbed = {'j1': -0.295, 'j2': 0.25}
     guard4.guard(t1_perturbed, ['j1', 'j2'], limits, measured_pose=start, velocity_limits=vel_fast, now_s=0.650)
+    out4, mod4, held4 = guard4.guard(
+        t2, ['j1', 'j2'], limits, measured_pose=start, velocity_limits=vel_fast, now_s=0.720,
+    )
+    assert mod4 and held4 and out4 == t1_perturbed
+
+    # When holding T1' is ALSO unsafe (Call #2 moved j2 toward obstacle and measured lagged on obstacle side),
+    # multi-retarget reachable-box guard MUST fail closed with ValueError.
+    guard5 = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010, max_call_delta_rad=1.0)
+    guard5.guard(t1, ['j1', 'j2'], limits, measured_pose=start, velocity_limits=vel_fast, now_s=0.0)
+    guard5.guard(
+        {'j1': -0.295, 'j2': 0.116}, ['j1', 'j2'], limits,
+        measured_pose=start, velocity_limits=vel_fast, now_s=0.650,
+    )
     with pytest.raises(ValueError, match='自碰撞风险'):
-        guard4.guard(
-            t2, ['j1', 'j2'], limits, measured_pose=start, velocity_limits=vel_fast, now_s=0.720,
+        guard5.guard(
+            t2, ['j1', 'j2'], limits,
+            measured_pose={'j1': 0.0, 'j2': 0.05}, velocity_limits=vel_fast, now_s=0.720,
         )
 
 
@@ -809,11 +904,15 @@ def test_revolute_plus_downstream_prismatic_lever_arm_bound_prevents_sweep_penet
     assert d_cert < 0.0
 
     guard = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010, max_call_delta_rad=4.0)
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        guard.guard(
-            target, ['rev_j'], {'rev_j': (-3.14, 3.14), 'prism_j': (0.0, 0.60)},
-            measured_pose=start, velocity_limits={'rev_j': 2.0, 'prism_j': 2.0}, now_s=0.0,
-        )
+    out_rev, mod_rev, _ = guard.guard(
+        target, ['rev_j'], {'rev_j': (-3.14, 3.14), 'prism_j': (0.0, 0.60)},
+        measured_pose=start, velocity_limits={'rev_j': 2.0, 'prism_j': 2.0}, now_s=0.0,
+    )
+    assert mod_rev is True
+    assert out_rev['rev_j'] < math.pi / 2.0
+    assert pusher.min_profile_distance_certified(
+        start, None, out_rev, {'rev_j': 2.0, 'prism_j': 2.0}, threshold_m=0.010 - 3e-4
+    ) >= 0.010 - 3e-4
 
 
 def test_publish_follow_binds_controller_stamp_to_certification_time_and_rejects_expired(tmp_path: Path):
@@ -1143,7 +1242,7 @@ def test_adaptive_subset_excludes_offline_joints_while_protecting_online_limbs(t
             pose_t = {n: (waist_tilt if n == 'waist_roll' else 0.0) for n in sub_wm.joint_names}
             pose_t['right_shoulder_pitch'] = float(pitch)
             pose_t['right_shoulder_roll'] = float(cand)
-            if sub_wm.collision_pusher.min_distance(pose_t, adaptive_subset=True) < 0.009:
+            if sub_wm.collision_pusher.min_distance(pose_t, adaptive_subset=True) < 0.0:
                 target_roll = float(cand)
                 target_pitch = float(pitch)
                 break
@@ -1160,8 +1259,12 @@ def test_adaptive_subset_excludes_offline_joints_while_protecting_online_limbs(t
             time_from_start=Duration(sec=1, nanosec=0),
         ),
     ]
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        sub_wm.joint_trajectory(traj, measured_tilted, now_ns)
+    out_sub = sub_wm.joint_trajectory(traj, measured_tilted, now_ns)
+    idx_pitch = out_sub.joint_names.index('right_shoulder_pitch')
+    idx_roll = out_sub.joint_names.index('right_shoulder_roll')
+    assert out_sub.points[-1].positions[idx_pitch] == pytest.approx(0.0)
+    assert out_sub.points[-1].positions[idx_roll] == pytest.approx(0.0)
+    assert '自碰撞' in sub_wm.last_clamp_notice
 
     # 3) BVH push_pose / push_bvh_sequence with FULL-URDF CoupledLimits workspace (containing offline
     #    right_wrist_pitch/right_wrist_roll) MUST skip offline coupled groups without KeyError!
@@ -1252,15 +1355,20 @@ def test_escape_recovery_slow_pullback_from_inside_buffer_and_scapula_stiffness(
     assert dt0_s >= max(RECOVERY_MIN_DURATION_S, 0.20 / RECOVERY_MAX_VEL_RAD_S) - 1e-3
     assert '缓慢拉回' in wm.last_clamp_notice
 
-    # 2d) Trajectory moving DEEPER into collision from 5mm -> -0.048 (2mm < recovery floor 3.5mm) MUST STILL REJECT!
+    # 2d) Trajectory moving DEEPER into collision from 5mm -> -0.048 (2mm < recovery floor 3.5mm)
+    #     is clamped/held at measured start (-0.045) without blocking playback!
     traj_deep = JointTrajectory()
     traj_deep.header.stamp = stamp
     traj_deep.joint_names = ['j1']
     traj_deep.points = [
         JointTrajectoryPoint(positions=[-0.048], velocities=[0.0], time_from_start=Duration(sec=1, nanosec=0)),
     ]
-    with pytest.raises(ValueError, match='自碰撞风险'):
-        wm.joint_trajectory(traj_deep, measured, now_ns)
+    out_deep = wm.joint_trajectory(traj_deep, measured, now_ns)
+    assert out_deep.points[0].positions[0] == pytest.approx(-0.045)
+    assert '自碰撞' in wm.last_clamp_notice
+    assert wm.collision_pusher.min_distance(
+        {'j1': out_deep.points[0].positions[0], 'j2': 0.0}
+    ) >= 0.005 - 1e-4
 
 
 def test_lipschitz_trajectory_verification_catches_mid_segment_and_static_collisions_fast(tmp_path: Path):
@@ -1334,5 +1442,493 @@ def test_lipschitz_trajectory_verification_catches_mid_segment_and_static_collis
         assert ok_r2 is True
         assert worst_d >= 0.010
         assert elapsed_ms < 500.0, f'1500-frame stretched trajectory verification too slow: {elapsed_ms:.1f}ms'
+
+
+def test_ratchet_hold_sequence_holds_and_resumes(tmp_path: Path):
+    urdf = tmp_path / 'two_sphere_ratchet.urdf'
+    urdf.write_text(TWO_SPHERE_URDF.replace('lower="-0.2"', 'lower="-0.35"'), encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+
+    seq = np.array([[0.0], [-0.30], [-0.30], [0.05]], dtype=np.float64)
+    held_pos, held_mask, accept_floor, _ = pusher.ratchet_hold_sequence(
+        seq,
+        ['j1'],
+        start=np.array([0.0], dtype=np.float64),
+        base_pose={'j1': 0.0, 'j2': 0.0},
+        adaptive_subset=True,
+    )
+    assert accept_floor == pytest.approx(DEFAULT_L1_MARGIN_M)
+    assert held_mask.tolist() == [False, True, True, False]
+    assert held_pos[0, 0] == pytest.approx(0.0)
+    assert held_pos[1, 0] == pytest.approx(0.0)
+    assert held_pos[2, 0] == pytest.approx(0.0)
+    assert held_pos[3, 0] == pytest.approx(0.05)
+
+
+def test_clamped_trajectories_no_margin_creep_accel_bound_and_nonzero_velocity_braking(tmp_path: Path):
+    """Regression suite for dual-review findings: zero margin creep across trajectories,
+    clamped peak acceleration scaling, non-zero initial velocity short braking hold,
+    and depth-3 fail-closed when fast velocity physically drives deeper penetration.
+    """
+    from builtin_interfaces.msg import Duration, Time
+    from sensor_msgs.msg import JointState
+    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+    urdf = tmp_path / 'two_sphere_reg.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    drv = tmp_path / 'two_sphere_reg_driver.yaml'
+    drv.write_text(
+        'motor_hardware:\n'
+        '  motors:\n'
+        '    m1: {id: 1, joint: j1, command: {kp: 20, kd: 1}}\n'
+        '    m2: {id: 2, joint: j2, command: {kp: 20, kd: 1}}\n',
+        encoding='utf-8',
+    )
+    wm = WorkbenchModel(str(drv), str(urdf))
+    wm.collision_pusher = SelfCollisionPusher(urdf, urdf)
+    now_ns = 10_000_000_000
+    stamp = Time(sec=10, nanosec=0)
+
+    # 1) Zero margin creep over 12 successive clamped trajectories starting at 19.6mm (j1=-0.0304)
+    cur_j1 = -0.0304
+    d_initial = wm.collision_pusher.min_distance({'j1': cur_j1, 'j2': 0.0})
+    assert d_initial == pytest.approx(0.0196, abs=1e-4)
+    for _ in range(12):
+        fb = JointState(name=['j1', 'j2'], position=[cur_j1, 0.0], velocity=[0.0, 0.0], effort=[0.0, 0.0])
+        fb.header.stamp = stamp
+        measured = wm.feedback(fb, now_ns)
+        traj = JointTrajectory()
+        traj.header.stamp = stamp
+        traj.joint_names = ['j1']
+        traj.points = [
+            JointTrajectoryPoint(positions=[cur_j1 - 0.001], velocities=[0.0], time_from_start=Duration(sec=0, nanosec=500_000_000)),
+            JointTrajectoryPoint(positions=[-0.048], velocities=[0.0], time_from_start=Duration(sec=1, nanosec=0)),
+        ]
+        out = wm.joint_trajectory(traj, measured, now_ns)
+        cur_j1 = float(out.points[-1].positions[0])
+        assert wm.collision_pusher.min_distance({'j1': cur_j1, 'j2': 0.0}) >= d_initial - 1e-5
+
+    # 2) Held waypoint -> resume jump must scale time so quintic peak accel <= 3.0 * vel_limit (6.0 rad/s^2)
+    fb_acc = JointState(name=['j1', 'j2'], position=[-0.029, 0.0], velocity=[0.0, 0.0], effort=[0.0, 0.0])
+    fb_acc.header.stamp = stamp
+    meas_acc = wm.feedback(fb_acc, now_ns)
+    traj_acc = JointTrajectory()
+    traj_acc.header.stamp = stamp
+    traj_acc.joint_names = ['j1', 'j2']
+    traj_acc.points = [
+        JointTrajectoryPoint(
+            positions=[-0.031, 0.01], velocities=[0.0, 0.0], accelerations=[0.0, 0.0],
+            time_from_start=Duration(sec=0, nanosec=100_000_000),
+        ),
+        JointTrajectoryPoint(
+            positions=[-0.030, 0.02], velocities=[0.0, 0.0], accelerations=[0.0, 0.0],
+            time_from_start=Duration(sec=0, nanosec=200_000_000),
+        ),
+    ]
+    out_acc = wm.joint_trajectory(traj_acc, meas_acc, now_ns)
+    assert len(out_acc.points) == 2
+    t0 = out_acc.points[0].time_from_start.sec + out_acc.points[0].time_from_start.nanosec * 1e-9
+    t1 = out_acc.points[1].time_from_start.sec + out_acc.points[1].time_from_start.nanosec * 1e-9
+    dt_seg = t1 - t0
+    dp_j2 = abs(out_acc.points[1].positions[1] - out_acc.points[0].positions[1])
+    # Min-jerk (zero V/A) peak accel = (10 / sqrt(3)) * dp / dt^2 <= 3.0 * vl (6.0)
+    peak_a_j2 = (10.0 / math.sqrt(3.0)) * dp_j2 / (dt_seg * dt_seg)
+    assert peak_a_j2 <= 3.0 * wm.limits['j2'][2] + 1e-2
+
+    # 3) Non-zero initial velocity moving toward obstacle uses short braking hold without blocking
+    fb_vel = JointState(name=['j1', 'j2'], position=[-0.025, 0.0], velocity=[-0.05, 0.0], effort=[0.0, 0.0])
+    fb_vel.header.stamp = stamp
+    meas_vel = wm.feedback(fb_vel, now_ns)
+    traj_vel = JointTrajectory()
+    traj_vel.header.stamp = stamp
+    traj_vel.joint_names = ['j1']
+    traj_vel.points = [
+        JointTrajectoryPoint(positions=[-0.06], velocities=[0.0], time_from_start=Duration(sec=1, nanosec=0)),
+    ]
+    out_vel = wm.joint_trajectory(traj_vel, meas_vel, now_ns)
+    dt_brake = out_vel.points[0].time_from_start.sec + out_vel.points[0].time_from_start.nanosec * 1e-9
+    assert dt_brake <= 0.2
+    assert out_vel.points[0].positions[0] == pytest.approx(-0.025)
+    assert '自碰撞' in wm.last_clamp_notice
+
+    # 4) Depth-3 fail-closed when robot is already near contact and fast measured velocity forces deeper penetration
+    fb_fast = JointState(name=['j1', 'j2'], position=[-0.048, 0.0], velocity=[-1.0, 0.0], effort=[0.0, 0.0])
+    fb_fast.header.stamp = stamp
+    meas_fast = wm.feedback(fb_fast, now_ns)
+    traj_fast = JointTrajectory()
+    traj_fast.header.stamp = stamp
+    traj_fast.joint_names = ['j1']
+    traj_fast.points = [
+        JointTrajectoryPoint(positions=[-0.06], velocities=[0.0], time_from_start=Duration(sec=1, nanosec=0)),
+    ]
+    with pytest.raises(ValueError, match='自碰撞风险'):
+        wm.joint_trajectory(traj_fast, meas_fast, now_ns)
+
+    # 5) Live pose inside buffer (13.7mm) with (a) partial base_pose missing an optional joint
+    #    and (b) tiny compliance overshoot (0.0002 rad above box limit) MUST clamp cleanly without rejecting
+    urdf_w = tmp_path / 'two_sphere_13_7.urdf'
+    urdf_w.write_text(TWO_SPHERE_URDF.replace('lower="-0.2"', 'lower="-0.35"'), encoding='utf-8')
+    pusher_w = SelfCollisionPusher(urdf_w, urdf_w)
+    groups_w = [{'name': 'g1', 'motors': [{'id': 1}, {'id': 2}], 'joints': ['j1', 'j2']}]
+    motion_w = {'joint_names': ['j1', 'j2'], 'frame_time': 0.1, 'positions': [[-0.30, 0.0], [-0.30, 0.0]]}
+    plan_partial = build_bvh_plan(
+        motion_w, ['j1', 'j2'], groups_w, {'j1': 2.0, 'j2': 2.0},
+        collision_pusher=pusher_w,
+        base_pose={'j1': -0.0363},
+        joint_limits_map={'j1': (-0.35, 0.2), 'j2': (-0.2, 0.2)},
+    )
+    assert plan_partial.collision_clamped is True
+    assert all(pt.positions[0] == pytest.approx(-0.0363) for pt in plan_partial.points)
+
+    plan_comp = build_bvh_plan(
+        motion_w, ['j1', 'j2'], groups_w, {'j1': 2.0, 'j2': 2.0},
+        collision_pusher=pusher_w,
+        base_pose={'j1': -0.0363, 'j2': 0.0},
+        joint_limits_map={'j1': (-0.35, -0.0365), 'j2': (-0.2, 0.2)},
+    )
+    assert plan_comp.collision_clamped is True
+    assert all(pt.positions[0] == pytest.approx(-0.0365) for pt in plan_comp.points)
+
+    # 6) FollowCollisionGuard first-call inside buffer (trapped limits + tiny encoder vel noise + primitive overlap)
+    #    holds measured_pose or accepts strictly-improving escape without rejecting
+    fg_trap = FollowCollisionGuard(pusher_w, l2_margin_m=0.025, l1_margin_m=0.020)
+    out_fg, mod_fg, held_fg = fg_trap.guard(
+        {'j1': -0.045, 'j2': 0.0},
+        ['j1'],
+        {'j1': (-0.35, -0.0363), 'j2': (-0.2, 0.2)},
+        measured_pose={'j1': -0.0363, 'j2': 0.0},
+        measured_vel={'j1': -0.005, 'j2': 0.0},
+        velocity_limits={'j1': 2.0, 'j2': 2.0},
+    )
+    assert mod_fg is True and held_fg is True
+    assert out_fg['j1'] == pytest.approx(-0.0363)
+
+    # Primitive overlap (d_meas = -5mm) with user moving toward safety (-0.055 -> -0.040, +15mm gain) is accepted!
+    fg_ov = FollowCollisionGuard(pusher_w, l2_margin_m=0.025, l1_margin_m=0.020)
+    out_ov, mod_ov, held_ov = fg_ov.guard(
+        {'j1': -0.040, 'j2': 0.0},
+        ['j1'],
+        {'j1': (-0.35, -0.040), 'j2': (-0.2, 0.2)},
+        measured_pose={'j1': -0.055, 'j2': 0.0},
+        measured_vel={'j1': 0.0, 'j2': 0.0},
+        velocity_limits={'j1': 2.0, 'j2': 2.0},
+    )
+    assert mod_ov is True and held_ov is False
+    assert out_ov['j1'] == pytest.approx(-0.040)
+
+    # Primitive overlap (d_meas = -5mm) pinned at limit holds safely without rejecting
+    fg_ov_hold = FollowCollisionGuard(pusher_w, l2_margin_m=0.025, l1_margin_m=0.020)
+    out_ov_h, mod_ov_h, held_ov_h = fg_ov_hold.guard(
+        {'j1': -0.060, 'j2': 0.0},
+        ['j1'],
+        {'j1': (-0.35, -0.055), 'j2': (-0.2, 0.2)},
+        measured_pose={'j1': -0.055, 'j2': 0.0},
+        measured_vel={'j1': -0.002, 'j2': 0.0},
+        velocity_limits={'j1': 2.0, 'j2': 2.0},
+    )
+    assert mod_ov_h is True and held_ov_h is True
+    assert out_ov_h['j1'] == pytest.approx(-0.055)
+
+
+def test_robot2_wrist_follow_20hz_slider_static_isolation_and_gains():
+    import yaml
+    from robot_transmission import Axis
+    from robot_transmission.coupled_limits import CoupledLimits
+
+    driver, urdf, srdf = _robot2_paths()
+    if not driver.is_file() or not urdf.is_file() or not srdf.is_file():
+        pytest.skip('robot2 assets not available')
+
+    wm = WorkbenchModel(str(driver), str(urdf))
+    cl_doc = yaml.safe_load((driver.parent / 'coupled_limits.yaml').read_text(encoding='utf-8'))
+    coupled = CoupledLimits(cl_doc['coupled_limits'], wm.joint_names)
+    for mid in (13, 14, 22, 23):
+        assert wm.policy_defaults[mid]['kp'] == pytest.approx(0.004)
+        assert wm.policy_defaults[mid]['kd'] == pytest.approx(0.5)
+
+    assert wm.follow_velocity_limits['left_wrist_pitch'] == pytest.approx(0.85)
+    assert wm.follow_velocity_limits['right_wrist_pitch'] == pytest.approx(0.85)
+    assert wm.follow_velocity_limits['left_wrist_roll'] == pytest.approx(1.6)
+    assert wm.follow_velocity_limits['right_wrist_roll'] == pytest.approx(1.6)
+
+    # Confirm peak Vaxor 2550 actuator velocity stays <= 4.189 rad/s across the coupled wrist workspace
+    for j_pitch, j_roll, a_pair in (
+        ('left_wrist_pitch', 'left_wrist_roll', ('motor_13', 'motor_14')),
+        ('right_wrist_pitch', 'right_wrist_roll', ('motor_22', 'motor_23')),
+    ):
+        vp = wm.follow_velocity_limits[j_pitch]
+        vr = wm.follow_velocity_limits[j_roll]
+        eps = 1e-4
+        lo_p, hi_p = cl_doc['joint_limits'][j_pitch]
+        lo_r, hi_r = cl_doc['joint_limits'][j_roll]
+        for q_p in np.linspace(lo_p, hi_p, 11):
+            for q_r in np.linspace(lo_r, hi_r, 11):
+                pose = {n: 0.0 for n in wm.joint_names}
+                pose[j_pitch], pose[j_roll] = float(q_p), float(q_r)
+                try:
+                    coupled.validate(pose, groups=['left_wrist' if 'left' in j_pitch else 'right_wrist'])
+                except ValueError:
+                    continue
+                for jn, v_cmd in ((j_pitch, vp), (j_roll, vr)):
+                    qp = {n: Axis(pose[n]) for n in wm.joint_names}
+                    qm = {n: Axis(pose[n]) for n in wm.joint_names}
+                    qp[jn] = Axis(pose[jn] + eps)
+                    qm[jn] = Axis(pose[jn] - eps)
+                    ap, am = wm.model.joint_to_actuator(qp), wm.model.joint_to_actuator(qm)
+                    for an in a_pair:
+                        motor_vel = abs(ap[an].position - am[an].position) / (2.0 * eps) * v_cmd
+                        assert motor_vel <= 4.189 + 1e-3, (jn, q_p, q_r, an, motor_vel)
+
+    guard = wm.follow_collision_guard
+    assert guard is not None
+    box_lim = {n: (wm.limits[n][0], wm.limits[n][1]) for n in wm.joint_names}
+    vel_lim = {n: wm.follow_velocity_limits.get(n, wm.limits[n][2]) for n in wm.joint_names}
+
+    # 1) Continuous 20 Hz multi-step slider sweeps in free space MUST never trigger init_pad blow-up
+    free_base = {
+        n: 0.0
+        for n in wm.joint_names
+        if wm.collision_pusher and n in wm.collision_pusher.active_pair_joints
+    }
+    for n in wm.joint_names:
+        free_base.setdefault(n, 0.0)
+    free_base['left_shoulder_roll'] = 0.5
+    free_base['right_shoulder_roll'] = -0.5
+    for jn, targets in (
+        ('left_wrist_pitch', np.linspace(0.02, 0.36, 18)),
+        ('left_wrist_roll', np.linspace(-0.75, 0.60, 18)),
+        ('right_wrist_pitch', np.linspace(-0.36, 0.36, 18)),
+        ('left_elbow_pitch', np.linspace(-0.05, -1.20, 20)),
+    ):
+        guard.reset()
+        meas = dict(free_base)
+        for step_idx, tgt_v in enumerate(targets):
+            req = dict(meas)
+            req[jn] = float(tgt_v)
+            out, mod, held = guard.guard(
+                req, [jn], box_lim, workspace=wm.workspace,
+                measured_pose=meas, velocity_limits=vel_lim,
+                now_s=step_idx * 0.05, require_full_state=True, adaptive_subset=True,
+                recovery_joints=wm.joint_names,
+            )
+            assert not mod and not held, (jn, step_idx, tgt_v, out[jn])
+            # Simulate realistic partial physical lag (~35% toward latest target)
+            meas[jn] = meas[jn] + 0.35 * (out[jn] - meas[jn])
+
+    # 2) Static-pair isolation: unrelated resting pair < 5 mm on left arm must NOT block right wrist drags!
+    static_tight = dict(free_base)
+    static_tight['left_shoulder_roll'] = 0.0
+    static_tight['left_scapula_roll'] = -0.15
+    static_tight['pelvis_pitch'] = -0.25
+    assert 0.001 <= wm.collision_pusher.min_distance(static_tight) < 0.005
+
+    guard.reset()
+    meas_iso = dict(static_tight)
+    for step_idx, (rwp, rwr) in enumerate(zip(np.linspace(-0.32, 0.32, 16), np.linspace(-0.55, 0.55, 16))):
+        req_iso = dict(meas_iso)
+        req_iso['right_wrist_pitch'] = float(rwp)
+        req_iso['right_wrist_roll'] = float(rwr)
+        out_iso, mod_iso, held_iso = guard.guard(
+            req_iso, ['right_wrist_pitch', 'right_wrist_roll'], box_lim, workspace=wm.workspace,
+            measured_pose=meas_iso, velocity_limits=vel_lim,
+            now_s=step_idx * 0.05, require_full_state=True, adaptive_subset=True,
+            recovery_joints=wm.joint_names,
+        )
+        assert not mod_iso and not held_iso
+        assert out_iso['left_shoulder_roll'] == pytest.approx(meas_iso['left_shoulder_roll'])
+        assert out_iso['left_forearm_yaw'] == pytest.approx(meas_iso['left_forearm_yaw'])
+        meas_iso['right_wrist_pitch'] += 0.3 * (out_iso['right_wrist_pitch'] - meas_iso['right_wrist_pitch'])
+        meas_iso['right_wrist_roll'] += 0.3 * (out_iso['right_wrist_roll'] - meas_iso['right_wrist_roll'])
+
+
+def test_follow_guard_monotonic_recovery_escape_20hz(tmp_path: Path):
+    urdf = tmp_path / 'two_sphere_escape.urdf'
+    urdf.write_text(TWO_SPHERE_URDF.replace('lower="-0.2"', 'lower="-0.35"'), encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+    vel_lim = {'j1': 1.0, 'j2': 1.0}
+
+    # Step outward through progressive box limits at 20 Hz from 5 mm -> 10 mm -> 15 mm -> 25 mm
+    steps = [
+        (-0.045, -0.040, (-0.35, -0.040), -0.040),  # 5mm -> 10mm
+        (-0.043, -0.035, (-0.35, -0.035), -0.035),  # -> 15mm
+        (-0.039, -0.025, (-0.35, 0.20), -0.025),    # -> 25mm
+    ]
+    for idx, (m_j1, req_j1, lim_j1, exp_j1) in enumerate(steps):
+        out, _mod, held = guard.guard(
+            {'j1': req_j1, 'j2': 0.0},
+            ['j1'],
+            {'j1': lim_j1, 'j2': (-0.2, 0.2)},
+            measured_pose={'j1': m_j1, 'j2': 0.0},
+            velocity_limits=vel_lim,
+            now_s=idx * 0.05,
+        )
+        assert not held
+        assert out['j1'] == pytest.approx(exp_j1, abs=1e-4)
+
+    # Attempting to drag DEEPER mid-escape while earlier poses sit in flight is blocked safely
+    out_b, mod_b, held_b = guard.guard(
+        {'j1': -0.042, 'j2': 0.0},
+        ['j1'],
+        {'j1': (-0.35, 0.20), 'j2': (-0.2, 0.2)},
+        measured_pose={'j1': -0.030, 'j2': 0.0},
+        velocity_limits=vel_lim,
+        now_s=0.15,
+    )
+    assert out_b['j1'] >= -0.030 - 1e-4
+    assert not mod_b or not held_b or out_b['j1'] >= -0.030 - 1e-4
+
+
+def test_follow_guard_37dof_encoder_sag_no_box_blowup_and_fast():
+    """Real 37-DOF pose with static pelvis<->forearm < 20mm and 1.5mrad encoder jitter on all joints
+    must keep _reachable_box scoped to the 1 dragged wrist joint and run in a few milliseconds."""
+    import time
+    robot2_urdf = (
+        Path(__file__).resolve().parents[2]
+        / 'robot_description/models/robot2/urdf/robot2.standalone.urdf'
+    )
+    if not robot2_urdf.is_file():
+        pytest.skip('robot2 standalone URDF not present')
+    col_urdf, col_srdf = resolve_collision_assets(robot2_urdf)
+    pusher = SelfCollisionPusher(robot2_urdf, col_urdf, col_srdf)
+    guard = FollowCollisionGuard(pusher)
+
+    base = {
+        'waist_yaw': -0.0108, 'left_shoulder_roll': 0.0195, 'left_forearm_yaw': 0.0307,
+        'right_shoulder_pitch': 0.0234, 'pelvis_pitch': -0.2531, 'right_ankle_roll': -0.0224,
+        'right_wrist_roll': -0.0009, 'left_scapula_roll': -0.1464, 'left_wrist_roll': -0.0006,
+        'left_scapula_yaw': 0.144, 'left_wrist_pitch': 0.0011, 'left_hip_roll': -0.0028,
+        'right_forearm_yaw': -0.0312, 'right_scapula_yaw': -0.1956, 'right_wrist_pitch': 0.0006,
+        'left_shoulder_yaw': -0.0456, 'waist_roll': -0.0019, 'left_elbow_pitch': 0.0029,
+        'pelvis_roll': -0.0031, 'waist_pitch': 0.0784, 'right_scapula_roll': 0.1466,
+        'right_shoulder_roll': 0.0125, 'left_hip_pitch': 0.2253, 'right_ankle_pitch': -0.0422,
+        'right_knee_pitch': 0.0262, 'right_shank_yaw': -0.0288, 'right_hip_yaw': -0.004,
+        'right_hip_roll': 0.0189, 'left_knee_pitch': 0.0454, 'right_hip_pitch': 0.2418,
+        'left_hip_yaw': -0.0174, 'right_shoulder_yaw': 0.044, 'left_ankle_roll': -0.0177,
+        'left_shoulder_pitch': 0.0038, 'left_ankle_pitch': -0.0569, 'left_shank_yaw': 0.0282,
+        'right_elbow_pitch': -0.0311,
+    }
+    limits = {k: (-3.0, 3.0) for k in base}
+    vlim = {k: 1.0 for k in base}
+    vlim['left_wrist_pitch'] = 0.85
+
+    hold = dict(base)
+    t_sim = 100.0
+    max_dt_ms = 0.0
+    for step in range(8):
+        t_sim += 0.05
+        meas = {k: v + 0.0015 * ((step % 3) - 1) for k, v in base.items()}
+        req = dict(hold)
+        req['left_wrist_pitch'] = base['left_wrist_pitch'] + 0.05 * (step + 1)
+        # Include a previously-commanded stationary joint ('left_forearm_yaw') after step 0
+        movable = ['left_wrist_pitch'] if step == 0 else ['left_forearm_yaw', 'left_wrist_pitch']
+        t0 = time.perf_counter()
+        out, clamped, held = guard.guard(
+            req, movable, limits,
+            measured_pose=meas, measured_vel={k: 0.0 for k in base},
+            velocity_limits=vlim, now_s=t_sim,
+        )
+        max_dt_ms = max(max_dt_ms, (time.perf_counter() - t0) * 1000.0)
+        assert not clamped and not held
+        assert out['left_wrist_pitch'] == pytest.approx(req['left_wrist_pitch'])
+        assert set(guard._reachable_box) == {'left_wrist_pitch'}
+        hold = dict(out)
+    assert max_dt_ms < 50.0
+
+
+def test_follow_guard_controller_state_reanchors_and_prunes_settled(tmp_path: Path):
+    """Synced RT ~/command_state feedback immediately prunes settled joints from _reachable_box."""
+    urdf = tmp_path / 'two_sphere_sync.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+    limits = {'j1': (-0.2, 0.2), 'j2': (-0.2, 0.2)}
+    vlim = {'j1': 1.0, 'j2': 1.0}
+
+    out1, mod1, held1 = guard.guard(
+        {'j1': 0.05, 'j2': 0.0}, ['j1'], limits,
+        measured_pose={'j1': 0.0, 'j2': 0.0}, velocity_limits=vlim, now_s=1.0,
+    )
+    assert not mod1 and not held1
+    assert 'j1' in guard._reachable_box
+
+    # Controller reports synced and settled at j1=0.05, v=0.0 -> box is pruned before moving j2
+    ctrl_state = {
+        'position': {'j1': 0.05, 'j2': 0.0},
+        'velocity': {'j1': 0.0, 'j2': 0.0},
+        'stamp_s': 1.04,
+        'target_stamp_ns': 1_000_000_000,
+        'synced': True,
+    }
+    out2, mod2, held2 = guard.guard(
+        {'j1': 0.05, 'j2': 0.04}, ['j1', 'j2'], limits,
+        measured_pose={'j1': 0.049, 'j2': 0.0}, velocity_limits=vlim, now_s=1.05,
+        controller_state=ctrl_state,
+    )
+    assert not mod2 and not held2
+    assert out2['j2'] == pytest.approx(0.04)
+    assert set(guard._reachable_box) == {'j2'}
+
+
+def test_workbench_transient_stale_cert_rejects_without_dropping_control(tmp_path: Path):
+    """Transient certification-window expiry on a single slider tick rejects input instead of calling _fail()."""
+    from types import SimpleNamespace
+    import threading
+    from builtin_interfaces.msg import Time
+    from sensor_msgs.msg import JointState
+    from motor_hardware_interface import workbench_control as wc
+
+    ctrl = wc.WorkbenchControl.__new__(wc.WorkbenchControl)
+    ctrl._connected_clients = 1
+    ctrl._stopping = False
+    ctrl._busy = False
+    ctrl._pending_follow = None
+    ctrl._mode = 'follow'
+    ctrl._active = ['follow_controller']
+    ctrl._input_floor_ns = 0
+    ctrl._follow_stamp = 0
+    ctrl._follow_targets = {}
+    ctrl._follow_commanded = set()
+    ctrl._enable_hold = False
+    ctrl._enable_hold_reason = ''
+    ctrl._pending_enable_hold = False
+    ctrl._clamp_notice = ''
+    ctrl._reject = ''
+    ctrl._feedback_lock = threading.Lock()
+    ctrl._follow_cmd_state_sample = None
+    ctrl._follow_cmd_state_received = 0.0
+    ctrl._last_published_follow_ns = 0
+    ctrl.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000))
+    ctrl._measured = lambda: {'j1': wc.Axis(0.0)}
+    out_msg = JointState(name=['j1'], position=[0.05])
+    out_msg.header.stamp = Time(sec=9, nanosec=0)
+    ctrl.mapping = SimpleNamespace(
+        joint_target=lambda *a, **kw: out_msg,
+        last_clamp_notice='',
+    )
+    rejected = []
+    failed = []
+    ctrl._reject_input = lambda err: rejected.append(str(err))
+    ctrl._fail = lambda err: failed.append(str(err))
+    ctrl._publish_status = lambda **kw: None
+
+    # 1) Transient stale cert window -> _reject_input (control stays active, no _fail)
+    ctrl._publish_follow = lambda _out: (_ for _ in ()).throw(
+        ValueError('连续跟随认证已超出有效时间窗，已拒绝发布')
+    )
+    req = JointState(name=['j1'], position=[0.05])
+    req.header.stamp = Time(sec=10, nanosec=0)
+    ctrl._on_joint_target(req)
+    assert len(rejected) == 1 and '超出有效时间窗' in rejected[0]
+    assert not failed
+
+    # 2) Structural subscriber loss -> still calls _fail (fail-closed)
+    ctrl._publish_follow = lambda _out: (_ for _ in ()).throw(
+        ValueError('连续跟随控制器订阅不可达')
+    )
+    req2 = JointState(name=['j1'], position=[0.06])
+    req2.header.stamp = Time(sec=10, nanosec=50_000_000)
+    ctrl._on_joint_target(req2)
+    assert len(failed) == 1 and '订阅不可达' in failed[0]
 
 

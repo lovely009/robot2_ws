@@ -15,18 +15,26 @@ struct FakeServo {
 
 struct FakeBus {
   uint32_t now = 0U;
+  uint32_t transfer_cost_ms = 0U;
   FakeServo servos[NECK_SERVO_AXES]{};
   bool drop_next_tx = false;
   uint8_t timeout_id = 0U;
   uint32_t timeout_skip = 0U;
   uint32_t timeout_count = 0U;
+  uint8_t transient_err_id = 0U;
+  uint8_t transient_err_bits = 0U;
+  uint32_t transient_err_count = 0U;
 
   void reset_defaults() {
     now = 0U;
+    transfer_cost_ms = 0U;
     drop_next_tx = false;
     timeout_id = 0U;
     timeout_skip = 0U;
     timeout_count = 0U;
+    transient_err_id = 0U;
+    transient_err_bits = 0U;
+    transient_err_count = 0U;
     for (uint8_t idx = 0U; idx < NECK_SERVO_AXES; ++idx) {
       FakeServo &s = servos[idx];
       std::memset(s.regs, 0, sizeof(s.regs));
@@ -101,6 +109,7 @@ static neck_bus_result_t fake_transfer(
     neck_servo_status_packet_t *status,
     neck_servo_protocol_result_t *proto_result) {
   FakeBus *bus = static_cast<FakeBus *>(ctx);
+  bus->now += bus->transfer_cost_ms;
   if (proto_result != nullptr) {
     *proto_result = NECK_SERVO_PROTO_OK;
   }
@@ -175,12 +184,22 @@ static neck_bus_result_t fake_transfer(
   if (inst == 0x02U && param_len >= 2U) {
     const uint8_t addr = params[0];
     const uint8_t rlen = params[1];
+    uint8_t injected_err = 0U;
+    if (bus->transient_err_count > 0U &&
+        (bus->transient_err_id == 0U || bus->transient_err_id == id)) {
+      --bus->transient_err_count;
+      injected_err = bus->transient_err_bits;
+    }
     if (status != nullptr) {
       status->id = id;
-      status->servo_error = s.regs[NECK_SERVO_REG_STATUS];
+      status->servo_error =
+          static_cast<uint8_t>(s.regs[NECK_SERVO_REG_STATUS] | injected_err);
       status->data_length = rlen;
       if (rlen > 0U) {
         std::memcpy(status->data, &s.regs[addr], rlen);
+      }
+      if (proto_result != nullptr && status->servo_error != 0U) {
+        *proto_result = NECK_SERVO_PROTO_ERROR_DEVICE;
       }
     }
     return NECK_BUS_OK;
@@ -513,6 +532,129 @@ static void test_enable_transient_timeout_retry_and_persistent_fault() {
   assert(res.fault_code == NECK_FAULT_ENABLE_FAIL);
 }
 
+static void test_monitor_cadence_resists_1ms_transfer_jitter() {
+  FakeBus bus;
+  bus.reset_defaults();
+  const neck_servo_bus_ops_t ops = make_bus_ops(bus);
+
+  neck_servo_core_t core{};
+  neck_servo_core_init(&core, &ops);
+  boot_until_ready(core, bus);
+
+  // 模拟 STM32 5ms 固定节拍下，每次 UART9 读跨越 1ms 滴答边界：
+  // 监控周期仍须保持 200Hz（40ms 满 8 轴一轮），而非隔拍掉到 100Hz（80ms/轮）。
+  bus.transfer_cost_ms = 1U;
+  uint32_t tick_ms = bus.now + 5U;
+  for (uint32_t i = 0U; i < 16U; ++i) {
+    bus.now = tick_ms;
+    neck_servo_core_tick(&core);
+    tick_ms += 5U;
+  }
+  bus.now = tick_ms;
+  neck_servo_state_snapshot_t snap{};
+  neck_servo_core_copy_state(&core, &snap);
+  for (uint8_t idx = 0U; idx < NECK_SERVO_AXES; ++idx) {
+    assert(snap.position_age_ms[idx] <= 45U);
+  }
+}
+
+static void test_apply_motion_stale_position_transient_timeout_retry() {
+  FakeBus bus;
+  bus.reset_defaults();
+  const neck_servo_bus_ops_t ops = make_bus_ops(bus);
+
+  neck_servo_core_t core{};
+  neck_servo_core_init(&core, &ops);
+  boot_until_ready(core, bus);
+
+  neck_servo_service_req_t req{};
+  neck_servo_service_res_t res{};
+  req.op = NECK_OP_ENABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_OK);
+
+  // 先执行一次正常运动清除 hold_pending，再让位置反馈过期进入 apply_motion 回读分支。
+  neck_servo_motion_cmd_t cmd{};
+  cmd.axis_mask = 0xFFU;
+  for (uint8_t idx = 0U; idx < NECK_SERVO_AXES; ++idx) {
+    cmd.position_raw[idx] = 2050;
+  }
+  assert(neck_servo_core_apply_motion(&core, &cmd));
+
+  // 1) 位置过期 + 3 号轴 1 次瞬态读超时：重试成功，不误卸力。
+  bus.now += NECK_SERVO_POSITION_MAX_AGE_MS + 10U;
+  bus.timeout_id = 3U;
+  bus.timeout_skip = 0U;
+  bus.timeout_count = 1U;
+  cmd.position_raw[2] = 2060;
+  assert(neck_servo_core_apply_motion(&core, &cmd));
+  assert(bus.timeout_count == 0U);
+  neck_servo_state_snapshot_t snap{};
+  neck_servo_core_copy_state(&core, &snap);
+  assert(!snap.fault_latched);
+  assert(snap.enabled_mask == 0xFFU);
+
+  // 2) 位置过期 + 3 号轴连续 2 次读超时：保守触发 FEEDBACK_INVALID 并全组卸力。
+  bus.now += NECK_SERVO_POSITION_MAX_AGE_MS + 10U;
+  bus.timeout_id = 3U;
+  bus.timeout_skip = 0U;
+  bus.timeout_count = 2U;
+  cmd.position_raw[2] = 2070;
+  assert(!neck_servo_core_apply_motion(&core, &cmd));
+  neck_servo_core_copy_state(&core, &snap);
+  assert(snap.fault_latched);
+  assert(snap.fault_axis == 3U);
+  assert(snap.fault_code == NECK_FAULT_FEEDBACK_INVALID);
+  assert(snap.enabled_mask == 0x00U);
+}
+
+static void test_monitor_transient_encoder_error_confirm_and_persistent_fault() {
+  FakeBus bus;
+  bus.reset_defaults();
+  const neck_servo_bus_ops_t ops = make_bus_ops(bus);
+
+  neck_servo_core_t core{};
+  neck_servo_core_init(&core, &ops);
+  boot_until_ready(core, bus);
+  advance_ticks(core, bus, NECK_SERVO_BOOT_GUARD_MS + 50U, 5U);
+
+  neck_servo_service_req_t req{};
+  neck_servo_service_res_t res{};
+  req.op = NECK_OP_ENABLE;
+  req.axis_mask = 0xFFU;
+  neck_servo_core_execute_service(&core, &req, &res);
+  assert(res.status == NECK_SRV_STATUS_OK);
+
+  // 1) 3 号轴单帧偶发磁编码器报错：立即二次回读确认正常，不误卸力，保留 bad_replies 计数。
+  bus.transient_err_id = 3U;
+  bus.transient_err_bits = NECK_SERVO_ENCODER_ERROR_BIT;
+  bus.transient_err_count = 1U;
+  advance_ticks(core, bus, 60U, 5U);
+  assert(bus.transient_err_count == 0U);
+  neck_servo_state_snapshot_t snap{};
+  neck_servo_core_copy_state(&core, &snap);
+  assert(!snap.fault_latched);
+  assert(snap.enabled_mask == 0xFFU);
+  assert(snap.bus_bad_replies == 1U);
+
+  // 2) 3 号轴持续磁编码器报错：二次回读仍异常，立即锁存 FEEDBACK_INVALID 并全组卸力。
+  bus.servos[2].regs[NECK_SERVO_REG_STATUS] = NECK_SERVO_ENCODER_ERROR_BIT;
+  for (uint32_t i = 0U; i < 16U; ++i) {
+    bus.now += 5U;
+    neck_servo_core_tick(&core);
+    neck_servo_core_copy_state(&core, &snap);
+    if (snap.fault_latched) {
+      break;
+    }
+  }
+  assert(snap.fault_latched);
+  assert(snap.startup_state == NECK_STARTUP_FAULT);
+  assert(snap.fault_axis == 3U);
+  assert(snap.fault_code == NECK_FAULT_FEEDBACK_INVALID);
+  assert(snap.enabled_mask == 0x00U);
+}
+
 int main() {
   test_startup_enable_hold_motion_and_estop();
   test_jam_protection_and_clear_fault();
@@ -520,5 +662,8 @@ int main() {
   test_mid_enable_estop_callback_preempts();
   test_dfu_torque_gate_unconnected_vs_detected();
   test_enable_transient_timeout_retry_and_persistent_fault();
+  test_monitor_cadence_resists_1ms_transfer_jitter();
+  test_apply_motion_stale_position_transient_timeout_retry();
+  test_monitor_transient_encoder_error_confirm_and_persistent_fault();
   return 0;
 }

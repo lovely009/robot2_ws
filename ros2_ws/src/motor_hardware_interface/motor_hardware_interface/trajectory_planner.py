@@ -36,7 +36,7 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from .feedback_publisher import build_transmission_status
 from .helpers import (
-    analyze_gravity_subset, disabled_config_metadata,
+    analyze_gravity_subset, default_follow_velocity_limits, disabled_config_metadata,
     gravity_excluded_metadata, gravity_ignored_joints, resolve_gravity_urdf,
 )
 from .self_collision_pusher import (
@@ -161,6 +161,10 @@ class WorkbenchModel:
                     raise ValueError(f'{name} 的耦合模型与 URDF 位置范围无交集')
                 self.limits[name] = lower, upper, velocity, effort
         self.default_limits = dict(self.limits)
+        self.follow_velocity_limits = {
+            n: min(self.limits[n][2], cap)
+            for n, cap in default_follow_velocity_limits(config_file, self.joint_names).items()
+        }
         # 部分注册组使用输入轴回退，只为会话中完整的输出关节对加载耦合区域。
         groups = {name: group for name, group in workspace_config.get('coupled_limits', {}).items()
                   if set(group['joints']).issubset(self.joint_names)}
@@ -635,7 +639,7 @@ class WorkbenchModel:
         self.last_clamp_notice = self._format_clamp_notice(events)
         return [getattr(values[name], channel) for name in self.joint_names for channel in CHANNELS]
 
-    def joint_target(self, message, measured, now_ns, previous=None, *, commanded=None, reset_guard=None, dry_run=False):
+    def joint_target(self, message, measured, now_ns, previous=None, *, commanded=None, reset_guard=None, dry_run=False, controller_state=None):
         fresh(stamp_ns(message.header.stamp), now_ns)
         names = list(message.name)
         if (not names or len(names) != len(set(names)) or not set(names).issubset(self.joint_names)
@@ -666,19 +670,21 @@ class WorkbenchModel:
             req_pose = {**self._last_measured_full, **{n: values[n].position for n in self.joint_names}}
             meas_pose = {**self._last_measured_full, **{n: measured[n].position for n in self.joint_names}}
             box_lim = {n: (self.limits[n][0], self.limits[n][1]) for n in self.joint_names}
-            vel_lim = {n: self.limits[n][2] for n in self.joint_names}
+            follow_caps = getattr(self, 'follow_velocity_limits', {})
+            vel_lim = {n: follow_caps.get(n, self.limits[n][2]) for n in self.joint_names}
             meas_vel = {n: measured[n].velocity for n in self.joint_names}
             safe_pose, modified, held = guard.guard(
                 req_pose, movable, box_lim, workspace=self.workspace,
                 measured_pose=meas_pose, measured_vel=meas_vel,
                 velocity_limits=vel_lim, now_s=now_ns * 1e-9,
                 require_full_state=True, adaptive_subset=True,
-                recovery_joints=self.joint_names, dry_run=dry_run)
+                recovery_joints=self.joint_names, dry_run=dry_run,
+                controller_state=controller_state)
             if modified:
                 values = {n: Axis(safe_pose[n], values[n].velocity, values[n].effort) for n in self.joint_names}
                 events['collision'] = (
                     '自碰撞保护已保持安全位置' if held
-                    else '自碰撞保护已缓慢拉回安全位置（1cm 膨胀层）'
+                    else f'自碰撞保护已钳制推离至安全位置（{DEFAULT_L1_MARGIN_M * 1000.0:.0f}mm 膨胀层）'
                 )
         self.last_clamp_notice = self._format_clamp_notice(events)
         output = JointState(name=self.joint_names, position=[values[n].position for n in self.joint_names])
@@ -688,7 +694,17 @@ class WorkbenchModel:
         output.header.stamp = Time(sec=cert_ns // 10**9, nanosec=cert_ns % 10**9)
         return output
 
-    def joint_trajectory(self, message, measured, now_ns, *, linear=False, _clamp_events=None):
+    def joint_trajectory(
+        self,
+        message,
+        measured,
+        now_ns,
+        *,
+        linear=False,
+        _clamp_events=None,
+        _collision_depth=0,
+        _accept_floor=None,
+    ):
         self.last_trajectory_collision_cert = None
         if stamp_ns(message.header.stamp):
             fresh(stamp_ns(message.header.stamp), now_ns)
@@ -1033,6 +1049,77 @@ class WorkbenchModel:
                     A[start_idx:] /= (scale * scale)
             events['time_scale'] *= scale
 
+        # 钳制递归层同步校核峰值加速度（<= 3.0 * vel_limit），防止保持->恢复跳变产生过大加速度。
+        if _collision_depth > 0 and not linear and np.all(np.abs(m_vel) <= vl + 1e-7):
+            accel_lim = vl * 3.0
+            for _ in range(3):
+                P_prev_a = np.vstack([m_pos[None, :], P[:-1]])
+                V_prev_a = np.vstack([m_vel[None, :], V[:-1]])
+                A_prev_a = np.vstack([np.zeros((1, J), dtype=np.float64), A[:-1]])
+                dt_ns_a = np.diff(np.concatenate(([0], times_ns)))
+                nz_a = dt_ns_a > 0
+                if not nz_a.any():
+                    break
+                p0_a, p1_a = P_prev_a[nz_a], P[nz_a]
+                v0_a, v1_a = V_prev_a[nz_a], V[nz_a]
+                dt_a = (dt_ns_a[nz_a] / 1e9)[:, None]
+                dp_a = p1_a - p0_a
+                dt2_a = dt_a * dt_a
+                if has_accel:
+                    a0_a, a1_a = A_prev_a[nz_a], A[nz_a]
+                    V0_a, V1_a = v0_a * dt_a, v1_a * dt_a
+                    A0_a, A1_a = 0.5 * a0_a * dt2_a, 0.5 * a1_a * dt2_a
+                    c2_a = A0_a
+                    c3_a = 10.0 * dp_a - 6.0 * V0_a - 4.0 * V1_a - 3.0 * A0_a + A1_a
+                    c4_a = -15.0 * dp_a + 8.0 * V0_a + 7.0 * V1_a + 3.0 * A0_a - 2.0 * A1_a
+                    c5_a = 6.0 * dp_a - 3.0 * (V0_a + V1_a) - (A0_a - A1_a)
+                    peak_acc = np.maximum(np.abs(a0_a), np.abs(a1_a))
+                    qa = 10.0 * c5_a
+                    qb = 4.0 * c4_a
+                    qc = c3_a
+                    lin_mask = (np.abs(qa) <= 1e-14) & (np.abs(qb) > 1e-14)
+                    if lin_mask.any():
+                        u_lin = np.where(lin_mask, -qc / np.where(lin_mask, qb, 1.0), -1.0)
+                        valid_l = lin_mask & (u_lin > 0.0) & (u_lin < 1.0)
+                        if valid_l.any():
+                            acc_l = np.abs(2.0 * c2_a + u_lin * (6.0 * c3_a + u_lin * (12.0 * c4_a + 20.0 * c5_a * u_lin))) / dt2_a
+                            peak_acc = np.where(valid_l, np.maximum(peak_acc, acc_l), peak_acc)
+                    quad_mask = np.abs(qa) > 1e-14
+                    if quad_mask.any():
+                        disc = qb * qb - 4.0 * qa * qc
+                        pos_d = quad_mask & (disc >= 0.0)
+                        if pos_d.any():
+                            sd = np.sqrt(np.where(pos_d, disc, 0.0))
+                            denom = np.where(pos_d, 2.0 * qa, 1.0)
+                            for sign in (-1.0, 1.0):
+                                u_q = (-qb + sign * sd) / denom
+                                valid_q = pos_d & (u_q > 0.0) & (u_q < 1.0)
+                                if valid_q.any():
+                                    acc_q = np.abs(2.0 * c2_a + u_q * (6.0 * c3_a + u_q * (12.0 * c4_a + 20.0 * c5_a * u_q))) / dt2_a
+                                    peak_acc = np.where(valid_q, np.maximum(peak_acc, acc_q), peak_acc)
+                    if start_idx == 0 and len(p0_a):
+                        c_a0 = np.abs(6.0 * dp_a[:1] / dt2_a[:1] - (4.0 * v0_a[:1] + 2.0 * v1_a[:1]) / dt_a[:1])
+                        c_a1 = np.abs(-6.0 * dp_a[:1] / dt2_a[:1] + (2.0 * v0_a[:1] + 4.0 * v1_a[:1]) / dt_a[:1])
+                        peak_acc[0] = np.maximum(peak_acc[0], np.maximum(c_a0[0], c_a1[0]))
+                else:
+                    c_a0 = np.abs(6.0 * dp_a / dt2_a - (4.0 * v0_a + 2.0 * v1_a) / dt_a)
+                    c_a1 = np.abs(-6.0 * dp_a / dt2_a + (2.0 * v0_a + 4.0 * v1_a) / dt_a)
+                    peak_acc = np.maximum(c_a0, c_a1)
+                max_a_ratio = float(np.max(np.sqrt(peak_acc / accel_lim)))
+                if not math.isfinite(max_a_ratio) or max_a_ratio <= 1.0 + 1e-7:
+                    break
+                scale_a = max_a_ratio * (1.0 + 1e-5)
+                new_dt_a = np.where(nz_a, np.maximum(1, np.ceil(dt_ns_a * scale_a).astype(np.int64)), 0)
+                new_times_a = np.cumsum(new_dt_a)
+                if int(new_times_a[-1]) > 0xFFFFFFFF * 10**6:
+                    raise ValueError('轨迹降速后总时长超过允许范围')
+                times_ns = new_times_a
+                if start_idx < N:
+                    V[start_idx:] /= scale_a
+                    if has_accel:
+                        A[start_idx:] /= (scale_a * scale_a)
+                events['time_scale'] *= scale_a
+
         bad_p = (P < lo) | (P > hi)
         if bad_p.any():
             for i, j in np.argwhere(bad_p):
@@ -1087,7 +1174,14 @@ class WorkbenchModel:
 
         # If live robot posture already sits inside the 1cm self-collision cushion, gently stretch
         # segment 0 so escape pull-back runs slowly (<= RECOVERY_MAX_VEL_RAD_S, >= 1.0s).
-        if self.collision_pusher is not None and times_ns[0] > 0:
+        # Skip stretching a zero-displacement braking hold when m_vel != 0 (stretching increases
+        # Hermite coasting excursion 4/27 * |v0| * dt).
+        is_braking_hold = (
+            _collision_depth >= 3
+            and float(np.max(np.abs(m_vel))) > 1e-6
+            and float(np.max(np.abs(P[0] - m_pos))) <= HOLD_COMPLIANCE_RAD + 1e-6
+        )
+        if self.collision_pusher is not None and times_ns[0] > 0 and not is_braking_hold:
             full_base_start = {**self._last_measured_full, **{n: float(m_pos[j]) for j, n in enumerate(self.joint_names)}}
             d_live_start = self.collision_pusher.min_distance(
                 full_base_start, require_full_state=True, adaptive_subset=True,
@@ -1113,7 +1207,12 @@ class WorkbenchModel:
                                 V[start_idx:] /= rec_scale
                                 if has_accel:
                                     A[start_idx:] /= (rec_scale * rec_scale)
-                events['collision'] = '当前处于自碰撞缓冲层内，已降速缓慢拉回安全位置'
+                rec_note = '当前处于自碰撞缓冲层内，已降速缓慢拉回安全位置'
+                prev_col = events.get('collision', '')
+                if not prev_col:
+                    events['collision'] = rec_note
+                elif rec_note not in prev_col:
+                    events['collision'] = f'{rec_note}；{prev_col}'
 
         P_prev = np.vstack([m_pos[None, :], P[:-1]])
         V_prev = np.vstack([m_vel[None, :], V[:-1]])
@@ -1250,8 +1349,14 @@ class WorkbenchModel:
         # Authoritative full-body 200Hz self-collision verification on the final clamped/scaled
         # trajectory (including segment 0 align from measured -> P[0] and every loop segment),
         # using full measured body posture so uncontrolled subset joints never fall back to 0.0.
+        # Static pairs (untouched by moving joints) are advisory because they cannot worsen.
         if self.collision_pusher is not None:
             full_base = {**self._last_measured_full, **{n: float(m_pos[j]) for j, n in enumerate(self.joint_names)}}
+            verify_margin_m = (
+                DEFAULT_L1_MARGIN_M
+                if (_accept_floor is None or _accept_floor >= DEFAULT_L1_MARGIN_M)
+                else float(_accept_floor) + 3e-4 - 1e-9
+            )
             ok_col, worst_d, worst_seg, interior_worst_d, view_key, lever_radius = (
                 self.collision_pusher.verify_trajectory_clearance_detailed(
                     m_pos,
@@ -1265,13 +1370,150 @@ class WorkbenchModel:
                     base_pose=full_base,
                     require_full_state=True,
                     adaptive_subset=True,
+                    min_margin_m=verify_margin_m,
                     sample_hz=200.0,
+                    ignore_static=True,
                 )
             )
             if not ok_col:
-                raise ValueError(
-                    f'轨迹第 {worst_seg} 段存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < '
-                    f'{DEFAULT_L1_MARGIN_M * 1000.0:.0f} mm），已拒绝执行'
+                if _collision_depth >= 3:
+                    thresh_mm = max(0.0, (verify_margin_m - 3e-4) * 1000.0)
+                    raise ValueError(
+                        f'轨迹第 {worst_seg} 段存在自碰撞风险（最小间隙 {worst_d * 1000.0:.1f} mm < '
+                        f'{thresh_mm:.1f} mm），已拒绝执行'
+                    )
+                if _collision_depth >= 2:
+                    hold_pos = [float(min(hi[c], max(lo[c], m_pos[c]))) for c in col_idx]
+                    m_vel_cmd = np.abs(m_vel[col_idx])
+                    vl_cmd = np.maximum(vl[col_idx], 1e-6)
+                    dp_cmd = np.abs(np.asarray(hold_pos, dtype=np.float64) - m_pos[col_idx])
+                    if float(np.max(m_vel_cmd)) > 1e-6:
+                        acc_coeff = 6.0 if has_accel else 4.0
+                        dt_acc_s = float(np.max(acc_coeff * m_vel_cmd / (3.0 * vl_cmd)))
+                        dt_pos_s = float(np.max(2.0 * dp_cmd / vl_cmd)) if float(np.max(dp_cmd)) > 1e-9 else 0.0
+                        dt_brake_ns = int(math.ceil(max(0.05, dt_acc_s, dt_pos_s) * 10**9))
+                        hold_pts = [
+                            JointTrajectoryPoint(
+                                positions=hold_pos,
+                                velocities=[] if linear else [0.0] * len(names),
+                                accelerations=[0.0] * len(names) if has_accel else [],
+                                time_from_start=Duration(sec=dt_brake_ns // 10**9, nanosec=dt_brake_ns % 10**9),
+                            )
+                        ]
+                        final_t_ns = max(int(times_ns[-1]), dt_brake_ns)
+                        if final_t_ns > dt_brake_ns + 1_000_000:
+                            hold_pts.append(
+                                JointTrajectoryPoint(
+                                    positions=hold_pos,
+                                    velocities=[] if linear else [0.0] * len(names),
+                                    accelerations=[0.0] * len(names) if has_accel else [],
+                                    time_from_start=Duration(sec=final_t_ns // 10**9, nanosec=final_t_ns % 10**9),
+                                )
+                            )
+                    else:
+                        hold_t_ns = max(int(times_ns[-1]), int(round(RECOVERY_MIN_DURATION_S * 10**9)))
+                        hold_pts = [
+                            JointTrajectoryPoint(
+                                positions=hold_pos,
+                                velocities=[] if linear else [0.0] * len(names),
+                                accelerations=[0.0] * len(names) if has_accel else [],
+                                time_from_start=Duration(sec=hold_t_ns // 10**9, nanosec=hold_t_ns % 10**9),
+                            )
+                        ]
+                    hold_msg = JointTrajectory(header=message.header, joint_names=names, points=hold_pts)
+                    hold_note = '轨迹自碰撞风险已钳位保持当前安全位置'
+                    prev_col = events.get('collision', '')
+                    if not prev_col:
+                        events['collision'] = hold_note
+                    elif hold_note not in prev_col:
+                        events['collision'] = f'{prev_col}；{hold_note}'
+                    return self.joint_trajectory(
+                        hold_msg,
+                        measured,
+                        now_ns,
+                        linear=linear,
+                        _clamp_events=events,
+                        _collision_depth=3,
+                        _accept_floor=_accept_floor,
+                    )
+
+                held_P, held_mask, floor, _ = self.collision_pusher.ratchet_hold_sequence(
+                    P,
+                    self.joint_names,
+                    start=m_pos,
+                    base_pose=full_base,
+                    adaptive_subset=True,
+                    min_margin_m=DEFAULT_L1_MARGIN_M,
+                    check_joints=names,
+                )
+                # Account for tiny box-compliance nudges (<= HOLD_COMPLIANCE_RAD) when live m_pos
+                # sits fractions of a milliradian outside [lo, hi] (e.g. gravity droop / encoder noise).
+                m_pos_box = np.clip(m_pos, lo, hi)
+                if np.any(m_pos_box != m_pos) and floor < DEFAULT_L1_MARGIN_M:
+                    box_pose = {**full_base, **{n: float(m_pos_box[j]) for j, n in enumerate(self.joint_names)}}
+                    d_box = self.collision_pusher.min_distance(box_pose, adaptive_subset=True)
+                    if math.isfinite(d_box) and d_box > 0.001 and (floor - d_box) <= 0.001:
+                        floor = min(floor, float(d_box))
+                if start_idx > 0:
+                    held_P[0] = m_pos
+                    held_mask[0] = False
+                V_next = V.copy()
+                A_next = A.copy()
+                zero_va_mask = held_mask.copy()
+                if N > 1:
+                    zero_va_mask[:-1] |= held_mask[1:]
+                    zero_va_mask[1:] |= held_mask[:-1]
+                if not held_mask.any():
+                    if worst_seg <= 0:
+                        if start_idx < N:
+                            zero_va_mask[start_idx] = True
+                    else:
+                        s_lo = max(start_idx, min(N - 1, int(worst_seg) - 1))
+                        s_hi = max(start_idx, min(N - 1, int(worst_seg)))
+                        zero_va_mask[s_lo] = True
+                        zero_va_mask[s_hi] = True
+                        if _collision_depth >= 1:
+                            hold_row = m_pos if s_lo == 0 else held_P[s_lo - 1].copy()
+                            held_P[s_lo] = hold_row
+                            held_P[s_hi] = hold_row
+                if start_idx > 0:
+                    zero_va_mask[0] = False
+                if zero_va_mask.any():
+                    V_next[zero_va_mask] = 0.0
+                    if has_accel:
+                        A_next[zero_va_mask] = 0.0
+
+                held_cnt = int(held_mask.sum())
+                if held_cnt > 0:
+                    clamp_note = f'轨迹自碰撞风险路点已钳位保持（{held_cnt} 个）'
+                elif floor < DEFAULT_L1_MARGIN_M:
+                    clamp_note = '轨迹自碰撞缓冲层内已钳位保护'
+                else:
+                    clamp_note = '轨迹自碰撞插值过冲已钳位平滑'
+                prev_col = events.get('collision', '')
+                if not prev_col:
+                    events['collision'] = clamp_note
+                elif clamp_note not in prev_col:
+                    events['collision'] = f'{prev_col}；{clamp_note}'
+
+                pts_next = [
+                    JointTrajectoryPoint(
+                        positions=[float(held_P[i, c]) for c in col_idx],
+                        velocities=[] if linear else [float(V_next[i, c]) for c in col_idx],
+                        accelerations=[float(A_next[i, c]) for c in col_idx] if has_accel else [],
+                        time_from_start=Duration(sec=int(times_ns[i]) // 10**9, nanosec=int(times_ns[i]) % 10**9),
+                    )
+                    for i in range(N)
+                ]
+                msg2 = JointTrajectory(header=message.header, joint_names=names, points=pts_next)
+                return self.joint_trajectory(
+                    msg2,
+                    measured,
+                    now_ns,
+                    linear=linear,
+                    _clamp_events=events,
+                    _collision_depth=_collision_depth + 1,
+                    _accept_floor=floor,
                 )
             self.last_trajectory_collision_cert = {
                 'interior_worst_d': float(interior_worst_d),

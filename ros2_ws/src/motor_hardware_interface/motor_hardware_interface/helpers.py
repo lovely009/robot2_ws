@@ -171,33 +171,60 @@ def gravity_excluded_joints(config_file: str) -> List[str]:
     return list(gravity_excluded_metadata(config_file)['joints'])
 
 
-def default_gravity_joint_effort_gains(config_file: str, joints: Sequence[str]) -> Dict[str, float]:
-    """Return per-joint default gravity effort gains from motor_driver.yaml filtered to active joints."""
+def _load_joint_float_map(
+    config_file: str,
+    joints: Sequence[str],
+    field_name: str,
+    range_desc: str,
+    validator,
+) -> Dict[str, float]:
     path = Path(config_file)
     if not path.is_file():
         return {}
     document = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
     hardware = document.get('motor_hardware') or {}
-    raw_gains = hardware.get('gravity_joint_effort_gains')
-    if raw_gains is None:
+    raw_map = hardware.get(field_name)
+    if raw_map is None:
         return {}
-    if not isinstance(raw_gains, dict):
-        raise ValueError('gravity_joint_effort_gains must be a mapping of joint name to [0, 2] gain')
+    if not isinstance(raw_map, dict):
+        raise ValueError(f'{field_name} must be a mapping of joint name to {range_desc}')
     from robot_transmission import Model
     known_joints = set(Model.load(str(path)).joint_names)
     active_joints = set(joints)
     filtered: Dict[str, float] = {}
-    for name, value in raw_gains.items():
+    for name, value in raw_map.items():
         if not isinstance(name, str) or name not in known_joints:
-            raise ValueError(f'gravity_joint_effort_gains contains unknown joint: {name}')
+            raise ValueError(f'{field_name} contains unknown joint: {name}')
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f'gravity_joint_effort_gains.{name} must be a finite number in [0, 2]')
-        gain = float(value)
-        if not math.isfinite(gain) or not 0.0 <= gain <= 2.0:
-            raise ValueError(f'gravity_joint_effort_gains.{name} must be a finite number in [0, 2]')
+            raise ValueError(f'{field_name}.{name} must be a finite number {range_desc}')
+        num = float(value)
+        if not math.isfinite(num) or not validator(num):
+            raise ValueError(f'{field_name}.{name} must be a finite number {range_desc}')
         if name in active_joints:
-            filtered[name] = gain
+            filtered[name] = num
     return filtered
+
+
+def default_gravity_joint_effort_gains(config_file: str, joints: Sequence[str]) -> Dict[str, float]:
+    """Return per-joint default gravity effort gains from motor_driver.yaml filtered to active joints."""
+    return _load_joint_float_map(
+        config_file,
+        joints,
+        'gravity_joint_effort_gains',
+        'in [0, 2]',
+        lambda gain: 0.0 <= gain <= 2.0,
+    )
+
+
+def default_follow_velocity_limits(config_file: str, joints: Sequence[str]) -> Dict[str, float]:
+    """Return per-joint follow velocity caps from motor_driver.yaml filtered to active joints."""
+    return _load_joint_float_map(
+        config_file,
+        joints,
+        'follow_velocity_limits',
+        '> 0',
+        lambda vel: vel > 0.0,
+    )
 
 
 def analyze_gravity_subset(

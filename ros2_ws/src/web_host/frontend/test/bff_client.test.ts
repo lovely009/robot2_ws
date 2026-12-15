@@ -344,4 +344,105 @@ describe("BffClient and Pinia stores", () => {
     expect(calls[5]!.headers["X-Client-Id"]).toBe("c-api");
     expect(calls[5]!.headers["Content-Type"]).toBe("application/json");
   });
+
+  it("ignores transient_error, no_token, and stale pre-acquire pong without clearing live token", () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      readyState = 1;
+      private listeners = new Map<string, ((event: any) => void)[]>();
+      send = vi.fn();
+      close = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(type: string, cb: (event: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, payload?: unknown) {
+        for (const cb of this.listeners.get(type) ?? []) {
+          cb(type === "message" ? { data: JSON.stringify(payload) } : {});
+        }
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("Worker", undefined);
+
+    const onLeaseLost = vi.fn();
+    const client = new BffClient("c-race");
+    client.connect({ onLeaseLost });
+    const sock = sockets[0]!;
+    sock.emit("open");
+
+    // 1) Heartbeat #1 fires while token is null
+    vi.advanceTimersByTime(1000);
+    const hbCall1 = sock.send.mock.calls.find((c) => JSON.parse(c[0]).op === "heartbeat");
+    expect(hbCall1).toBeTruthy();
+    const hb1 = JSON.parse(hbCall1![0]);
+    expect(hb1.token).toBeNull();
+    expect(typeof hb1.hb_seq).toBe("number");
+
+    // 2) Client acquires token BEFORE hb1's pong arrives
+    client.setToken("tok-fresh");
+
+    // 3) Stale pong for hb1 arrives with lease_ok=false -> MUST NOT wipe tok-fresh
+    sock.emit("message", {
+      op: "pong",
+      client_ts_ms: Date.now(),
+      lease_ok: false,
+      lease_status: "no_token",
+      hb_seq: hb1.hb_seq,
+    });
+    expect(client.getToken()).toBe("tok-fresh");
+    expect(onLeaseLost).not.toHaveBeenCalled();
+
+    // 4) Even if an older server omits lease_status, hb_seq from an older tokenGeneration protects tok-fresh-2
+    vi.advanceTimersByTime(1000);
+    const hbPreCalls = sock.send.mock.calls.filter((c) => JSON.parse(c[0]).op === "heartbeat");
+    const hbPrevGen = JSON.parse(hbPreCalls[hbPreCalls.length - 1]![0]);
+    client.setToken("tok-fresh-2");
+    sock.emit("message", {
+      op: "pong",
+      client_ts_ms: Date.now(),
+      lease_ok: false,
+      hb_seq: hbPrevGen.hb_seq,
+    });
+    expect(client.getToken()).toBe("tok-fresh-2");
+    expect(onLeaseLost).not.toHaveBeenCalled();
+
+    // 5) Heartbeat #2 fires with tok-fresh-2, suffers transient_error -> MUST NOT wipe token
+    vi.advanceTimersByTime(1000);
+    const hbCalls = sock.send.mock.calls.filter((c) => JSON.parse(c[0]).op === "heartbeat");
+    const hb2 = JSON.parse(hbCalls[hbCalls.length - 1]![0]);
+    expect(hb2.token).toBe("tok-fresh-2");
+    sock.emit("message", {
+      op: "pong",
+      client_ts_ms: Date.now(),
+      lease_ok: false,
+      lease_status: "transient_error",
+      hb_seq: hb2.hb_seq,
+    });
+    expect(client.getToken()).toBe("tok-fresh-2");
+    expect(onLeaseLost).not.toHaveBeenCalled();
+
+    // 6) Explicit revoked for current token hb_seq -> clears token and invokes onLeaseLost
+    vi.advanceTimersByTime(1000);
+    const hbCalls3 = sock.send.mock.calls.filter((c) => JSON.parse(c[0]).op === "heartbeat");
+    const hb3 = JSON.parse(hbCalls3[hbCalls3.length - 1]![0]);
+    sock.emit("message", {
+      op: "pong",
+      client_ts_ms: Date.now(),
+      lease_ok: false,
+      lease_status: "revoked",
+      hb_seq: hb3.hb_seq,
+    });
+    expect(client.getToken()).toBeNull();
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+
+    client.disconnect();
+    vi.useRealTimers();
+  });
 });

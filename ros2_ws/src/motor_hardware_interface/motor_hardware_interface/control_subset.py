@@ -59,33 +59,43 @@ def materialize_control_subset(config_file, motor_ids, directory):
         hardware['disabled_groups'] = sorted(disabled_groups)
         hardware['disabled_joints'] = disabled_joints
         hardware['disabled_motor_ids'] = disabled_motor_ids
-    raw_gravity_gains = hardware.get('gravity_joint_effort_gains')
-    if raw_gravity_gains is not None:
-        if not isinstance(raw_gravity_gains, dict):
-            raise ValueError('gravity_joint_effort_gains 必须是关节名到 [0,2] 增益的映射')
-        known_joints = set(model.joint_names)
-        subset_joints = {
-            str(j) for group in groups for j in group.joints
-        } | {
-            str(hardware['motors'][name].get('joint'))
-            for name in partial
-            if hardware['motors'][name].get('joint')
-        }
-        filtered_gains = {}
-        for jname, val in raw_gravity_gains.items():
+    known_joints = set(model.joint_names)
+    subset_joints = {
+        str(j) for group in groups for j in group.joints
+    } | {
+        str(hardware['motors'][name].get('joint'))
+        for name in partial
+        if hardware['motors'][name].get('joint')
+    }
+
+    def _filter_joint_float_map(field_name: str, range_desc: str, validator) -> None:
+        raw_map = hardware.get(field_name)
+        if raw_map is None:
+            return
+        if not isinstance(raw_map, dict):
+            raise ValueError(f'{field_name} 必须是关节名到{range_desc}的映射')
+        filtered = {}
+        for jname, val in raw_map.items():
             if not isinstance(jname, str) or jname not in known_joints:
-                raise ValueError(f'gravity_joint_effort_gains 包含未知关节: {jname}')
+                raise ValueError(f'{field_name} 包含未知关节: {jname}')
             if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise ValueError(f'gravity_joint_effort_gains.{jname} 必须是 [0,2] 内的有限数值')
-            gain = float(val)
-            if not math.isfinite(gain) or not 0.0 <= gain <= 2.0:
-                raise ValueError(f'gravity_joint_effort_gains.{jname} 必须是 [0,2] 内的有限数值')
+                raise ValueError(f'{field_name}.{jname} 必须是{range_desc}的有限数值')
+            num = float(val)
+            if not math.isfinite(num) or not validator(num):
+                raise ValueError(f'{field_name}.{jname} 必须是{range_desc}的有限数值')
             if jname in subset_joints:
-                filtered_gains[jname] = gain
-        if filtered_gains:
-            hardware['gravity_joint_effort_gains'] = filtered_gains
+                filtered[jname] = num
+        if filtered:
+            hardware[field_name] = filtered
         else:
-            hardware.pop('gravity_joint_effort_gains', None)
+            hardware.pop(field_name, None)
+
+    _filter_joint_float_map(
+        'gravity_joint_effort_gains', '[0,2] 增益', lambda g: 0.0 <= g <= 2.0
+    )
+    _filter_joint_float_map(
+        'follow_velocity_limits', '正速度上限', lambda v: v > 0.0
+    )
     hardware['motors'] = {name: value for name, value in hardware['motors'].items()
                           if model.actuator_ids[name] in wanted}
     if hardware.get('motor_specs_file'):

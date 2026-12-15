@@ -15,7 +15,8 @@ from launch_ros.actions import Node
 from robot_transmission import Model
 from motor_hardware_interface.control_subset import materialize_control_subset
 from motor_hardware_interface.helpers import (
-    default_gravity_joint_effort_gains, disabled_gravity_joints, gravity_excluded_joints,
+    default_follow_velocity_limits, default_gravity_joint_effort_gains,
+    disabled_gravity_joints, gravity_excluded_joints,
     gravity_ignored_joints, resolve_gravity_urdf,
 )
 from motor_hardware_interface.self_collision_pusher import resolve_collision_assets
@@ -123,7 +124,7 @@ def gravity_urdf_file(urdf_file, joints):
 def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_urdf=None,
                           ignored_gravity_joints=None, assumed_zero_gravity_joints=None,
                           collision_urdf='', collision_srdf='', collision_enabled=False,
-                          collision_margin_m=0.020):
+                          collision_margin_m=0.020, follow_velocity_limits=None):
     nodes = {joint.get('name'): joint for joint in ET.parse(urdf_file).getroot().findall('joint')}
     gravity_parameters = {
         'joints': list(joints), 'urdf_file': gravity_urdf or urdf_file,
@@ -142,6 +143,26 @@ def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_ur
     validated_gains = _validate_joint_effort_gains(joint_effort_gains, joints)
     if validated_gains:
         gravity_parameters['joint_effort_gains'] = validated_gains
+    follow_max_vel = []
+    allowed_follow = set(joints)
+    if follow_velocity_limits is not None:
+        if not isinstance(follow_velocity_limits, dict):
+            raise ValueError('follow_velocity_limits 必须是关节名到正速度上限的映射')
+        unknown_follow = set(follow_velocity_limits) - allowed_follow
+        if unknown_follow:
+            raise ValueError(f'follow_velocity_limits 包含未知关节: {sorted(unknown_follow)[0]}')
+    for name in joints:
+        urdf_vel = float(nodes[name].find('limit').get('velocity'))
+        if follow_velocity_limits and name in follow_velocity_limits:
+            raw_cap = follow_velocity_limits[name]
+            if isinstance(raw_cap, bool) or not isinstance(raw_cap, (int, float)):
+                raise ValueError(f'follow_velocity_limits.{name} 必须是 > 0 的有限数值')
+            cap = float(raw_cap)
+            if not math.isfinite(cap) or cap <= 0.0:
+                raise ValueError(f'follow_velocity_limits.{name} 必须是 > 0 的有限数值')
+            follow_max_vel.append(min(urdf_vel, cap))
+        else:
+            follow_max_vel.append(urdf_vel)
     parameters = {
         '/host_control/controller_manager': {'ros__parameters': {
             'update_rate': 200,
@@ -163,7 +184,7 @@ def controller_parameters(joints, urdf_file, joint_effort_gains=None, gravity_ur
         }},
         '/host_control/follow_controller': {'ros__parameters': {
             'joints': list(joints),
-            'max_velocity': [float(nodes[name].find('limit').get('velocity')) for name in joints],
+            'max_velocity': follow_max_vel,
         }},
         '/host_control/gravity_controller': {'ros__parameters': gravity_parameters},
     }
@@ -231,6 +252,7 @@ def launch_control_stack(context):
     joint_effort_gains = default_gravity_joint_effort_gains(config_file, joints)
     joint_effort_gains.update(load_joint_effort_gains(
         LaunchConfiguration('gravity_config_file').perform(context), joints))
+    follow_velocity_limits = default_follow_velocity_limits(config_file, joints)
     started = LaunchConfiguration('start_controllers').perform(context).lower() == 'true'
     parameters_file = str(Path(temporary.name) / 'controllers.yaml')
     resolved_urdf = str(Path(urdf_file).resolve())
@@ -261,7 +283,8 @@ def launch_control_stack(context):
                                              assumed_zero_gravity_joints=assumed_zero_gravity,
                                              collision_urdf=collision_urdf,
                                              collision_srdf=collision_srdf,
-                                             collision_enabled=collision_enabled),
+                                             collision_enabled=collision_enabled,
+                                             follow_velocity_limits=follow_velocity_limits),
                        handle, sort_keys=False)
     def cleanup(context):
         temporary.cleanup()

@@ -38,6 +38,11 @@ async function fixture() {
 it('distinguishes configured, active, zero_gravity, unknown and incomplete model feedback', async () => {
   const {s,model,api} = await fixture();
   expect(api.describeGravityControl(s,model)).toMatchObject({enabled:false,active:false,mode:'off',blocked:'',canReleaseHold:false});
+  s.commandStatus.data.mode='follow';
+  s.commandStatus.data.active_controllers=['follow_controller'];
+  expect(api.describeGravityControl(s,model)).toMatchObject({enabled:false,active:false,mode:'off',canReleaseHold:false});
+  s.commandStatus.data.mode='stopped';
+  s.commandStatus.data.active_controllers=[];
   s.commandStatus.data.gravity_enabled=true;
   expect(api.describeGravityControl(s,model)).toMatchObject({enabled:true,active:false,mode:'waiting',canReleaseHold:false});
   s.commandStatus.data.mode='gravity';

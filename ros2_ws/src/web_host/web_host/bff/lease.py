@@ -185,6 +185,12 @@ class ControlLeaseManager:
             self._emit(stop_reason='lease_timeout', active_count=0, state=expired_state)
         return False
 
+    def heartbeat_status(self, client_id: str, token: str | None) -> str:
+        """Return 'valid' | 'revoked' | 'no_token' for WS heartbeat diagnostics."""
+        if not client_id or not token:
+            return 'no_token'
+        return 'valid' if self.heartbeat(client_id, token) else 'revoked'
+
     def release(self, client_id: str, token: str | None = None) -> LeaseState:
         active_count: int | None = None
         changed = False
@@ -481,9 +487,10 @@ class RosLeaseProxy:
         self._emit_state(state)
         return state, token, preempted
 
-    def heartbeat(self, client_id: str, token: str | None) -> bool:
+    def heartbeat_status(self, client_id: str, token: str | None) -> str:
+        """Renew remote lease and distinguish valid / transient_error / revoked / no_token."""
         if not client_id or not token:
-            return False
+            return 'no_token'
         try:
             res = self._gateway.call_service(
                 '/control/lease/heartbeat',
@@ -492,24 +499,37 @@ class RosLeaseProxy:
                 timeout_s=3.0,
             )
         except Exception:
-            return False
+            return 'transient_error'
         lease_raw = res.get('lease') if isinstance(res, dict) else None
         ok = bool(res.get('ok'))
         with self._lock:
             state, changed, accepted = self._apply_remote_locked(lease_raw, token=token if ok else None)
-            still_valid = (
-                ok
-                and accepted
-                and state.active_controllers > 0
+            same_cached_owner = (
+                state.active_controllers > 0
                 and state.owner_id == client_id
                 and self._cached_owner_id == client_id
                 and self._cached_token is not None
                 and hmac.compare_digest(token, self._cached_token)
                 and self._cached_epoch == state.epoch
             )
+            # An out-of-order /control/lease/state topic frame with a newer expires_at_ms in the
+            # SAME epoch causes accepted=False even though the arbiter renewed this exact owner/epoch.
+            # Cross-epoch stale replies (Codex P0 #1) still fail because self._cached_epoch != state.epoch
+            # or self._cached_owner_id was cleared when the newer epoch arrived.
+            raw_epoch = int((lease_raw or {}).get('epoch') or 0) if isinstance(lease_raw, dict) else 0
+            same_epoch_out_of_order = (
+                not accepted
+                and ok
+                and raw_epoch == state.epoch
+                and same_cached_owner
+            )
+            still_valid = ok and same_cached_owner and (accepted or same_epoch_out_of_order)
         if changed:
             self._emit_state(state)
-        return still_valid
+        return 'valid' if still_valid else 'revoked'
+
+    def heartbeat(self, client_id: str, token: str | None) -> bool:
+        return self.heartbeat_status(client_id, token) == 'valid'
 
     def release(
         self,

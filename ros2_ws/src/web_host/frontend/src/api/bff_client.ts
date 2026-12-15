@@ -113,6 +113,9 @@ export class BffClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatWorker: Worker | null = null;
   private heartbeatWorkerUrl: string | null = null;
+  private tokenGeneration = 0;
+  private hbSeq = 0;
+  private pendingHb = new Map<number, { gen: number; hadToken: boolean }>();
   private desiredChannels = new Set<string>(["lease:state"]);
   private activeChannels = new Set<string>();
   private callbacks: BffSocketCallbacks = {};
@@ -126,6 +129,9 @@ export class BffClient {
   }
 
   setToken(token: string | null): void {
+    if (this.token !== token) {
+      this.tokenGeneration += 1;
+    }
     this.token = token;
   }
 
@@ -524,7 +530,7 @@ export class BffClient {
         pin: opts.pin ?? null,
       }),
     });
-    this.token = res.token;
+    this.setToken(res.token);
     return res;
   }
 
@@ -539,7 +545,7 @@ export class BffClient {
         token: this.token,
       }),
     });
-    this.token = null;
+    this.setToken(null);
     return res;
   }
 
@@ -924,8 +930,16 @@ export class BffClient {
         if (typeof msg.client_ts_ms === "number") {
           this.callbacks.onRtt?.(Math.max(0, Date.now() - msg.client_ts_ms));
         }
-        if (msg.lease_ok === false && this.token) {
-          this.token = null;
+        const hbSeq = typeof msg.hb_seq === "number" ? msg.hb_seq : null;
+        const meta = hbSeq !== null ? this.pendingHb.get(hbSeq) : undefined;
+        if (hbSeq !== null) {
+          this.pendingHb.delete(hbSeq);
+        }
+        const leaseStatus = typeof msg.lease_status === "string" ? msg.lease_status : null;
+        const isTransientOrNoToken = leaseStatus === "transient_error" || leaseStatus === "no_token";
+        const isStaleBeat = Boolean(meta && (!meta.hadToken || meta.gen !== this.tokenGeneration));
+        if (msg.lease_ok === false && this.token && !isTransientOrNoToken && !isStaleBeat) {
+          this.setToken(null);
           this.callbacks.onLeaseLost?.();
         }
       } else if (msg.op === "error") {
@@ -944,7 +958,7 @@ export class BffClient {
       this.stopHeartbeat();
       this.activeChannels.clear();
       if (this.token) {
-        this.token = null;
+        this.setToken(null);
         this.callbacks.onLeaseLost?.();
       }
       if (this.manualClose) return;
@@ -961,10 +975,22 @@ export class BffClient {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     const sendBeat = () => {
+      const seq = ++this.hbSeq;
+      this.pendingHb.set(seq, {
+        gen: this.tokenGeneration,
+        hadToken: Boolean(this.token),
+      });
+      if (this.pendingHb.size > 16) {
+        const oldest = this.pendingHb.keys().next().value;
+        if (typeof oldest === "number") {
+          this.pendingHb.delete(oldest);
+        }
+      }
       this.sendRaw({
         op: "heartbeat",
         client_ts_ms: Date.now(),
         token: this.token,
+        hb_seq: seq,
       });
     };
     if (
@@ -989,6 +1015,7 @@ export class BffClient {
   }
 
   private stopHeartbeat(): void {
+    this.pendingHb.clear();
     if (this.heartbeatWorker) {
       this.heartbeatWorker.terminate();
       this.heartbeatWorker = null;

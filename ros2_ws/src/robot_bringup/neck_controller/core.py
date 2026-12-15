@@ -834,6 +834,54 @@ class NeckControllerCore:
                 raise ValueError(f'颈部关节 {j}={val:.4f} 超出标量限位 [{lo:.4f}, {hi:.4f}]')
         self.config.coupled_limits.validate(pose)
 
+    def _is_pose_in_workspace(self, pose: dict[str, float]) -> bool:
+        if self.config is None or not all(j in pose for j in self.joints):
+            return False
+        try:
+            self._validate_full_pose(pose)
+            return True
+        except ValueError:
+            return False
+
+    def _coupled_braking_bounds(
+        self,
+        prev: dict[str, float],
+        safe_dt: float,
+        max_acc: float,
+    ) -> dict[str, tuple[float, float]]:
+        assert self.config is not None
+        try:
+            base_bounds = self.config.coupled_limits.active_limits(self.config.joint_limits, prev)
+        except ValueError:
+            return dict(self.config.joint_limits)
+
+        # Predict each axis's conservative discrete stopping position within base_bounds so
+        # coupled neighbors brake early before a 1-deg grid step shrinks the coupled corridor.
+        stop_pose = dict(prev)
+        for j in self.joints:
+            v = float(self._cmd_vel.get(j, 0.0))
+            if abs(v) > 1e-9:
+                d_stop = abs(v) * safe_dt + (v * v) / (2.0 * max_acc)
+                lo_b, hi_b = base_bounds[j]
+                stop_pose[j] = min(hi_b, max(lo_b, prev[j] + math.copysign(d_stop, v)))
+
+        eff_bounds = dict(base_bounds)
+        for group_name in self.config.coupled_limits.groups:
+            try:
+                swept = self.config.coupled_limits.active_limits(
+                    self.config.joint_limits, prev, groups=[group_name], sweep_from=stop_pose,
+                )
+            except ValueError:
+                continue
+            for j in self.config.coupled_limits.groups[group_name][0]:
+                b_lo, b_hi = eff_bounds[j]
+                s_lo, s_hi = swept[j]
+                lo = max(b_lo, s_lo)
+                hi = min(b_hi, s_hi)
+                if lo <= hi:
+                    eff_bounds[j] = (lo, hi)
+        return eff_bounds
+
     def _advance_pose(
         self,
         prev: dict[str, float],
@@ -847,12 +895,14 @@ class NeckControllerCore:
         max_vel = max(0.05, float(self.config.motion_limits.get('max_velocity_rad_s', 1.5)))
         max_acc = self._max_acceleration()
         a_dt = max_acc * safe_dt
+        eff_bounds = self._coupled_braking_bounds(prev, safe_dt, max_acc)
 
         step_capped: dict[str, float] = {}
         step_lim: dict[str, float] = {}
         v_bounds: dict[str, tuple[float, float]] = {}
         for j in self.joints:
             lo, hi = self.config.joint_limits[j]
+            eff_lo, eff_hi = eff_bounds[j]
             req = min(hi, max(lo, float(requested[j])))
             err = req - prev[j]
             v_prev = float(self._cmd_vel.get(j, 0.0))
@@ -860,9 +910,9 @@ class NeckControllerCore:
             v_hi = min(max_vel, v_prev + a_dt)
             v_bounds[j] = (v_lo, v_hi)
 
-            # Conservative discrete braking bound: v*dt + v^2/(2*a) <= d guarantees zero overshoot and |a| <= max_acc
-            d_hi = max(0.0, hi - prev[j])
-            d_lo = max(0.0, prev[j] - lo)
+            # Conservative discrete braking bound against both scalar and active coupled limits
+            d_hi = max(0.0, eff_hi - prev[j])
+            d_lo = max(0.0, prev[j] - eff_lo)
             v_lim_hi = -a_dt + math.sqrt(a_dt * a_dt + 2.0 * max_acc * d_hi)
             v_lim_lo = -(-a_dt + math.sqrt(a_dt * a_dt + 2.0 * max_acc * d_lo))
 
@@ -919,6 +969,17 @@ class NeckControllerCore:
                         raise ValueError(f'颈部轴 {j} 投影修正后仍超出加减速包络')
                     nxt = trial
                 except ValueError as exc:
+                    # If project_step strictly clipped step_capped toward prev against the hard
+                    # coupled wall (valid pose, <= max_vel, no overshoot/reversal), keep the
+                    # safe boundary-clamped step rather than pushing back out of the CAD workspace.
+                    seg_lo = min(prev[j], step_capped[j]) - 1e-9
+                    seg_hi = max(prev[j], step_capped[j]) + 1e-9
+                    if (
+                        lo - 1e-9 <= nxt[j] <= hi + 1e-9
+                        and abs(v_actual) <= max_vel + 1e-3
+                        and seg_lo <= nxt[j] <= seg_hi
+                    ):
+                        continue
                     self._abort_motion(f'颈部轴 {j} 投影后越限 ({exc})，已中止运动')
                     return None
 
@@ -1109,6 +1170,7 @@ class NeckControllerCore:
             'enabled_mask': self._enabled_mask if fresh else 0,
             'feedback_fresh': fresh,
             'pose_fresh': pose_fresh,
+            'pose_in_workspace': pose_fresh and self._is_pose_in_workspace(self._measured_pos),
             'estop_latched': self._estop_latched,
             'seq_persist_error': self._seq_persist_error,
             'reject': self._reject,

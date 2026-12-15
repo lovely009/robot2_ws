@@ -212,3 +212,52 @@ def test_default_gravity_joint_effort_gains_loads_filters_and_validates(tmp_path
         '  motors:\n    a: {id: 1, joint: shoulder}\n')
     with pytest.raises(ValueError, match=r'\[0, 2\]'):
         default_gravity_joint_effort_gains(str(driver), ['shoulder'])
+
+
+def test_follow_velocity_limits_load_subset_and_controller_parameters(tmp_path):
+    from motor_hardware_interface.control_subset import materialize_control_subset
+    from motor_hardware_interface.helpers import default_follow_velocity_limits
+
+    driver = tmp_path / 'motors.yaml'
+    driver.write_text(
+        'motor_hardware:\n'
+        '  follow_velocity_limits:\n'
+        '    shoulder: 1.2\n'
+        '    elbow: 5.0\n'
+        '  motors:\n'
+        '    a: {id: 1, joint: shoulder}\n'
+        '    b: {id: 2, joint: elbow}\n')
+    urdf = tmp_path / 'robot.urdf'
+    urdf.write_text(
+        '<robot name="test"><link name="base"/>'
+        '<joint name="shoulder" type="revolute"><limit lower="-1" upper="1" velocity="2.5" effort="10"/></joint>'
+        '<joint name="elbow" type="revolute"><limit lower="-1" upper="1" velocity="3.0" effort="10"/></joint>'
+        '</robot>')
+
+    assert default_follow_velocity_limits(str(driver), ['shoulder']) == {'shoulder': 1.2}
+    caps = default_follow_velocity_limits(str(driver), ['shoulder', 'elbow'])
+    assert caps == {'shoulder': 1.2, 'elbow': 5.0}
+
+    params = module().controller_parameters(['shoulder', 'elbow'], str(urdf), follow_velocity_limits=caps)
+    assert params['/host_control/follow_controller']['ros__parameters'] == {
+        'joints': ['shoulder', 'elbow'], 'max_velocity': [1.2, 3.0]}
+
+    subset_dir = tmp_path / 'subset'
+    subset_dir.mkdir()
+    subset_cfg = materialize_control_subset(str(driver), '1', str(subset_dir))
+    assert default_follow_velocity_limits(subset_cfg, ['shoulder']) == {'shoulder': 1.2}
+
+    bad_driver = tmp_path / 'bad.yaml'
+    bad_driver.write_text(
+        'motor_hardware:\n'
+        '  follow_velocity_limits: {unknown: 1.0}\n'
+        '  motors:\n    a: {id: 1, joint: shoulder}\n')
+    with pytest.raises(ValueError, match='unknown joint'):
+        default_follow_velocity_limits(str(bad_driver), ['shoulder'])
+
+    bad_driver.write_text(
+        'motor_hardware:\n'
+        '  follow_velocity_limits: {shoulder: 0.0}\n'
+        '  motors:\n    a: {id: 1, joint: shoulder}\n')
+    with pytest.raises(ValueError, match='> 0'):
+        default_follow_velocity_limits(str(bad_driver), ['shoulder'])

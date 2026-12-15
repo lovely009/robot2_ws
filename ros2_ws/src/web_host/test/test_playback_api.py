@@ -204,3 +204,67 @@ def test_stale_heartbeat_cannot_resurrect_revoked_lease():
     assert proxy.is_owner('c1', tok1) is False
     assert proxy.snapshot().owner_id == 'c2'
     assert proxy.snapshot().epoch == 2
+
+
+def test_same_epoch_out_of_order_heartbeat_and_transient_timeout_keep_lease_valid():
+    """Out-of-order same-epoch topic state and transient RPC timeouts must NOT report revoked."""
+    from web_host.bff.lease import RosLeaseProxy
+    import time
+
+    gw = MockRosGateway()
+    proxy = RosLeaseProxy(gw)
+    now_ms = int(time.time() * 1000)
+
+    gw.register_service_handler('/control/lease/acquire', lambda req: {
+        'ok': True, 'error_code': '', 'error_message': '', 'token': 'tok-1', 'preempted_previous': False,
+        'lease': {
+            'owner_id': 'c1', 'owner_label': 'C1', 'owner_source': 'web',
+            'acquired_at_ms': now_ms, 'expires_at_ms': now_ms + 10_000,
+            'active_controllers': 1, 'pin_required': False, 'epoch': 5,
+        },
+    })
+    _st, tok1, _ = proxy.acquire('c1', 'C1', source='web')
+    assert proxy.is_owner('c1', tok1) is True
+
+    # 1) Same-epoch /control/lease/state with newer expires_at_ms arrives BEFORE older RPC reply returns
+    def _out_of_order_same_epoch(_req):
+        proxy.on_remote_state({
+            'owner_id': 'c1', 'owner_label': 'C1', 'owner_source': 'web',
+            'acquired_at_ms': now_ms, 'expires_at_ms': now_ms + 12_000,
+            'active_controllers': 1, 'pin_required': False, 'epoch': 5,
+        })
+        return {
+            'ok': True, 'error_code': '', 'error_message': '',
+            'lease': {
+                'owner_id': 'c1', 'owner_label': 'C1', 'owner_source': 'web',
+                'acquired_at_ms': now_ms, 'expires_at_ms': now_ms + 11_000,
+                'active_controllers': 1, 'pin_required': False, 'epoch': 5,
+            },
+        }
+
+    gw.register_service_handler('/control/lease/heartbeat', _out_of_order_same_epoch)
+    assert proxy.heartbeat_status('c1', tok1) == 'valid'
+    assert proxy.heartbeat('c1', tok1) is True
+    assert proxy.is_owner('c1', tok1) is True
+
+    # 2) Transient ROS service timeout returns 'transient_error' (not 'revoked') and preserves cache
+    def _timeout_hb(_req):
+        raise TimeoutError('服务无响应: /control/lease/heartbeat')
+
+    gw.register_service_handler('/control/lease/heartbeat', _timeout_hb)
+    assert proxy.heartbeat_status('c1', tok1) == 'transient_error'
+    assert proxy.is_owner('c1', tok1) is True
+
+    # 3) Missing token returns 'no_token'
+    assert proxy.heartbeat_status('c1', None) == 'no_token'
+
+    # 4) Explicit arbiter rejection returns 'revoked'
+    gw.register_service_handler('/control/lease/heartbeat', lambda _req: {
+        'ok': False, 'error_code': 'lease_required', 'error_message': 'invalid',
+        'lease': {
+            'owner_id': '', 'owner_label': '', 'owner_source': '',
+            'acquired_at_ms': 0, 'expires_at_ms': 0,
+            'active_controllers': 0, 'pin_required': False, 'epoch': 5,
+        },
+    })
+    assert proxy.heartbeat_status('c1', tok1) == 'revoked'

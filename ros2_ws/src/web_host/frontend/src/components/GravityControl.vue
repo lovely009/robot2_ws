@@ -155,7 +155,7 @@ function onReleaseHold() {
       id="btnReleaseHold"
       type="button"
       class="tiny-btn secondary"
-      title="退出当前位置保持（重力补偿开启时立即切回零重力模式）"
+      title="退出当前位置保持，切回零重力待命模式（不掉使能）"
       @click="onReleaseHold"
     >释放保持</button>
   </div>

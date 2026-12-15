@@ -93,6 +93,8 @@ describe('live_robot_follow', () => {
     expect(classifyJointRegion('pelvis_roll')).toBe('waist_hips');
     expect(classifyJointRegion('left_ankle_pitch')).toBe('left_leg');
     expect(classifyJointRegion('right_knee_pitch')).toBe('right_leg');
+    expect(classifyJointRegion('neck_yaw')).toBe('neck');
+    expect(classifyJointRegion('neck_pitch')).toBe('neck');
 
     const readyGroups = [
       { name: 'waist', joints: ['waist_pitch', 'waist_roll'] },

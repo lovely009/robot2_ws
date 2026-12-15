@@ -13,7 +13,7 @@
 namespace robot_dynamics {
 
 struct SelfCollisionConfig {
-  double margin_m{0.01};              // 1 cm inflation layer; valid range (0, 0.05]
+  double margin_m{0.020};             // 2 cm inflation layer; valid range (0, 0.05]
   double stiffness_n_per_m{600.0};    // Quadratic spring k [N/m] (effective boundary stiffness <= 2k)
   double damping_ns_per_m{20.0};      // Unidirectional approaching damping c [N*s/m]
   double max_pair_force_n{12.0};      // Hard per-pair repulsive force cap [N]
@@ -85,6 +85,11 @@ private:
     Eigen::Vector3d half_extents{Eigen::Vector3d::Zero()};
   };
 
+  struct LocalBox {
+    bool valid{false};
+    Eigen::Vector3d half_extents{Eigen::Vector3d::Zero()};
+  };
+
   struct LocalCapsule {
     bool valid{false};
     double half_length{0.0};
@@ -107,6 +112,7 @@ private:
   Eigen::VectorXd tau_out_;
   std::vector<LocalAabb> local_aabbs_;
   std::vector<WorldAabb> world_aabbs_;
+  std::vector<LocalBox> local_boxes_;
   std::vector<LocalCapsule> local_capsules_;
   std::vector<WorldCapsule> world_capsules_;
   std::vector<PairState> pair_states_;

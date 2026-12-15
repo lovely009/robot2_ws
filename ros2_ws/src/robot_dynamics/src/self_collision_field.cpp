@@ -22,12 +22,22 @@ namespace {
 bool joint_chain_active(
   const pinocchio::Model & model,
   pinocchio::JointIndex jid,
-  const std::vector<bool> & mask)
+  const std::vector<bool> & mask,
+  const std::vector<bool> & has_child_joint)
 {
   if (mask.empty()) {
     return true;
   }
   pinocchio::JointIndex cur = jid;
+  // Mirror L2 SelfCollisionPusher: if a geometry sits on a terminal leaf joint whose entire
+  // upstream limb is online (e.g. foot sole on offline ankle_roll while ankle_pitch is online),
+  // keep it active at nominal 0.0 so the mounted distal body still gets collision protection.
+  if (cur > 0U && cur < mask.size() && !mask[cur] &&
+      cur < has_child_joint.size() && !has_child_joint[cur] &&
+      model.parents[cur] > 0U)
+  {
+    cur = model.parents[cur];
+  }
   while (cur > 0U) {
     if (cur >= mask.size() || !mask[cur]) {
       return false;
@@ -113,6 +123,25 @@ double segment_segment_distance(
   return (w + sc * u - tc * v).norm();
 }
 
+// Sound zero-allocation lower bound between an oriented Box and a Capsule/enclosing-Cylinder:
+// transform the capsule's axis segment into the Box's local frame (where the Box is [-h, +h]),
+// compute the exact segment-AABB vs box-AABB gap, and subtract the capsule radius.
+double box_capsule_lower_bound(
+  const pinocchio::SE3 & M_box,
+  const Eigen::Vector3d & half_extents,
+  const Eigen::Vector3d & p0,
+  const Eigen::Vector3d & p1,
+  double radius) noexcept
+{
+  const Eigen::Vector3d q0 = M_box.actInv(p0);
+  const Eigen::Vector3d q1 = M_box.actInv(p1);
+  const Eigen::Vector3d seg_min = q0.cwiseMin(q1);
+  const Eigen::Vector3d seg_max = q0.cwiseMax(q1);
+  const Eigen::Vector3d gap =
+    (seg_min - half_extents).cwiseMax(-half_extents - seg_max).cwiseMax(0.0);
+  return gap.norm() - radius;
+}
+
 }  // namespace
 
 SelfCollisionField::SelfCollisionField(
@@ -178,6 +207,13 @@ SelfCollisionField::SelfCollisionField(
 
   // Remove degenerate same-joint pairs and pairs downstream of inactive/assumed_zero FK joints
   // directly from geom_model_ at configure time (zero skipping in RT loop).
+  std::vector<bool> has_child_joint(static_cast<std::size_t>(model_.njoints), false);
+  for (pinocchio::JointIndex jid = 1U; jid < static_cast<pinocchio::JointIndex>(model_.njoints); ++jid) {
+    const auto p_jid = model_.parents[jid];
+    if (p_jid > 0U && static_cast<std::size_t>(p_jid) < has_child_joint.size()) {
+      has_child_joint[p_jid] = true;
+    }
+  }
   std::vector<pinocchio::CollisionPair> to_remove;
   to_remove.reserve(geom_model_.collisionPairs.size());
   for (const auto & cp : geom_model_.collisionPairs) {
@@ -185,8 +221,8 @@ SelfCollisionField::SelfCollisionField(
     const auto j2 = geom_model_.geometryObjects[cp.second].parentJoint;
     const bool same_joint = (j1 == j2);
     const bool direct_adjacent = (model_.parents[j1] == j2) || (model_.parents[j2] == j1);
-    const bool active1 = joint_chain_active(model_, j1, joint_active_fk_mask);
-    const bool active2 = joint_chain_active(model_, j2, joint_active_fk_mask);
+    const bool active1 = joint_chain_active(model_, j1, joint_active_fk_mask, has_child_joint);
+    const bool active2 = joint_chain_active(model_, j2, joint_active_fk_mask, has_child_joint);
     if (same_joint || direct_adjacent || !active1 || !active2) {
       to_remove.push_back(cp);
     }
@@ -199,6 +235,7 @@ SelfCollisionField::SelfCollisionField(
   pair_states_.assign(geom_model_.collisionPairs.size(), PairState{});
   local_aabbs_.resize(geom_model_.geometryObjects.size());
   world_aabbs_.resize(geom_model_.geometryObjects.size());
+  local_boxes_.resize(geom_model_.geometryObjects.size());
   local_capsules_.resize(geom_model_.geometryObjects.size());
   world_capsules_.resize(geom_model_.geometryObjects.size());
   for (std::size_t i = 0; i < geom_model_.geometryObjects.size(); ++i) {
@@ -211,7 +248,9 @@ SelfCollisionField::SelfCollisionField(
       local_aabbs_[i].half_extents = 0.5 * (hi - lo);
       // Enclosing capsule bound (exact for Sphere/Capsule; strict superset for Cylinder since
       // every point in Cylinder(r, h) lies within distance r of its axis segment [-h, +h]).
-      if (const auto * sp = dynamic_cast<const coal::Sphere *>(geom.get())) {
+      if (const auto * bx = dynamic_cast<const coal::Box *>(geom.get())) {
+        local_boxes_[i] = {true, bx->halfSide.template cast<double>()};
+      } else if (const auto * sp = dynamic_cast<const coal::Sphere *>(geom.get())) {
         local_capsules_[i] = {true, 0.0, static_cast<double>(sp->radius)};
       } else if (const auto * cap = dynamic_cast<const coal::Capsule *>(geom.get())) {
         local_capsules_[i] = {true, static_cast<double>(cap->halfLength), static_cast<double>(cap->radius)};
@@ -335,6 +374,18 @@ const Eigen::VectorXd & SelfCollisionField::compute_repulsive_torque_rt(
       const double cap_lb = segment_segment_distance(c1.p0, c1.p1, c2.p0, c2.p1) - (c1.radius + c2.radius);
       if (cap_lb > lower_bound) {
         lower_bound = cap_lb;
+      }
+    } else if (local_boxes_[cp.first].valid && c2.valid) {
+      const double box_lb = box_capsule_lower_bound(
+        geom_data_.oMg[cp.first], local_boxes_[cp.first].half_extents, c2.p0, c2.p1, c2.radius);
+      if (box_lb > lower_bound) {
+        lower_bound = box_lb;
+      }
+    } else if (local_boxes_[cp.second].valid && c1.valid) {
+      const double box_lb = box_capsule_lower_bound(
+        geom_data_.oMg[cp.second], local_boxes_[cp.second].half_extents, c1.p0, c1.p1, c1.radius);
+      if (box_lb > lower_bound) {
+        lower_bound = box_lb;
       }
     }
     if (lower_bound >= broadphase_margin) {

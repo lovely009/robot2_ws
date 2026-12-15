@@ -21,43 +21,6 @@ def control_groups_for(model_meta: dict[str, Any] | None, runtime_tx: dict[str, 
     return list((runtime_tx or {}).get('control_groups') or [])
 
 
-def neck_motor_ids_for(model_meta: dict[str, Any] | None, model: str) -> set[int]:
-    out: set[int] = set()
-    if not model_meta or model_meta.get('model') != model:
-        return out
-    for raw in model_meta.get('neck_motor_ids') or []:
-        n = int(raw)
-        if n > 0:
-            out.add(n)
-    smap = model_meta.get('neck_servo_map')
-    if isinstance(smap, dict):
-        for k in smap.keys():
-            n = int(k)
-            if n > 0:
-                out.add(n)
-    for g in model_meta.get('groups') or []:
-        if g.get('plugin') != 'robot_transmission/NeckRbfTransmission':
-            continue
-        for m in g.get('motors') or []:
-            n = int(m.get('id', 0))
-            if n > 0:
-                out.add(n)
-    return out
-
-
-def neck_servo_id_for(model_meta: dict[str, Any] | None, model: str, motor_id: int) -> int | None:
-    if not model_meta or model_meta.get('model') != model:
-        return None
-    smap = model_meta.get('neck_servo_map')
-    if not isinstance(smap, dict):
-        return None
-    raw = smap.get(str(motor_id), smap.get(motor_id))
-    if raw is None:
-        return None
-    sid = int(raw)
-    return sid if 1 <= sid <= 8 else None
-
-
 def check_control_session(
     *,
     model: str,
@@ -100,68 +63,61 @@ def check_control_session(
 
 def check_neck_ready(
     *,
-    model: str,
-    model_meta: dict[str, Any] | None,
-    neck_ids: list[int],
+    neck_joints: list[str],
     neck_data: dict[str, Any] | None,
     neck_age_ms: float | None,
+    neck_status: dict[str, Any] | None = None,
+    neck_status_age_ms: float | None = None,
 ) -> GateResult:
-    if not neck_ids:
+    if not neck_joints:
         return GateResult(True)
+    hint = '（可在部位中取消勾选「颈部」仅播放机身）'
+    if (
+        neck_status is None
+        or neck_status_age_ms is None
+        or neck_status_age_ms < 0
+        or neck_status_age_ms > 2500.0
+    ):
+        return GateResult(False, 'not_ready', f'颈部控制节点未就绪或状态已过期{hint}')
+    if neck_status.get('available') is False:
+        return GateResult(False, 'not_ready', f'当前模型未启用独立颈部控制器{hint}')
     if neck_data is None or neck_age_ms is None or neck_age_ms < 0 or neck_age_ms > 1500.0:
-        return GateResult(False, 'not_ready', '颈部舵机状态未收到或已过期')
+        return GateResult(False, 'not_ready', f'颈部舵机状态未收到或已过期{hint}')
     if int(neck_data.get('startup_state', -1)) != 1:
-        return GateResult(False, 'not_ready', '颈部舵机尚未完成上电自检与就绪')
+        return GateResult(False, 'not_ready', f'颈部舵机尚未完成上电自检与就绪{hint}')
     if bool(neck_data.get('fault_latched', False)):
         return GateResult(
             False,
             'not_ready',
-            f"颈部舵机存在锁存故障（axis={neck_data.get('fault_axis')}, code={neck_data.get('fault_code')}），请先清错",
+            f"颈部舵机存在锁存故障（axis={neck_data.get('fault_axis')}, code={neck_data.get('fault_code')}），请先清错{hint}",
         )
     online_mask = int(neck_data.get('online_mask', 0))
     enabled_mask = int(neck_data.get('enabled_mask', 0))
-    for mid in neck_ids:
-        sid = neck_servo_id_for(model_meta, model, mid)
-        if sid is None:
-            continue
+    for sid in range(1, 9):
         bit = 1 << (sid - 1)
         if (online_mask & bit) == 0:
-            return GateResult(False, 'not_ready', f'颈部舵机 ID {sid} 离线')
+            return GateResult(False, 'not_ready', f'颈部舵机 ID {sid} 离线{hint}')
         if (enabled_mask & bit) == 0:
-            return GateResult(False, 'not_enabled', f'颈部舵机 ID {sid} 未使能，请先使能颈部舵机')
+            return GateResult(False, 'not_enabled', f'颈部舵机 ID {sid} 未使能，请先使能颈部舵机{hint}')
+    if neck_status.get('ready') is not True:
+        reject = str(neck_status.get('reject') or '').strip()
+        detail = f'颈部控制器未就绪（{reject}）' if reject else '颈部控制器未就绪'
+        return GateResult(False, 'not_ready', f'{detail}{hint}')
     return GateResult(True)
 
 
 def check_motors_ready(
     *,
-    model: str,
-    model_meta: dict[str, Any] | None,
     target_ids: list[int],
     motor_state_data: dict[str, Any] | None,
     motor_state_age_ms: float | None,
-    neck_data: dict[str, Any] | None,
-    neck_age_ms: float | None,
     confirm_unprotected: bool,
 ) -> GateResult:
     if not target_ids:
-        return GateResult(False, 'not_ready', '缺少可控关节到电机的映射')
-
-    neck_set = neck_motor_ids_for(model_meta, model)
-    target_neck = [mid for mid in target_ids if mid in neck_set]
-    target_can = sorted({mid for mid in target_ids if mid not in neck_set})
-
-    neck_res = check_neck_ready(
-        model=model,
-        model_meta=model_meta,
-        neck_ids=target_neck,
-        neck_data=neck_data,
-        neck_age_ms=neck_age_ms,
-    )
-    if not neck_res.ok:
-        return neck_res
-
+        return GateResult(False, 'not_ready', '缺少可控关节到 CAN 电机的映射')
+    target_can = sorted({int(mid) for mid in target_ids if int(mid) > 0})
     if not target_can:
-        return GateResult(True)
+        return GateResult(False, 'not_ready', '缺少可控关节到 CAN 电机的映射')
 
     if (
         motor_state_data is None

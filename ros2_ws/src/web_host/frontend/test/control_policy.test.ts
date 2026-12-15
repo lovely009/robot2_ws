@@ -88,12 +88,19 @@ it('rejects stale runtime gains and mismatched host model identities',()=>{
   expect(api.jointPolicyTargets(s,'arm',false,1100)[0].enabled).toBe(false);
 });
 
-it('includes custom spring torque limits and preserves gravity mode on live updates',()=>{
+it('gates spring torque limits on gravity compensation and preserves gravity mode on live updates',()=>{
   const s:any = state();
   s.springTorqueLimits = new Map([[2, 4.5]]);
-  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(4.5);
+  // Gravity OFF: never sends spring torque cap even if custom limit or model default is set.
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(0);
   expect(api.springLimitPolicyTargets(s,'arm',[2],1100)).toEqual([]);
   s.controlStates.byId.get(2).policy_enabled = true;
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)).toEqual([
+    {motor_id:2,enabled:true,kp:30,kd:1,confirm_unprotected:false,max_spring_torque_nm:0},
+  ]);
+  // Gravity ON (feedforward or zero-gravity): applies spring torque cap.
+  s.commandStatus.data.gravity_enabled = true;
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(4.5);
   expect(api.springLimitPolicyTargets(s,'arm',[2],1100)).toEqual([
     {motor_id:2,enabled:true,kp:30,kd:1,confirm_unprotected:false,max_spring_torque_nm:4.5},
   ]);
@@ -103,10 +110,16 @@ it('includes custom spring torque limits and preserves gravity mode on live upda
   ]);
 });
 
-it('uses model default max_spring_torque_nm and allows explicit 0 or positive overrides',()=>{
+it('uses model default max_spring_torque_nm only when gravity is enabled and allows explicit 0 or positive overrides',()=>{
   const s:any = state();
   s.modelTransmissions.policy_defaults = {2:{kp:30,kd:1,max_spring_torque_nm:4.0}};
   s.controlStates.byId.get(2).policy_enabled = true;
+  // Gravity OFF -> UNLIMITED (0)
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(0);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(0);
+
+  // Gravity ON -> model default (4.0), explicit 0 override, positive override
+  s.commandStatus.data.gravity_enabled = true;
   expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(4.0);
   expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(4.0);
 
@@ -117,6 +130,11 @@ it('uses model default max_spring_torque_nm and allows explicit 0 or positive ov
   s.springTorqueLimits = new Map([[2, 6.5]]);
   expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(6.5);
   expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(6.5);
+
+  // Gravity-excluded motors MUST remain UNLIMITED (0) even with explicit springTorqueLimits override.
+  s.modelTransmissions.gravity_excluded_motor_ids = [2];
+  expect(api.jointPolicyTargets(s,'arm',true,1100)[0].max_spring_torque_nm).toBe(0);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)[0].max_spring_torque_nm).toBe(0);
 });
 
 it('applies policyGainOverrides while preserving gravity mode kp=0 on eligible motors',()=>{
@@ -221,23 +239,21 @@ it('keeps default high stiffness for gravity_excluded_motor_ids and coupled grou
   ]);
 });
 
-it('excludes neck_motor_ids from CAN policy targets and tracks neck enabled state',()=>{
+it('tracks independent neck enabled state from neckConfig and /neck/state without CAN motor IDs',()=>{
   const s:any = state();
-  const neckMotors = Array.from({length:8},(_,i)=>({id:38+i}));
-  s.modelTransmissions.neck_motor_ids = neckMotors.map(m=>m.id);
-  s.modelTransmissions.neck_servo_map = Object.fromEntries(neckMotors.map((m,i)=>[String(m.id), i+1]));
-  s.modelTransmissions.groups.push({
-    name:'neck_rbf',
-    plugin:'robot_transmission/NeckRbfTransmission',
+  s.neckConfig = {
+    model:'arm',
+    available:true,
     joints:['neck_yaw','neck_pitch','neck_roll'],
-    motors:neckMotors,
-  });
-  for (const m of neckMotors) {
-    s.controlStates.byId.set(m.id,{motor_id:m.id,online:true,policy_enabled:true,unified_fault_code:0});
-    s.motors.set(m.id,{});
-  }
+    servos:[],
+    servo_ids:[1,2,3,4,5,6,7,8],
+    joint_limits:{neck_yaw:[-0.5,0.5], neck_pitch:[-0.5,0.5], neck_roll:[-0.4,0.4]},
+    coupled_limits:{},
+    bus:{},
+    motion_limits:{},
+  };
   expect(api.jointPolicyTargets(s,'arm',true,1100).map(t=>t.motor_id)).toEqual([2]);
-  expect(api.springLimitPolicyTargets(s,'arm',[2,38,39],1100)).toEqual([]);
+  expect(api.springLimitPolicyTargets(s,'arm',[2],1100)).toEqual([]);
 
   expect(api.isNeckAnyEnabled(s,'arm',1100)).toBe(false);
   s.neckState = {at:1000, data:{startup_state:1, fault_latched:false, enabled_mask:0x01}};

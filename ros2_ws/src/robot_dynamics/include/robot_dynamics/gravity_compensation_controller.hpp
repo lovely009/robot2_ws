@@ -33,7 +33,7 @@ private:
     std::vector<double> joint_effort_gains;
     std::vector<bool> locked_joints;
     bool collision_enabled{false};
-    double collision_margin_m{0.01};
+    double collision_margin_m{0.020};
     double collision_stiffness{600.0};
     double collision_damping{20.0};
     double collision_max_force_n{12.0};

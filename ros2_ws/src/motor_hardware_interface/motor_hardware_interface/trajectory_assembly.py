@@ -78,6 +78,7 @@ class TrajectoryStateSnapshot:
     completed: bool = False
     elapsed_ms: int = 0
     total_ms: int = 0
+    first_point_ms: int = 0
 
 
 @dataclass

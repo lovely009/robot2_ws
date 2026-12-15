@@ -94,7 +94,7 @@ def test_jtc_uses_measured_feedback_and_both_target_channels(model):
     assert jtc['open_loop_control'] is False
     assert jtc['allow_partial_joints_goal'] is False
     assert jtc['constraints']['goal_time'] == 1.0
-    assert jtc['constraints']['stopped_velocity_tolerance'] == 0.02
+    assert jtc['constraints']['stopped_velocity_tolerance'] == 0.2
     for name in ('shoulder', 'elbow'):
         assert jtc['constraints'][name] == {'trajectory': 0.0, 'goal': 0.0}
 

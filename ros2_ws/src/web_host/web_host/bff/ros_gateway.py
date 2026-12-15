@@ -278,6 +278,7 @@ CHANNEL_TOPICS: dict[str, tuple[str, str]] = {
     'telemetry:motor_motion': ('/motor/motion', 'firmware_msgs/msg/MotorMotionStateArray'),
     'telemetry:motor_state': ('/motor/state', 'firmware_msgs/msg/MotorSystemState'),
     'telemetry:neck_state': ('/neck/state', 'firmware_msgs/msg/NeckServoState'),
+    'telemetry:neck_status': ('/neck/status', 'std_msgs/msg/String'),
     'telemetry:events': ('/motor/events', 'firmware_msgs/msg/MotorEvent'),
 }
 
@@ -299,6 +300,8 @@ class RosGatewayProtocol(Protocol):
     def is_ready(self) -> bool: ...
     def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None: ...
     def publish_stop(self) -> bool: ...
+    def publish_neck_stop(self) -> bool: ...
+    def publish_neck_center_raw(self) -> bool: ...
     def publish_joint_target(
         self,
         topic: str,
@@ -322,6 +325,8 @@ class RosGatewayProtocol(Protocol):
         service_type: str,
         request_dict: dict[str, Any],
         timeout_s: float = 8.0,
+        *,
+        pre_send_guard: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]: ...
     def send_play_action(
         self,
@@ -605,6 +610,16 @@ class MockRosGateway:
         self.events_log.append('stop')
         return True
 
+    def publish_neck_stop(self) -> bool:
+        self.publishes.append(RecordedPublish(topic='/neck/stop', payload={}))
+        self.events_log.append('neck_stop')
+        return True
+
+    def publish_neck_center_raw(self) -> bool:
+        self.publishes.append(RecordedPublish(topic='/neck/center_raw', payload={}))
+        self.events_log.append('neck_center_raw')
+        return True
+
     def publish_joint_target(
         self,
         topic: str,
@@ -672,7 +687,13 @@ class MockRosGateway:
         service_type: str,
         request_dict: dict[str, Any],
         timeout_s: float = 8.0,
+        *,
+        pre_send_guard: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
+        if pre_send_guard is not None:
+            rejected = pre_send_guard()
+            if rejected is not None:
+                return rejected
         self.service_calls.append(RecordedServiceCall(
             service=service_name,
             service_type=service_type,
@@ -779,7 +800,11 @@ class RosGatewayThread:
 
         self._client_count_pub = None
         self._stop_pub = None
+        self._neck_stop_pub = None
+        self._neck_center_raw_pub = None
         self._joint_target_pubs: dict[str, Any] = {}
+        self._merged_joints: dict[str, tuple[float, float, float, float]] = {}
+        self._joints_lock = threading.Lock()
         self._trajectory_pub = None
 
         self._Int32 = None
@@ -856,10 +881,24 @@ class RosGatewayThread:
         self._lease_state_cb = callback
 
     def publish_stop(self) -> bool:
-        with self._pub_lock:
+        with self._client_lock, self._pub_lock:
             if self._closed or self._stop_pub is None or self._Empty is None:
                 return False
             self._stop_pub.publish(self._Empty())
+            return True
+
+    def publish_neck_stop(self) -> bool:
+        with self._client_lock, self._pub_lock:
+            if self._closed or self._neck_stop_pub is None or self._Empty is None:
+                return False
+            self._neck_stop_pub.publish(self._Empty())
+            return True
+
+    def publish_neck_center_raw(self) -> bool:
+        with self._client_lock, self._pub_lock:
+            if self._closed or self._neck_center_raw_pub is None or self._Empty is None:
+                return False
+            self._neck_center_raw_pub.publish(self._Empty())
             return True
 
     def _fresh_control_stamp_ns(
@@ -962,6 +1001,8 @@ class RosGatewayThread:
         service_type: str,
         request_dict: dict[str, Any],
         timeout_s: float = 8.0,
+        *,
+        pre_send_guard: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         from rosidl_runtime_py.convert import message_to_ordereddict
         from rosidl_runtime_py.set_message import set_message_fields
@@ -989,6 +1030,10 @@ class RosGatewayThread:
         with self._client_lock:
             if self._closed or self._node is None or self._stop_event.is_set():
                 raise RuntimeError('ROS 网关正在关闭')
+            if pre_send_guard is not None:
+                rejected = pre_send_guard()
+                if rejected is not None:
+                    return rejected
             future = client.call_async(req)
         future.add_done_callback(lambda _f: done.set())
         deadline = time.monotonic() + max(0.2, float(timeout_s))
@@ -1145,9 +1190,47 @@ class RosGatewayThread:
             },
         }
 
+    def _build_merged_joints_payload(self, ros_stamp: int) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        stale_cutoff = now_mono - 2.5
+        with self._joints_lock:
+            stale = [k for k, entry in self._merged_joints.items() if entry[3] < stale_cutoff]
+            for stale_name in stale:
+                del self._merged_joints[stale_name]
+            items = list(self._merged_joints.items())
+        return {
+            'names': [n for n, _ in items],
+            'positions': [e[0] for _, e in items],
+            'velocities': [e[1] for _, e in items],
+            'efforts': [e[2] for _, e in items],
+            'ages_ms': [int(max(0.0, (now_mono - e[3]) * 1000.0)) for _, e in items],
+            'ros_stamp_ns': ros_stamp,
+        }
+
     def _on_joint_states(self, msg: Any) -> None:
+        # 合并多发布者 /joint_states（如 workbench_control 37 轴 + neck_controller 3 轴），
+        # 250 Hz 回调只原地刷新字段，推迟到广播节拍再按需构造 5 个合并列表。
+        names = getattr(msg, 'name', None) or ()
+        pos = getattr(msg, 'position', None) or ()
+        vel = getattr(msg, 'velocity', None) or ()
+        eff = getattr(msg, 'effort', None) or ()
+        n_pos = len(pos)
+        n_vel = len(vel)
+        n_eff = len(eff)
+        now_mono = time.monotonic()
+        with self._joints_lock:
+            merged = self._merged_joints
+            for idx, name in enumerate(names):
+                p = float(pos[idx]) if idx < n_pos else 0.0
+                v = float(vel[idx]) if idx < n_vel else 0.0
+                e = float(eff[idx]) if idx < n_eff else 0.0
+                merged[str(name)] = (p, v, e, now_mono)
+        ros_stamp = _stamp_ns(msg)
         self._store.record_lazy_snapshot(
-            'telemetry:joints', msg, _joint_states_to_dict, ros_stamp_ns=_stamp_ns(msg),
+            'telemetry:joints',
+            ros_stamp,
+            self._build_merged_joints_payload,
+            ros_stamp_ns=ros_stamp,
         )
 
     def _on_imu(self, msg: Any) -> None:
@@ -1222,8 +1305,11 @@ class RosGatewayThread:
                 # /client_count is owned exclusively by control_arbiter (never published by BFF).
                 self._client_count_pub = None
                 self._stop_pub = node.create_publisher(Empty, '/control/stop', 10)
+                self._neck_stop_pub = node.create_publisher(Empty, '/neck/stop', 10)
+                self._neck_center_raw_pub = node.create_publisher(Empty, '/neck/center_raw', 10)
                 self._joint_target_pubs = {
                     '/control/joint_target': node.create_publisher(JointState, '/control/joint_target', 1),
+                    '/neck/joint_target': node.create_publisher(JointState, '/neck/joint_target', 1),
                 }
                 if self._enable_sim:
                     self._joint_target_pubs['/robot_sim/joint_position_target'] = node.create_publisher(
@@ -1247,6 +1333,11 @@ class RosGatewayThread:
                 String, '/bench/status',
                 self._make_json_cb('telemetry:bench', '/bench/status', 'std_msgs/msg/String'),
                 10, callback_group=cb_group,
+            )
+            node.create_subscription(
+                String, '/neck/status',
+                self._make_json_cb('telemetry:neck_status', '/neck/status', 'std_msgs/msg/String'),
+                latched, callback_group=cb_group,
             )
             if self._enable_sim:
                 node.create_subscription(
@@ -1363,6 +1454,8 @@ class RosGatewayThread:
                     ctx = self._ctx
                     self._client_count_pub = None
                     self._stop_pub = None
+                    self._neck_stop_pub = None
+                    self._neck_center_raw_pub = None
                     self._joint_target_pubs = {}
                     self._trajectory_pub = None
                     self._executor = None

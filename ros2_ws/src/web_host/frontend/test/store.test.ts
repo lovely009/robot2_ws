@@ -66,13 +66,18 @@ it("曲线持续接收不同频率的通道时保留各自最新的有界样本"
 });
 
 it("模型无映射时清除上一模型映射，不将上一模型设备配给新模型", async () => {
-  const fetcher = vi
-    .fn()
-    .mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ model: "robot2", direct_joints: { 1: "joint_a" }, groups: [] }),
-    })
-    .mockResolvedValueOnce({ ok: false, status: 404 });
+  const fetcher = vi.fn(async (url: string) => {
+    if (String(url).includes("/api/neck/config")) {
+      return { ok: true, json: async () => ({ available: false }) };
+    }
+    if (String(url).includes("model=robot2")) {
+      return {
+        ok: true,
+        json: async () => ({ model: "robot2", direct_joints: { 1: "joint_a" }, groups: [] }),
+      };
+    }
+    return { ok: false, status: 404 };
+  });
   vi.stubGlobal("fetch", fetcher);
   const store = await import("../src/core/store.ts");
   await store.loadModelJoints();
@@ -267,7 +272,7 @@ it("collectModelJoints 填充 modelJoints 并同时触发 TF、MODEL 与 STATUS 
   expect(dirty?.has(DIRTY.STATUS)).toBe(true);
 });
 
-it("loadModelTransmissions 完整保留 neck_motor_ids 与 neck_servo_map", async () => {
+it("loadModelTransmissions 保持纯 CAN 传动元数据并同步加载独立 neckConfig", async () => {
   const { bffClient } = await import("../src/api/bff_client.ts");
   const { store, setModel, loadModelTransmissions } = await import("../src/core/store.ts");
   setModel("robot2");
@@ -284,16 +289,27 @@ it("loadModelTransmissions 完整保留 neck_motor_ids 与 neck_servo_map", asyn
     disabled_motor_ids: [],
     gravity_excluded_groups: [],
     gravity_excluded_motor_ids: [],
-    neck_motor_ids: [38, 39],
-    neck_servo_map: { "38": 1, "39": 2 },
   } as any);
+  const neckSpy = vi.spyOn(bffClient, "getNeckConfig").mockResolvedValue({
+    model: "robot2",
+    available: true,
+    joints: ["neck_yaw", "neck_pitch", "neck_roll"],
+    servos: [],
+    servo_ids: [1, 2, 3, 4, 5, 6, 7, 8],
+    joint_limits: { neck_yaw: [-0.8, 0.8] },
+    coupled_limits: {},
+    bus: {},
+    motion_limits: {},
+  });
   try {
     const result = await loadModelTransmissions("robot2");
-    expect(result.neck_motor_ids).toEqual([38, 39]);
-    expect(result.neck_servo_map).toEqual({ "38": 1, "39": 2 });
-    expect(store.modelTransmissions.neck_motor_ids).toEqual([38, 39]);
-    expect(store.modelTransmissions.neck_servo_map).toEqual({ "38": 1, "39": 2 });
+    expect("neck_motor_ids" in result).toBe(false);
+    expect("neck_servo_map" in result).toBe(false);
+    expect(store.neckConfig.available).toBe(true);
+    expect(store.neckConfig.joints).toEqual(["neck_yaw", "neck_pitch", "neck_roll"]);
+    expect(store.neckConfig.joint_limits.neck_yaw).toEqual([-0.8, 0.8]);
   } finally {
     spy.mockRestore();
+    neckSpy.mockRestore();
   }
 });

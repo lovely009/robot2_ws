@@ -122,8 +122,6 @@ export interface ModelTransmissionsResponse {
   disabled_motor_ids?: number[];
   gravity_excluded_groups?: string[];
   gravity_excluded_motor_ids?: number[];
-  neck_motor_ids?: number[];
-  neck_servo_map?: Record<string, number>;
 }
 
 export interface ModelsResponse {
@@ -180,6 +178,9 @@ export interface MotionLibraryItem {
   orientation_mean_deg?: number | null;
   direction_max_deg?: number | null;
   orientation_max_deg?: number | null;
+  collision_checked?: boolean;
+  collision_ok?: boolean | null;
+  collision_min_clearance_mm?: number | null;
   updated_at_ms?: number;
 }
 
@@ -236,6 +237,29 @@ export interface MotorSpecsResponse {
   motor_types: Record<string, unknown>;
 }
 
+export interface NeckConfigResponse {
+  model?: string;
+  available?: boolean;
+  joints?: string[];
+  servos?: Record<string, unknown>[];
+  servo_ids?: number[];
+  joint_limits?: Record<string, number[]>;
+  coupled_limits?: Record<string, unknown>;
+  bus?: Record<string, unknown>;
+  motion_limits?: Record<string, number>;
+}
+
+export interface NeckJointTargetRequest {
+  names: string[];
+  positions: number[];
+  frame_id?: string;
+}
+
+export interface NeckPublishResponse {
+  ok: boolean;
+  published: boolean;
+}
+
 export interface NeckServiceRequest {
   session_id?: number;
   op: number;
@@ -251,6 +275,12 @@ export interface NeckServiceRequest {
 }
 
 export interface NeckStateResponse {
+  available?: boolean;
+  age_ms?: number | null;
+  data?: Record<string, unknown> | null;
+}
+
+export interface NeckStatusResponse {
   available?: boolean;
   age_ms?: number | null;
   data?: Record<string, unknown> | null;
@@ -358,6 +388,9 @@ export interface SubmitPolicyRequest {
   session_id: number;
   source_time_ns?: number;
   targets: Record<string, unknown>[];
+  update_only?: boolean;
+  expected_stop_generation?: number | null;
+  expected_stop_policy_id?: number | null;
 }
 
 export interface TopicHealth {
@@ -463,8 +496,13 @@ export interface BffEndpoints {
   "POST /api/motor/config": { request: ExecuteConfigRequest; response: ServiceCallResponse };
   "GET /api/motor/device-info": { request: never; response: ServiceCallResponse };
   "POST /api/motor/policy": { request: SubmitPolicyRequest; response: ServiceCallResponse };
+  "POST /api/neck/center-raw": { request: never; response: NeckPublishResponse };
+  "GET /api/neck/config": { request: never; response: NeckConfigResponse };
+  "POST /api/neck/joint-target": { request: NeckJointTargetRequest; response: NeckPublishResponse };
   "POST /api/neck/service": { request: NeckServiceRequest; response: ServiceCallResponse };
   "GET /api/neck/state": { request: never; response: NeckStateResponse };
+  "GET /api/neck/status": { request: never; response: NeckStatusResponse };
+  "POST /api/neck/stop": { request: never; response: NeckPublishResponse };
   "GET /api/playback/actions": { request: never; response: PlaybackActionsResponse };
   "POST /api/playback/cancel": { request: PlaybackCancelRequest; response: PlaybackCancelResponse };
   "POST /api/playback/return-to-standard": { request: PlaybackReturnToZeroRequest; response: PlaybackStartResponse };

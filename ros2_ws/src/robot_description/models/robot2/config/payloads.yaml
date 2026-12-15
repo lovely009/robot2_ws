@@ -1,0 +1,29 @@
+# 可配置整机辅件与末端载荷清单（默认 0 kg 占位，保持当前 28.67 kg CAD 结构基准）。
+# 实机称重后填入 mass_kg、com_m（相对 parent_link 局部坐标系）与 inertia_kg_m2（关于载荷质心：ixx iyy izz ixy ixz iyz），
+# 运行 tools/sync_robot2_assets.py 即可自动合成到全部 URDF 与 MJCF 资产中（mass_kg <= 0 时不添加额外连杆）。
+schema_version: 1
+payloads:
+  - name: torso_battery_and_compute
+    parent_link: waist_roll
+    description: 胸腔电池、工控机/RK3588、DM-MC02 主控板及外壳护板
+    mass_kg: 0.0
+    com_m: [0.0, 0.10, -0.02]
+    inertia_kg_m2: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  - name: pelvis_electronics
+    parent_link: Base_link
+    description: 骨盆配电板、外壳与线束
+    mass_kg: 0.0
+    com_m: [0.04, 0.0, -0.02]
+    inertia_kg_m2: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  - name: left_hand_end_effector
+    parent_link: left_wrist_roll
+    description: 左手掌或灵巧手末端执行器
+    mass_kg: 0.0
+    com_m: [0.0, 0.0, -0.06]
+    inertia_kg_m2: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  - name: right_hand_end_effector
+    parent_link: right_wrist_roll
+    description: 右手掌或灵巧手末端执行器
+    mass_kg: 0.0
+    com_m: [0.0, 0.0, -0.06]
+    inertia_kg_m2: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

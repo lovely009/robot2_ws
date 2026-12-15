@@ -90,7 +90,7 @@ export function setConn(ok: boolean, text?: string): void {
 export function isConnected(): boolean { return store.conn.connected; }
 
 // 浏览器仅转交人工意图；会话时钟、请求号与策略代数由主机分配。
-export async function submitPolicy(targets: any[]) {
+export async function submitPolicy(targets: any[], options?: { updateOnly?: boolean }) {
   if (!store.conn.connected || controlMode !== 'bench') throw new Error('未连接或当前页面只读，未提交使能');
   if (!Array.isArray(targets) || !targets.length || targets.length > 37
       || targets.some(target => !target || typeof target.enabled !== 'boolean')) throw new Error('使能目标无效');
@@ -102,11 +102,22 @@ export async function submitPolicy(targets: any[]) {
   const intent = beginPolicyIntent(store, targets);
   markDirty(DIRTY.POLICY, DIRTY.STATUS);
   try {
-    const ticket = await callService('/motor/submit_policy', 'firmware_msgs/srv/SubmitPolicy', {
+    const payload: Record<string, any> = {
       header: nsToHeader(cache.sourceTimeNs || 0),
       session_id: session,
       targets: targets.map(target => ({ ...target })),
-    });
+    };
+    if (options?.updateOnly) {
+      payload.update_only = true;
+      if (Number.isInteger(cache.stopGeneration)) {
+        payload.expected_stop_generation = cache.stopGeneration;
+      }
+      const stopPolicyId = store.commandStatus?.data?.stop_policy_request_id;
+      if (Number.isInteger(stopPolicyId) && stopPolicyId >= 0) {
+        payload.expected_stop_policy_id = stopPolicyId;
+      }
+    }
+    const ticket = await callService('/motor/submit_policy', 'firmware_msgs/srv/SubmitPolicy', payload);
     if (!store.conn.connected || connection !== connectionGeneration
         || (enabled && session !== store.controlStates.session)) throw new Error('连接或 MCU 会话已变化，使能请求失效');
     if (intent.error) throw new Error(intent.error);
@@ -133,10 +144,19 @@ export function pub(key: string, message: Record<string, any>): boolean {
     return true;
   }
   if (controlMode === 'readonly') return false;
-  if (key === 'jointTarget' || key === 'simJointTarget') {
+  if (key === 'neckStop') {
+    void bffClient.publishNeckStop().catch(() => {});
+    return true;
+  }
+  if (key === 'jointTarget' || key === 'simJointTarget' || key === 'neckJointTarget') {
     const stampNs = headerStampNs(message);
+    const op = key === 'simJointTarget'
+      ? 'sim:joint_target'
+      : key === 'neckJointTarget'
+        ? 'neck:joint_target'
+        : 'control:joint_target';
     return bffClient.sendJointTarget(
-      key === 'simJointTarget' ? 'sim:joint_target' : 'control:joint_target',
+      op,
       {
         names: message.name || message.names || [],
         positions: message.position || message.positions || [],
@@ -180,6 +200,7 @@ function resetSessionState() {
   store.tf.clear();
   store.sysStatus.seen = false;
   store.neckState = { at: 0, data: null };
+  store.neckStatus = { at: 0, data: null };
   store.firmwareReport = { seq: 0, at: 0, values: null, unsaved: false };
   store.conn.autoLoaded = false;
   store.conn.benchLoaded = false;
@@ -406,23 +427,34 @@ function ingestTemp(m: any) {
   markDirty(DIRTY.IMU);
 }
 
-function ingestJointStates(m: any) {
+function ingestJointStates(m: any, meta?: Record<string, unknown>) {
   if (!jointFeedbackMatchesModel()) return;
   const now = Date.now();
   const names = Array.isArray(m?.names) ? m.names : Array.isArray(m?.name) ? m.name : [];
   const positions = Array.isArray(m?.positions) ? m.positions : Array.isArray(m?.position) ? m.position : [];
   const velocities = Array.isArray(m?.velocities) ? m.velocities : Array.isArray(m?.velocity) ? m.velocity : [];
   const efforts = Array.isArray(m?.efforts) ? m.efforts : Array.isArray(m?.effort) ? m.effort : [];
+  const agesMs = Array.isArray(m?.ages_ms) ? m.ages_ms : null;
+  const snapshotAgeMs = Number.isFinite(Number(meta?.age_ms)) ? Math.max(0, Number(meta?.age_ms)) : 0;
   for (let i = 0; i < names.length; i++) {
     const position = positions[i];
     if (typeof names[i] === 'string' && Number.isFinite(position)) {
+      const jointAgeMs = agesMs && Number.isFinite(Number(agesMs[i])) ? Math.max(0, Number(agesMs[i])) : 0;
       store.jointStates.byName[names[i]] = {
         position,
         velocity: Number.isFinite(velocities[i]) ? velocities[i] : NaN,
         effort: Number.isFinite(efforts[i]) ? efforts[i] : NaN,
-        at: now,
+        at: now - Math.round(jointAgeMs + snapshotAgeMs),
       };
     } else if (typeof names[i] === 'string') delete store.jointStates.byName[names[i]];
+  }
+  if (agesMs) {
+    const present = new Set<string>(names.filter((name: any): name is string => typeof name === 'string'));
+    for (const cached of Object.keys(store.jointStates.byName)) {
+      if (!present.has(cached) && now - Number(store.jointStates.byName[cached]?.at ?? 0) > 2500) {
+        delete store.jointStates.byName[cached];
+      }
+    }
   }
   if (names.length) store.jointStates.jointNames = [
     ...new Set<string>(names.filter((name: any): name is string => typeof name === 'string'))];
@@ -460,6 +492,13 @@ function ingestNeckState(m: any) {
   markDirty(DIRTY.NECK, DIRTY.STATUS);
 }
 
+function ingestNeckStatus(raw: unknown) {
+  let data: any;
+  try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_e) { data = null; }
+  store.neckStatus = { at: Date.now(), data: data && typeof data === 'object' ? data : null };
+  markDirty(DIRTY.NECK, DIRTY.STATUS);
+}
+
 function ingestMotionLibrary(data: unknown) {
   if (!data || typeof data !== 'object') return;
   bffObserver?.onMotionLibrary?.(data);
@@ -473,11 +512,12 @@ function handleBffTelemetry(channel: string, data: unknown, meta?: Record<string
     case 'telemetry:events': ingestEvent(data); break;
     case 'telemetry:imu': ingestImu(data); break;
     case 'telemetry:imu_temp': ingestTemp(data); break;
-    case 'telemetry:joints': ingestJointStates(data); break;
+    case 'telemetry:joints': ingestJointStates(data, meta); break;
     case 'telemetry:bench': ingestBench(data); break;
     case 'telemetry:control': ingestCommandStatus(data); break;
     case 'telemetry:sim_position': ingestSimPositionStatus(data); break;
     case 'telemetry:neck_state': ingestNeckState(data); break;
+    case 'telemetry:neck_status': ingestNeckStatus(data); break;
     case 'telemetry:playback': ingestPlaybackStatus(data); break;
     case 'motion:library': ingestMotionLibrary(data); break;
   }
@@ -509,4 +549,4 @@ export function waitSysStatus(timeoutMs = 2000): Promise<boolean> {
 }
 
 // 供测试检查内部入库逻辑（与原有行为一致）。
-export { ingestConfigResult, ingestNeckState };
+export { ingestConfigResult, ingestNeckState, ingestNeckStatus };

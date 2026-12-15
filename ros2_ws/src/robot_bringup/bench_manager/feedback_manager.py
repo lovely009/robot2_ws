@@ -33,8 +33,6 @@ class FeedbackInventory:
     def __init__(self):
         self.message = None
         self.received = 0.
-        self._neck_message = None
-        self._neck_received = 0.
         self.last_reject_reason = ''
         self.last_reject_skew_ms = 0.0
 
@@ -72,25 +70,6 @@ class FeedbackInventory:
         self.message, self.received = message, now
         return True
 
-    def observe_neck(self, message, now_ns=None, now=None):
-        now_ns = time.time_ns() if now_ns is None else now_ns
-        now = time.monotonic() if now is None else now
-        if not message or not message.sequence:
-            return False
-        previous = self._neck_message
-        stamp_ns = _header_stamp_ns(message)
-        skew_ns = now_ns - stamp_ns
-        if skew_ns < -20_000_000 or skew_ns > 300_000_000:
-            return False
-        if previous and (
-            (message.session_id and previous.session_id and message.session_id < previous.session_id)
-            or (message.session_id == previous.session_id
-                and not 0 < (message.sequence - previous.sequence) % 2**32 < 2**31)
-        ):
-            return False
-        self._neck_message, self._neck_received = message, now
-        return True
-
     def current(self, now_ns=None, now=None):
         now_ns = time.time_ns() if now_ns is None else now_ns
         now = time.monotonic() if now is None else now
@@ -107,16 +86,6 @@ class FeedbackInventory:
                     and state.control_lifecycle not in (1, 10)
                     and state.state_age_ms + max(0, age) / 1_000_000 < 300
                 )
-        neck = self._neck_message
-        if neck:
-            neck_age = now_ns - _header_stamp_ns(neck)
-            if (0 <= now - self._neck_received <= .3 and -20_000_000 <= neck_age <= 300_000_000
-                    and (session_id == 0 or not neck.session_id or neck.session_id == session_id)):
-                if session_id == 0 and neck.session_id:
-                    session_id = neck.session_id
-                for bit in range(8):
-                    if (int(neck.online_mask) >> bit) & 1:
-                        ids.add(38 + bit)
         return sorted(ids), session_id
 
     def faulted(self, now_ns=None, now=None):
@@ -190,9 +159,9 @@ class FirmwareFeedbackManager:
             raise ValueError(f'模型 {model} 缺少电机配置或 URDF')
         transmission = Model.load(str(driver))
         ids = list(transmission.actuator_ids.values())
-        if (not 0 < len(ids) <= 48 or len(set(ids)) != len(ids)
+        if (not 0 < len(ids) <= 37 or len(set(ids)) != len(ids)
                 or any(not 1 <= mid <= 64 for mid in ids)):
-            raise ValueError('固件映射 motor_id 必须唯一、在 1..64 内且最多 48 台')
+            raise ValueError('固件映射 motor_id 必须唯一、在 1..64 内且最多 37 台')
         joints = {j.get('name'): j for j in ET.parse(urdf).getroot().findall('joint')}
         for name in transmission.joint_names:
             joint = joints.get(name)

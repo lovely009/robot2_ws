@@ -38,15 +38,17 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Empty, String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-from web_host.actions import list_actions, read_action
-from web_host.models import model_transmissions
-from web_host.motion import MotionJobs
-from web_host.motion_catalog import source_statuses
-from web_host.motion_playback import _load_trajectory
+from bvh_broadcaster.motion_library.actions import list_actions, read_action
+from bvh_broadcaster.motion_library.models import model_transmissions
+from bvh_broadcaster.motion_library.motion import MotionJobs
+from bvh_broadcaster.motion_library.motion_catalog import source_statuses
+from bvh_broadcaster.motion_library.motion_playback import _load_trajectory
+from robot_transmission.neck_config import NeckConfig, find_neck_config, load_neck_config
 
 from .planner import (
     ALIGN_MS,
     BODY_REGIONS,
+    PlannedPoint,
     PlannedTrajectory,
     PlannerError,
     build_bvh_plan,
@@ -56,13 +58,14 @@ from .planner import (
     load_json_series,
     raw_coupling_error,
     select_active_follow_joints,
+    with_align_ms,
 )
 from .readiness import (
     GateResult,
     check_control_session,
     check_motors_ready,
+    check_neck_ready,
     control_groups_for,
-    neck_motor_ids_for,
 )
 
 ROS_MANAGED_OWNER_ID = 'ros:action_player'
@@ -128,6 +131,9 @@ class _GoalSlot:
     release_on_finish: bool = False
     motion_job_id: str | None = None
     active_tid: int = 0
+    active_has_body: bool = False
+    active_has_neck: bool = False
+    confirm_unprotected: bool = False
     stop_policy_id_at_start: int | None = None
 
 
@@ -179,17 +185,23 @@ class ActionPlayerNode(Node):
         self._state_lock = threading.RLock()
         self._ctrl_status: dict[str, Any] | None = None
         self._ctrl_status_mono: float = 0.0
+        self._ctrl_status_seq: int = 0
         self._watch_tid: int = 0
         self._watch_saw_non_follow: bool = False
         self._tx_status: dict[str, Any] | None = None
         self._tx_status_mono: float = 0.0
         self._motor_state: dict[str, Any] | None = None
+        self._motor_state_raw: Any = None
         self._motor_state_mono: float = 0.0
         self._neck_state: dict[str, Any] | None = None
+        self._neck_state_raw: Any = None
         self._neck_state_mono: float = 0.0
+        self._neck_status: dict[str, Any] | None = None
+        self._neck_status_mono: float = 0.0
         self._joint_positions: dict[str, float] = {}
         self._lease_state: dict[str, Any] = {'owner_id': '', 'epoch': 0, 'active_controllers': 0}
         self._model_meta_cache: dict[str, dict[str, Any]] = {}
+        self._neck_config_cache: dict[str, NeckConfig | None] = {}
         self._collision_pusher_cache: dict[str, tuple[Any, dict[str, tuple[float, float]], Any]] = {}
 
         # Active & pending goals guarded by _run_lock
@@ -209,9 +221,12 @@ class ActionPlayerNode(Node):
         )
         self._status_pub = self.create_publisher(PlaybackStatus, '/playback/status', latched)
         self._traj_pub = self.create_publisher(JointTrajectory, '/control/trajectory', 10)
+        self._neck_traj_pub = self.create_publisher(JointTrajectory, '/neck/trajectory', 10)
+        self._neck_stop_pub = self.create_publisher(Empty, '/neck/stop', 10)
 
         self.create_subscription(String, '/control/status', self._on_control_status, latched, callback_group=self._cb_group)
         self.create_subscription(String, '/robot_transmission/status', self._on_tx_status, latched, callback_group=self._cb_group)
+        self.create_subscription(String, '/neck/status', self._on_neck_status, latched, callback_group=self._cb_group)
         self.create_subscription(MotorSystemState, '/motor/state', self._on_motor_state, qos_profile_sensor_data, callback_group=self._cb_group)
         self.create_subscription(NeckServoState, '/neck/state', self._on_neck_state, qos_profile_sensor_data, callback_group=self._cb_group)
         self.create_subscription(JointState, '/joint_states', self._on_joint_states, qos_profile_sensor_data, callback_group=self._cb_group)
@@ -248,6 +263,7 @@ class ActionPlayerNode(Node):
         with self._state_lock:
             self._ctrl_status = data
             self._ctrl_status_mono = time.monotonic()
+            self._ctrl_status_seq += 1
             if self._watch_tid > 0 and isinstance(data, dict) and str(data.get('mode') or '') != 'follow':
                 self._watch_saw_non_follow = True
 
@@ -261,16 +277,26 @@ class ActionPlayerNode(Node):
             self._tx_status_mono = time.monotonic()
 
     def _on_motor_state(self, msg: MotorSystemState) -> None:
-        payload = _to_plain(message_to_ordereddict(msg))
+        # 200 Hz 回调只保存原始 ROS 消息引用，推迟到预检读取时再按需反射转换，避免空载吃满 Python CPU。
         with self._state_lock:
-            self._motor_state = payload
+            self._motor_state_raw = msg
+            self._motor_state = None
             self._motor_state_mono = time.monotonic()
 
     def _on_neck_state(self, msg: NeckServoState) -> None:
-        payload = _to_plain(message_to_ordereddict(msg))
         with self._state_lock:
-            self._neck_state = payload
+            self._neck_state_raw = msg
+            self._neck_state = None
             self._neck_state_mono = time.monotonic()
+
+    def _on_neck_status(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        with self._state_lock:
+            self._neck_status = data
+            self._neck_status_mono = time.monotonic()
 
     def _on_joint_states(self, msg: JointState) -> None:
         with self._state_lock:
@@ -288,7 +314,7 @@ class ActionPlayerNode(Node):
         }
         with self._state_lock:
             self._lease_state = state
-        should_cancel_traj = False
+        cancel_channels: tuple[bool, bool, int] | None = None
         with self._run_lock:
             # Invalidate cached ROS token if arbiter moved past our epoch
             if self._ros_lease_token and (
@@ -314,9 +340,61 @@ class ActionPlayerNode(Node):
                     if slot.motion_job_id:
                         self._motion_jobs.cancel(slot.motion_job_id)
                     if slot is self._active_run:
-                        should_cancel_traj = True
-        if should_cancel_traj:
-            self._publish_empty_trajectory()
+                        cancel_channels = (slot.active_has_body, slot.active_has_neck, slot.active_tid)
+        if cancel_channels is not None:
+            self._cancel_channels(*cancel_channels)
+
+    def _resolve_stop_reason(
+        self,
+        tid: int,
+        start_ctrl_seq: int,
+        start_stop_policy_id: int,
+        fallback_msg: str,
+        *,
+        wait_for_status: bool = True,
+    ) -> str:
+        """Bind stop attribution to stop_policy_request_id / failed trajectory receipt."""
+        deadline = time.monotonic() + (0.08 if wait_for_status else 0.0)
+        while True:
+            with self._state_lock:
+                ctrl = dict(self._ctrl_status) if self._ctrl_status else None
+                ctrl_seq = self._ctrl_status_seq
+            if ctrl is not None:
+                raw_stop_id = ctrl.get('stop_policy_request_id')
+                stop_id_advanced = raw_stop_id is not None and int(raw_stop_id) != start_stop_policy_id
+                mode = str(ctrl.get('mode') or '')
+                tstate = ctrl.get('trajectory_state') or {}
+                rec_tid = int(tstate.get('trajectory_id') or 0)
+                traj_failed = (
+                    rec_tid == tid
+                    and not bool(tstate.get('active', False))
+                    and not bool(tstate.get('completed', False))
+                )
+                fresh_status = ctrl_seq > start_ctrl_seq
+                if stop_id_advanced or (fresh_status and (mode in ('stopping', 'error') or traj_failed)):
+                    if stop_id_advanced:
+                        if ctrl.get('stop_explicit') is True:
+                            return fallback_msg
+                        stop_reason = str(ctrl.get('stop_reason') or '').strip()
+                        if stop_reason:
+                            return stop_reason
+                    reject = str(ctrl.get('reject') or '').strip()
+                    reason = str(ctrl.get('reason') or '').strip()
+                    if reject and (stop_id_advanced or mode in ('stopping', 'error') or traj_failed):
+                        return reject
+                    if reason == '显式停止':
+                        return fallback_msg
+                    if (
+                        reason
+                        and reason != '控制器及旧 JTC goal 已确认停止'
+                        and (stop_id_advanced or mode in ('stopping', 'error') or traj_failed)
+                    ):
+                        return reason
+                    if stop_id_advanced or mode == 'stopped':
+                        return fallback_msg
+            if time.monotonic() >= deadline:
+                return fallback_msg
+            time.sleep(0.01)
 
     def _on_stop(self, _msg: Empty) -> None:
         with self._run_lock:
@@ -363,7 +441,26 @@ class ActionPlayerNode(Node):
         with self._state_lock:
             tx_model = str((self._tx_status or {}).get('model') or '').strip()
             ctrl_model = str((self._ctrl_status or {}).get('model') or '').strip()
-        return tx_model or ctrl_model or self._default_model
+            neck_model = str((self._neck_status or {}).get('model') or '').strip()
+        return tx_model or ctrl_model or neck_model or self._default_model
+
+    def _get_neck_config(self, model: str) -> NeckConfig | None:
+        if not model:
+            return None
+        with self._state_lock:
+            if model in self._neck_config_cache:
+                return self._neck_config_cache[model]
+        cfg: NeckConfig | None = None
+        if self._model_dir:
+            neck_path = find_neck_config(self._model_dir, model)
+            if neck_path is not None:
+                try:
+                    cfg = load_neck_config(neck_path)
+                except Exception as exc:
+                    self.get_logger().warning(f'加载独立颈部配置失败 ({neck_path}): {exc}')
+        with self._state_lock:
+            self._neck_config_cache[model] = cfg
+        return cfg
 
     def _load_standard_pose(self, model: str) -> dict[str, float]:
         if not self._models_root:
@@ -454,6 +551,16 @@ class ActionPlayerNode(Node):
                         for gname, gspec in (cl_doc.get('coupled_limits') or {}).items()
                         if set(gspec.get('joints') or []).issubset(lim_map)
                     }
+                    neck_path = Path(self._models_root) / model / 'config' / 'neck.yaml'
+                    if neck_path.is_file():
+                        neck_doc = (yaml.safe_load(neck_path.read_text(encoding='utf-8')) or {}).get('neck') or {}
+                        for jname, bounds in (neck_doc.get('joint_limits') or {}).items():
+                            if jname in lim_map and isinstance(bounds, list) and len(bounds) == 2:
+                                lim_map[jname] = (max(lim_map[jname][0], float(bounds[0])),
+                                                  min(lim_map[jname][1], float(bounds[1])))
+                        for gname, gspec in (neck_doc.get('coupled_limits') or {}).items():
+                            if set(gspec.get('joints') or []).issubset(lim_map):
+                                cl_groups[gname] = gspec
                     if cl_groups:
                         workspace = CoupledLimits(cl_groups, list(lim_map))
                 pair = (pusher, lim_map, workspace)
@@ -476,10 +583,70 @@ class ActionPlayerNode(Node):
                 return self._tid_seq
         return self._tid_seq
 
-    def _publish_empty_trajectory(self) -> None:
-        self._traj_pub.publish(JointTrajectory())
+    def _cancel_body(self, tid: int = 0) -> None:
+        msg = JointTrajectory()
+        if tid > 0:
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = f'workbench-trajectory-cancel/{int(tid)}'
+        self._traj_pub.publish(msg)
 
-    def _publish_plan(self, plan: PlannedTrajectory, tid: int, sync_time_ns: int) -> None:
+    def _cancel_neck(self, tid: int = 0) -> None:
+        if tid > 0:
+            msg = JointTrajectory()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = f'neck-trajectory/{int(tid)}'
+            self._neck_traj_pub.publish(msg)
+        else:
+            self._neck_stop_pub.publish(Empty())
+
+    def _cancel_channels(self, has_body: bool, has_neck: bool, tid: int = 0) -> None:
+        if has_body:
+            self._cancel_body(tid)
+        if has_neck:
+            self._cancel_neck(tid)
+
+    def _publish_empty_trajectory(self) -> None:
+        self._cancel_body(0)
+        self._cancel_neck(0)
+
+    @staticmethod
+    def _split_plan(
+        plan: PlannedTrajectory,
+        neck_joint_set: set[str],
+    ) -> tuple[PlannedTrajectory | None, PlannedTrajectory | None]:
+        body_idx = [i for i, n in enumerate(plan.names) if n not in neck_joint_set]
+        neck_idx = [i for i, n in enumerate(plan.names) if n in neck_joint_set]
+
+        def _slice(indices: list[int], ids: list[int]) -> PlannedTrajectory | None:
+            if not indices:
+                return None
+            pts = [
+                PlannedPoint(
+                    positions=[p.positions[i] for i in indices],
+                    velocities=[p.velocities[i] for i in indices] if p.velocities else [],
+                    time_from_start_ns=p.time_from_start_ns,
+                    accelerations=[p.accelerations[i] for i in indices] if p.accelerations else [],
+                )
+                for p in plan.points
+            ]
+            return PlannedTrajectory(
+                ids=ids,
+                names=[plan.names[i] for i in indices],
+                points=pts,
+                time_scale=plan.time_scale,
+                limit_clamped=plan.limit_clamped,
+                total_joint_count=len(indices),
+                duration_ms=plan.duration_ms,
+                raw_linear=plan.raw_linear,
+                align_ms=plan.align_ms,
+                rounds_per_chunk=plan.rounds_per_chunk,
+                round_end_ms=list(plan.round_end_ms),
+                chunk_wrap_ms=plan.chunk_wrap_ms,
+            )
+
+        return _slice(body_idx, list(plan.ids)), _slice(neck_idx, [])
+
+    def _publish_body_plan(self, plan: PlannedTrajectory, tid: int, sync_time_ns: int) -> None:
         msg = JointTrajectory()
         msg.header.stamp.sec = int(sync_time_ns // 1_000_000_000)
         msg.header.stamp.nanosec = int(sync_time_ns % 1_000_000_000)
@@ -499,14 +666,94 @@ class ActionPlayerNode(Node):
         msg.points = pts
         self._traj_pub.publish(msg)
 
-    def _source_time_ns(self, target_ids: list[int], model: str, model_meta: dict[str, Any] | None) -> int:
-        neck_set = neck_motor_ids_for(model_meta, model)
-        neck_only = bool(target_ids) and all(mid in neck_set for mid in target_ids)
+    def _publish_neck_plan(self, plan: PlannedTrajectory, tid: int) -> None:
+        msg = JointTrajectory()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = f'neck-trajectory/{tid}'
+        msg.joint_names = list(plan.names)
+        pts: list[JointTrajectoryPoint] = []
+        for p in plan.points:
+            jp = JointTrajectoryPoint()
+            jp.positions = list(p.positions)
+            jp.velocities = list(p.velocities)
+            if p.accelerations:
+                jp.accelerations = list(p.accelerations)
+            jp.time_from_start.sec = int(p.time_from_start_ns // 1_000_000_000)
+            jp.time_from_start.nanosec = int(p.time_from_start_ns % 1_000_000_000)
+            pts.append(jp)
+        msg.points = pts
+        self._neck_traj_pub.publish(msg)
+
+    @staticmethod
+    def _retime_neck_plan(
+        neck_plan: PlannedTrajectory,
+        *,
+        plan_align_ms: int,
+        host_align_ms: int,
+        interior_scale: float,
+        elapsed_ms: int,
+    ) -> PlannedTrajectory | None:
+        """Map neck_plan waypoints to the stretched body host timebase starting from elapsed_ms."""
+        scale = max(1e-3, float(interior_scale))
+        rem_pts: list[PlannedPoint] = []
+        for p in neck_plan.points:
+            orig_ms = p.time_from_start_ns / 1_000_000.0
+            if orig_ms <= plan_align_ms + 1e-6:
+                mapped_ms = (
+                    (orig_ms / plan_align_ms) * host_align_ms
+                    if plan_align_ms > 0
+                    else float(host_align_ms)
+                )
+                vel_div = (host_align_ms / plan_align_ms) if (plan_align_ms > 0 and host_align_ms > 0) else 1.0
+            else:
+                mapped_ms = host_align_ms + (orig_ms - plan_align_ms) * scale
+                vel_div = scale
+            rem_ms = mapped_ms - float(elapsed_ms)
+            if rem_ms <= 5.0:
+                continue
+            rem_pts.append(
+                PlannedPoint(
+                    positions=list(p.positions),
+                    velocities=[v / vel_div for v in p.velocities] if p.velocities else [],
+                    time_from_start_ns=int(round(rem_ms * 1_000_000.0)),
+                    accelerations=[a / (vel_div * vel_div) for a in p.accelerations] if p.accelerations else [],
+                )
+            )
+        if not rem_pts and neck_plan.points:
+            last = neck_plan.points[-1]
+            rem_pts.append(
+                PlannedPoint(
+                    positions=list(last.positions),
+                    velocities=[0.0 for _ in last.positions],
+                    time_from_start_ns=50_000_000,
+                    accelerations=[0.0 for _ in last.positions] if last.accelerations else [],
+                )
+            )
+        if not rem_pts:
+            return None
+        return PlannedTrajectory(
+            ids=list(neck_plan.ids),
+            names=list(neck_plan.names),
+            points=rem_pts,
+            time_scale=neck_plan.time_scale * scale,
+            limit_clamped=neck_plan.limit_clamped,
+            total_joint_count=neck_plan.total_joint_count,
+            duration_ms=int(rem_pts[-1].time_from_start_ns // 1_000_000),
+            raw_linear=neck_plan.raw_linear,
+            align_ms=max(0, host_align_ms - elapsed_ms),
+            rounds_per_chunk=neck_plan.rounds_per_chunk,
+            round_end_ms=list(neck_plan.round_end_ms),
+            chunk_wrap_ms=neck_plan.chunk_wrap_ms,
+        )
+
+    def _source_time_ns(self) -> int:
         with self._state_lock:
-            ns = _stamp_ns_from_dict(self._neck_state) if neck_only else _stamp_ns_from_dict(self._motor_state)
-            if not ns and neck_only:
-                ns = _stamp_ns_from_dict(self._motor_state)
-        return ns
+            raw = self._motor_state_raw
+            if raw is not None:
+                stamp = getattr(getattr(raw, 'header', None), 'stamp', None)
+                if stamp is not None:
+                    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            return _stamp_ns_from_dict(self._motor_state)
 
     def _wait_workbench_settled(
         self,
@@ -617,7 +864,7 @@ class ActionPlayerNode(Node):
         response: CancelPlayback.Response,
     ) -> CancelPlayback.Response:
         target_id = (request.run_id or '').strip()
-        publish_empty = False
+        cancel_channels: tuple[bool, bool, int] | None = None
         with self._run_lock:
             slots = list(self._slots_by_uuid.values())
             if target_id:
@@ -637,7 +884,7 @@ class ActionPlayerNode(Node):
                     if slot.motion_job_id:
                         self._motion_jobs.cancel(slot.motion_job_id)
                     if slot is self._active_run:
-                        publish_empty = True
+                        cancel_channels = (slot.active_has_body, slot.active_has_neck, slot.active_tid)
                 canceled_id = target_id
             else:
                 # Wildcard cancel cancels BOTH active AND pending preflight goals (Codex #2).
@@ -648,10 +895,15 @@ class ActionPlayerNode(Node):
                     slot.cancel_event.set()
                     if slot.motion_job_id:
                         self._motion_jobs.cancel(slot.motion_job_id)
-                publish_empty = True
+                if self._active_run is not None:
+                    cancel_channels = (
+                        self._active_run.active_has_body,
+                        self._active_run.active_has_neck,
+                        self._active_run.active_tid,
+                    )
                 canceled_id = self._active_run.run_id if self._active_run else (slots[0].run_id if slots else '')
-        if publish_empty:
-            self._publish_empty_trajectory()
+        if cancel_channels is not None:
+            self._cancel_channels(*cancel_channels)
         response.accepted = True
         response.run_id = canceled_id
         response.error_code = ''
@@ -682,7 +934,7 @@ class ActionPlayerNode(Node):
     def _on_action_cancel(self, goal_handle: Any) -> CancelResponse:
         # Associate cancel strictly by goal UUID; never touch unrelated active runs (Codex #3).
         goal_uuid = bytes(goal_handle.goal_id.uuid)
-        publish_empty = False
+        cancel_channels = None
         with self._run_lock:
             slot = self._slots_by_uuid.get(goal_uuid)
             if slot is None:
@@ -694,9 +946,9 @@ class ActionPlayerNode(Node):
             if slot.motion_job_id:
                 self._motion_jobs.cancel(slot.motion_job_id)
             if slot is self._active_run:
-                publish_empty = True
-        if publish_empty:
-            self._publish_empty_trajectory()
+                cancel_channels = (slot.active_has_body, slot.active_has_neck, slot.active_tid)
+        if cancel_channels is not None:
+            self._cancel_channels(*cancel_channels)
         return CancelResponse.ACCEPT
 
     def _resolve_lease(
@@ -847,39 +1099,70 @@ class ActionPlayerNode(Node):
         model: str,
         model_meta: dict[str, Any] | None,
         target_ids: list[int],
+        neck_joints: list[str],
         confirm_unprotected: bool,
     ) -> GateResult:
+        if not target_ids and not neck_joints:
+            return GateResult(False, 'not_ready', '当前所选播放部位没有可控制的关节')
         now = time.monotonic()
         with self._state_lock:
             tx = dict(self._tx_status) if self._tx_status else None
             tx_age = (now - self._tx_status_mono) * 1000.0 if self._tx_status else None
             ctrl = dict(self._ctrl_status) if self._ctrl_status else None
             ctrl_age = (now - self._ctrl_status_mono) * 1000.0 if self._ctrl_status else None
+            ms_raw = self._motor_state_raw
             ms = dict(self._motor_state) if self._motor_state else None
-            ms_age = (now - self._motor_state_mono) * 1000.0 if self._motor_state else None
+            ms_mono = self._motor_state_mono
+            ns_raw = self._neck_state_raw
             ns = dict(self._neck_state) if self._neck_state else None
-            ns_age = (now - self._neck_state_mono) * 1000.0 if self._neck_state else None
+            ns_mono = self._neck_state_mono
+            nst = dict(self._neck_status) if self._neck_status else None
+            nst_age = (now - self._neck_status_mono) * 1000.0 if self._neck_status else None
 
-        sess = check_control_session(
-            model=model,
-            model_meta=model_meta,
-            tx_data=tx,
-            tx_age_ms=tx_age,
-            ctrl_data=ctrl,
-            ctrl_age_ms=ctrl_age,
-        )
-        if not sess.ok:
-            return sess
-        return check_motors_ready(
-            model=model,
-            model_meta=model_meta,
-            target_ids=target_ids,
-            motor_state_data=ms,
-            motor_state_age_ms=ms_age,
-            neck_data=ns,
-            neck_age_ms=ns_age,
-            confirm_unprotected=confirm_unprotected,
-        )
+        if ms is None and ms_raw is not None:
+            ms = _to_plain(message_to_ordereddict(ms_raw))
+            with self._state_lock:
+                if self._motor_state_raw is ms_raw:
+                    self._motor_state = ms
+        ms_age = (now - ms_mono) * 1000.0 if ms is not None else None
+
+        if ns is None and ns_raw is not None:
+            ns = _to_plain(message_to_ordereddict(ns_raw))
+            with self._state_lock:
+                if self._neck_state_raw is ns_raw:
+                    self._neck_state = ns
+        ns_age = (now - ns_mono) * 1000.0 if ns is not None else None
+
+        if target_ids:
+            sess = check_control_session(
+                model=model,
+                model_meta=model_meta,
+                tx_data=tx,
+                tx_age_ms=tx_age,
+                ctrl_data=ctrl,
+                ctrl_age_ms=ctrl_age,
+            )
+            if not sess.ok:
+                return sess
+            can_res = check_motors_ready(
+                target_ids=target_ids,
+                motor_state_data=ms,
+                motor_state_age_ms=ms_age,
+                confirm_unprotected=confirm_unprotected,
+            )
+            if not can_res.ok:
+                return can_res
+        if neck_joints:
+            neck_res = check_neck_ready(
+                neck_joints=neck_joints,
+                neck_data=ns,
+                neck_age_ms=ns_age,
+                neck_status=nst,
+                neck_status_age_ms=nst_age,
+            )
+            if not neck_res.ok:
+                return neck_res
+        return GateResult(True)
 
     def _should_heartbeat_run(self, slot: _GoalSlot, now: float, keepalive_deadline: float | None) -> bool:
         """Keepalive policy (Codex #7):
@@ -902,36 +1185,88 @@ class ActionPlayerNode(Node):
         round_num: int,
         segment_index: int,
         model_meta: dict[str, Any] | None,
+        neck_joint_set: set[str],
         keepalive_deadline: float | None,
         last_hb_mono: list[float],
-    ) -> tuple[bool, str, str, int]:
-        settled, scode, smsg = self._wait_workbench_settled(
-            old_tid=slot.active_tid,
-            stop_policy_id_before=slot.stop_policy_id_at_start,
-            cancel_event=slot.cancel_event,
-        )
-        if not settled:
-            return False, slot.abort_code or scode, slot.abort_message or smsg, 0
+        round_offset: int = 0,
+    ) -> tuple[bool, str, str, int, int]:
+        body_plan, neck_plan = self._split_plan(plan, neck_joint_set)
+        has_body = body_plan is not None
+        has_neck = neck_plan is not None
+        if not has_body and not has_neck:
+            return False, 'invalid_argument', '轨迹不包含可执行关节', 0, 0
 
-        sync_ns = self._source_time_ns(plan.ids, slot.model, model_meta)
-        if not sync_ns:
-            return False, 'not_ready', '尚未收到 MCU 同步源时间，拒绝发送动作', 0
+        if has_body:
+            settled, scode, smsg = self._wait_workbench_settled(
+                old_tid=slot.active_tid,
+                stop_policy_id_before=slot.stop_policy_id_at_start,
+                cancel_event=slot.cancel_event,
+            )
+            if not settled:
+                return False, slot.abort_code or scode, slot.abort_message or smsg, 0, 0
+
+        # Per-segment strict readiness re-check AFTER settle wait, preserving caller's confirm_unprotected
+        seg_gate = self._check_hardware_gate(
+            model=slot.model,
+            model_meta=model_meta,
+            target_ids=body_plan.ids if body_plan is not None else [],
+            neck_joints=neck_plan.names if neck_plan is not None else [],
+            confirm_unprotected=slot.confirm_unprotected,
+        )
+        if not seg_gate.ok:
+            return False, seg_gate.error_code or 'not_ready', seg_gate.error_message, 0, 0
+
+        sync_ns = self._source_time_ns() if has_body else 0
+        if has_body and not sync_ns:
+            return False, 'not_ready', '尚未收到 MCU 同步源时间，拒绝发送动作', 0, 0
 
         tid = self._next_tid()
         effective_duration_ms = plan.duration_ms
-        detail_prefix = f'第{round_num}轮 · ' if (slot.loop and round_num > 0) else ''
-        detail = (
-            f'{detail_prefix}平滑回初始位并保持 · {plan.duration_ms}ms'
-            if phase_label == 'returning'
-            else f'{detail_prefix}JTC {"原始线性" if plan.raw_linear else "单调插值"}播放 · {plan.duration_ms}ms'
-        )
+        round_ends = plan.round_end_ms or [plan.duration_ms]
+        rounds_in_chunk = max(1, int(plan.rounds_per_chunk))
 
-        # Atomic pre-publish gate + publish active status BEFORE trajectory (Codex #2 & #8).
+        def _host_timing(host_dur: int, host_first_ms: int) -> tuple[int, float]:
+            """Map planned waypoint timestamps to exact host times (handles both seg-0 stretch and global scaling)."""
+            plan_align = int(plan.align_ms)
+            plan_interior = max(0, int(plan.duration_ms) - plan_align)
+            if host_first_ms > 0:
+                host_align = int(host_first_ms)
+                host_interior = max(0, int(host_dur) - host_align)
+                interior_scale = (host_interior / plan_interior) if plan_interior > 0 else 1.0
+                return host_align, interior_scale
+            stretch = max(0, int(host_dur) - int(plan.duration_ms))
+            return plan_align + stretch, 1.0
+
+        def _round_and_completed(rec_el: int, host_dur: int, host_first_ms: int) -> tuple[int, int, int]:
+            host_align, interior_scale = _host_timing(host_dur, host_first_ms)
+            plan_align = int(plan.align_ms)
+            done_in_chunk = 0
+            for end_ms in round_ends:
+                host_end = host_align + max(0, end_ms - plan_align) * interior_scale
+                if rec_el >= host_end - 1e-6:
+                    done_in_chunk += 1
+            active_idx = min(rounds_in_chunk - 1, done_in_chunk)
+            return round_offset + active_idx + 1, done_in_chunk, host_align
+
+        def _detail_for(cur_round: int) -> str:
+            detail_prefix = f'第{cur_round}轮 · ' if (slot.loop and cur_round > 0) else ''
+            if phase_label == 'returning':
+                return f'{detail_prefix}平滑回初始位并保持 · {plan.duration_ms}ms'
+            if has_body and has_neck:
+                mode_tag = f'机身 JTC + 独立颈部同步{"原始线性" if plan.raw_linear else "单调插值"}播放'
+            elif has_neck:
+                mode_tag = '独立颈部轨迹播放'
+            else:
+                mode_tag = f'JTC {"原始线性" if plan.raw_linear else "单调插值"}播放'
+            return f'{detail_prefix}{mode_tag} · {plan.duration_ms}ms'
+
+        detail = _detail_for(round_num)
+
         with self._run_lock:
             if slot.cancel_event.is_set() or goal_handle.is_cancel_requested:
-                return False, slot.abort_code or 'canceled', slot.abort_message or '已取消播放', 0
+                return False, slot.abort_code or 'canceled', slot.abort_message or '已取消播放', 0, 0
             if self._stop_seq != slot.stop_seq_at_start:
-                return False, 'stopped', '发送前检测到全局软急停', 0
+                return False, 'stopped', '发送前检测到全局软急停', 0, 0
             with self._state_lock:
                 ls = dict(self._lease_state)
             if (
@@ -939,8 +1274,10 @@ class ActionPlayerNode(Node):
                 or ls.get('owner_id') != slot.owner_id
                 or int(ls.get('active_controllers') or 0) == 0
             ):
-                return False, 'lease_lost', '发送前检测到控制权已变更或失效', 0
+                return False, 'lease_lost', '发送前检测到控制权已变更或失效', 0, 0
             slot.active_tid = tid
+            slot.active_has_body = has_body
+            slot.active_has_neck = has_neck
             st = self._build_status(
                 slot,
                 'aligning' if phase_label == 'playing' else phase_label,
@@ -954,26 +1291,48 @@ class ActionPlayerNode(Node):
             )
             with self._state_lock:
                 initial_mode = str((self._ctrl_status or {}).get('mode') or '')
-                self._watch_tid = tid
+                start_ctrl_seq = self._ctrl_status_seq
+                raw_start_stop_id = (self._ctrl_status or {}).get('stop_policy_request_id')
+                start_stop_policy_id = int(raw_start_stop_id) if raw_start_stop_id is not None else 0
+                self._watch_tid = tid if has_body else 0
                 self._watch_saw_non_follow = initial_mode != 'follow'
             self._publish_status(st)
-            self._publish_plan(plan, tid, sync_ns)
+            if body_plan is not None:
+                self._publish_body_plan(body_plan, tid, sync_ns)
+            if neck_plan is not None:
+                try:
+                    self._publish_neck_plan(neck_plan, tid)
+                except Exception as exc:
+                    if body_plan is not None:
+                        self._cancel_body(tid)
+                    return False, 'failed', f'下发颈部轨迹失败，已取消机身轨迹：{exc}', 0, 0
 
         started = time.monotonic()
         fb = PlayAction.Feedback()
         fb.status = st
         goal_handle.publish_feedback(fb)
 
+        ack_timeout_s = 5.0
         last_emit = started
+        last_completed_in_chunk = 0
+        body_done = not has_body
+        neck_done = not has_neck
+        body_acked = not has_body
+        neck_acked = not has_neck
+        neck_resynced = False
+        body_elapsed_final = 0
+        neck_elapsed_final = 0
         try:
             while True:
                 now = time.monotonic()
                 if goal_handle.is_cancel_requested or slot.cancel_event.is_set() or self._stop_seq != slot.stop_seq_at_start:
                     code = slot.abort_code or ('stopped' if self._stop_seq != slot.stop_seq_at_start else 'canceled')
                     msg = slot.abort_message or ('已触发软急停' if code == 'stopped' else '已取消播放')
+                    if code == 'stopped' and has_body:
+                        msg = self._resolve_stop_reason(tid, start_ctrl_seq, start_stop_policy_id, msg)
                     if code in ('canceled', 'lease_lost'):
-                        self._publish_empty_trajectory()
-                    return False, code, msg, int((now - started) * 1000)
+                        self._cancel_channels(has_body and not body_done, has_neck and not neck_done, tid)
+                    return False, code, msg, int((now - started) * 1000), last_completed_in_chunk
 
                 if self._should_heartbeat_run(slot, now, keepalive_deadline) and now - last_hb_mono[0] >= HEARTBEAT_INTERVAL_S:
                     hb = self._call_sync(
@@ -983,46 +1342,169 @@ class ActionPlayerNode(Node):
                     )
                     last_hb_mono[0] = now
                     if hb is None or not hb.ok:
-                        self._publish_empty_trajectory()
-                        return False, 'lease_lost', '控制权续期失败或已丢失', int((now - started) * 1000)
+                        self._cancel_channels(has_body and not body_done, has_neck and not neck_done, tid)
+                        return False, 'lease_lost', '控制权续期失败或已丢失', int((now - started) * 1000), last_completed_in_chunk
 
                 with self._state_lock:
                     ctrl = dict(self._ctrl_status) if self._ctrl_status else None
+                    ctrl_mono = self._ctrl_status_mono
                     saw_non_follow = self._watch_saw_non_follow
+                    neck_st = dict(self._neck_status) if self._neck_status else None
+                    neck_st_mono = self._neck_status_mono
 
-                if ctrl is not None:
+                if has_neck and not neck_done:
+                    if neck_st is None or (now - neck_st_mono) > 2.5:
+                        self._cancel_channels(has_body and not body_done, True, tid)
+                        return False, 'failed', '颈部控制节点状态失联/超时，已中止播放', int((now - started) * 1000), last_completed_in_chunk
+                    nt = neck_st.get('trajectory_state') or {}
+                    nt_tid = int(nt.get('trajectory_id') or 0)
+                    if nt_tid == tid:
+                        neck_acked = True
+                        nt_active = bool(nt.get('active', False))
+                        nt_completed = bool(nt.get('completed', False))
+                        nt_elapsed = int(nt.get('elapsed_ms') or 0)
+                        if not nt_active and nt_completed:
+                            neck_done = True
+                            neck_elapsed_final = nt_elapsed
+                        elif not nt_active and not nt_completed:
+                            reason = str(neck_st.get('reject') or '颈部轨迹执行中断/失败')
+                            if has_body and not body_done:
+                                self._cancel_body(tid)
+                            return False, 'failed', reason, nt_elapsed, last_completed_in_chunk
+                        elif not has_body and now - last_emit >= 0.1:
+                            cur_round, done_in_chunk, align_threshold_ms = _round_and_completed(
+                                nt_elapsed, effective_duration_ms, 0,
+                            )
+                            last_completed_in_chunk = done_in_chunk
+                            cur_phase = (
+                                phase_label
+                                if (phase_label == 'returning' or nt_elapsed >= align_threshold_ms)
+                                else 'aligning'
+                            )
+                            prog = (nt_elapsed / effective_duration_ms) if effective_duration_ms > 0 else 0.0
+                            st = self._build_status(
+                                slot,
+                                cur_phase,
+                                round_num=cur_round if phase_label == 'playing' else round_num,
+                                segment_index=segment_index,
+                                trajectory_id=tid,
+                                duration_ms=effective_duration_ms,
+                                elapsed_ms=nt_elapsed,
+                                progress=prog,
+                                detail=_detail_for(cur_round if phase_label == 'playing' else round_num),
+                            )
+                            self._publish_status(st)
+                            fb = PlayAction.Feedback()
+                            fb.status = st
+                            goal_handle.publish_feedback(fb)
+                            last_emit = now
+                    elif nt_tid > 0 and bool(nt.get('active', False)) and nt_tid != tid:
+                        if has_body and not body_done:
+                            self._cancel_body(tid)
+                        return False, 'preempted_external', f'检测到外部颈部轨迹 {nt_tid} 接管', int((now - started) * 1000), last_completed_in_chunk
+
+                if has_body and not body_done:
+                    if ctrl is None or (now - ctrl_mono) > 2.5:
+                        self._cancel_channels(True, has_neck and not neck_done, tid)
+                        return False, 'failed', '机身控制器状态失联/超时，已中止播放', int((now - started) * 1000), last_completed_in_chunk
                     mode = str(ctrl.get('mode') or '')
                     if mode == 'follow' and saw_non_follow:
-                        return False, 'preempted_external', '控制权已被外部跟随模式接管', int((now - started) * 1000)
-                    if mode in ('stopping', 'error'):
-                        return False, 'stopped', str(ctrl.get('reject') or ctrl.get('reason') or '主机控制停止'), int((now - started) * 1000)
+                        if has_neck and not neck_done:
+                            self._cancel_neck(tid)
+                        return False, 'preempted_external', '控制权已被外部跟随模式接管', int((now - started) * 1000), last_completed_in_chunk
+                    raw_cur_stop_id = ctrl.get('stop_policy_request_id')
+                    stop_id_advanced = raw_cur_stop_id is not None and int(raw_cur_stop_id) != start_stop_policy_id
+                    if mode in ('stopping', 'error') or stop_id_advanced:
+                        if has_neck and not neck_done:
+                            self._cancel_neck(tid)
+                        msg = self._resolve_stop_reason(
+                            tid,
+                            start_ctrl_seq,
+                            start_stop_policy_id,
+                            '已触发全局软急停 /control/stop',
+                            wait_for_status=False,
+                        )
+                        return False, 'stopped', msg, int((now - started) * 1000), last_completed_in_chunk
                     tstate = ctrl.get('trajectory_state') or {}
                     rec_tid = int(tstate.get('trajectory_id') or 0)
                     if rec_tid == tid:
+                        body_acked = True
                         host_total = int(tstate.get('total_ms') or 0)
+                        host_first = int(tstate.get('first_point_ms') or 0)
                         if host_total > 0:
                             effective_duration_ms = max(plan.duration_ms, host_total)
                         rec_elapsed = int(tstate.get('elapsed_ms') or 0)
+                        if (
+                            has_neck
+                            and not neck_done
+                            and not neck_resynced
+                            and neck_plan is not None
+                            and (host_total > plan.duration_ms + 20 or (host_first > 0 and host_first > plan.align_ms + 20))
+                        ):
+                            host_align, interior_scale = _host_timing(effective_duration_ms, host_first)
+                            retimed = self._retime_neck_plan(
+                                neck_plan,
+                                plan_align_ms=int(plan.align_ms),
+                                host_align_ms=host_align,
+                                interior_scale=interior_scale,
+                                elapsed_ms=rec_elapsed,
+                            )
+                            if retimed is not None:
+                                with self._run_lock:
+                                    if (
+                                        slot is not self._active_run
+                                        or slot.cancel_event.is_set()
+                                        or goal_handle.is_cancel_requested
+                                        or self._stop_seq != slot.stop_seq_at_start
+                                    ):
+                                        self._cancel_channels(True, True, tid)
+                                        return False, slot.abort_code or 'canceled', slot.abort_message or '重定时前已取消或被抢占', int((now - started) * 1000), last_completed_in_chunk
+                                    with self._state_lock:
+                                        ls_rt = dict(self._lease_state)
+                                    if (
+                                        ls_rt.get('epoch') != slot.lease_epoch
+                                        or ls_rt.get('owner_id') != slot.owner_id
+                                        or int(ls_rt.get('active_controllers') or 0) == 0
+                                    ):
+                                        self._cancel_channels(True, True, tid)
+                                        return False, 'lease_lost', '重定时前检测到控制权已变更或失效', int((now - started) * 1000), last_completed_in_chunk
+                                    try:
+                                        self._publish_neck_plan(retimed, tid)
+                                    except Exception as exc:
+                                        self._cancel_channels(True, True, tid)
+                                        return False, 'failed', f'重定时下发颈部轨迹失败，已取消双路：{exc}', int((now - started) * 1000), last_completed_in_chunk
+                            neck_resynced = True
                         rec_active = bool(tstate.get('active', False))
                         rec_completed = bool(tstate.get('completed', False))
+                        cur_round, done_in_chunk, align_threshold_ms = _round_and_completed(
+                            rec_elapsed, effective_duration_ms, host_first,
+                        )
+                        last_completed_in_chunk = done_in_chunk
                         if not rec_active and rec_completed and rec_elapsed >= effective_duration_ms:
-                            return True, '', '', rec_elapsed
-                        if not rec_active and not rec_completed:
+                            body_done = True
+                            body_elapsed_final = rec_elapsed
+                        elif not rec_active and not rec_completed:
+                            if has_neck and not neck_done:
+                                self._cancel_neck(tid)
                             reason = str(ctrl.get('reject') or ctrl.get('reason') or 'JTC 未成功（取消/拒绝/执行失败）')
-                            return False, 'failed', reason, rec_elapsed
-                        if now - last_emit >= 0.1:
-                            cur_phase = phase_label if (phase_label == 'returning' or rec_elapsed >= ALIGN_MS) else 'aligning'
+                            return False, 'failed', reason, rec_elapsed, last_completed_in_chunk
+                        elif now - last_emit >= 0.1:
+                            cur_phase = (
+                                phase_label
+                                if (phase_label == 'returning' or rec_elapsed >= align_threshold_ms)
+                                else 'aligning'
+                            )
                             prog = (rec_elapsed / effective_duration_ms) if effective_duration_ms > 0 else 0.0
                             st = self._build_status(
                                 slot,
                                 cur_phase,
-                                round_num=round_num,
+                                round_num=cur_round if phase_label == 'playing' else round_num,
                                 segment_index=segment_index,
                                 trajectory_id=tid,
                                 duration_ms=effective_duration_ms,
                                 elapsed_ms=rec_elapsed,
                                 progress=prog,
-                                detail=detail,
+                                detail=_detail_for(cur_round if phase_label == 'playing' else round_num),
                             )
                             self._publish_status(st)
                             fb = PlayAction.Feedback()
@@ -1030,11 +1512,25 @@ class ActionPlayerNode(Node):
                             goal_handle.publish_feedback(fb)
                             last_emit = now
                     elif rec_tid > 0 and bool(tstate.get('active', False)) and rec_tid != tid:
-                        return False, 'preempted_external', f'检测到外部轨迹 {rec_tid} 接管', int((now - started) * 1000)
+                        if has_neck and not neck_done:
+                            self._cancel_neck(tid)
+                        return False, 'preempted_external', f'检测到外部轨迹 {rec_tid} 接管', int((now - started) * 1000), last_completed_in_chunk
+
+                if body_done and neck_done:
+                    return True, '', '', max(body_elapsed_final, neck_elapsed_final), rounds_in_chunk
+
+                if (not body_acked or not neck_acked) and (now - started) >= ack_timeout_s:
+                    self._cancel_channels(has_body and not body_done, has_neck and not neck_done, tid)
+                    missing = []
+                    if not body_acked:
+                        missing.append('机身控制器')
+                    if not neck_acked:
+                        missing.append('颈部控制器')
+                    return False, 'failed', f'等待{"与".join(missing)}确认轨迹超时', int((now - started) * 1000), last_completed_in_chunk
 
                 if now >= started + (effective_duration_ms / 1000.0) + TRAJ_TIMEOUT_PAD_S:
-                    self._publish_empty_trajectory()
-                    return False, 'failed', '等待 JTC 轨迹执行回执超时', int((now - started) * 1000)
+                    self._cancel_channels(has_body and not body_done, has_neck and not neck_done, tid)
+                    return False, 'failed', '等待轨迹执行回执超时', int((now - started) * 1000), last_completed_in_chunk
                 time.sleep(0.05)
         finally:
             with self._state_lock:
@@ -1131,6 +1627,7 @@ class ActionPlayerNode(Node):
             slot.source = (goal.source or 'ros').strip().lower()
             slot.kind = kind
             slot.action_name = action_name
+            slot.confirm_unprotected = bool(goal.confirm_unprotected)
             slot.speed = speed
             slot.loop = loop
             slot.return_to_zero = return_to_zero
@@ -1158,7 +1655,11 @@ class ActionPlayerNode(Node):
                     prev_run.cancel_event.set()
                     if prev_run.motion_job_id:
                         self._motion_jobs.cancel(prev_run.motion_job_id)
-                    self._publish_empty_trajectory()
+                    self._cancel_channels(
+                        prev_run.active_has_body,
+                        prev_run.active_has_neck,
+                        prev_run.active_tid,
+                    )
 
             if prev_run is not None:
                 prev_run.finished_event.wait(timeout=SETTLE_TIMEOUT_S)
@@ -1201,9 +1702,20 @@ class ActionPlayerNode(Node):
 
             last_hb_mono = [time.monotonic()]
             align_ms = round(ALIGN_MS / speed) if speed < 1.0 else ALIGN_MS
+            neck_cfg = self._get_neck_config(model)
+            neck_joint_names = list(neck_cfg.joints) if neck_cfg is not None else []
+            neck_joint_set = set(neck_joint_names)
             groups = control_groups_for(model_meta, tx_snap)
-            all_controlled = list((tx_snap or {}).get('joint_names') or [])
+            planning_groups = list(groups)
+            if neck_joint_names:
+                planning_groups.append({'name': 'neck', 'joints': list(neck_joint_names), 'motors': []})
+            body_controlled = list((tx_snap or {}).get('joint_names') or [])
+            all_controlled = list(body_controlled) + [j for j in neck_joint_names if j not in body_controlled]
             vel_limits = dict((tx_snap or {}).get('joint_velocity_limits') or {})
+            if neck_cfg is not None:
+                neck_max_vel = float(neck_cfg.motion_limits.get('max_velocity_rad_s', 1.5))
+                for nj in neck_joint_names:
+                    vel_limits.setdefault(nj, neck_max_vel)
 
             # 4) Plan & hardware pre-flight checks
             plan: PlannedTrajectory
@@ -1213,7 +1725,7 @@ class ActionPlayerNode(Node):
                 if not all_controlled:
                     return self._finish_result(
                         goal_handle, slot, ok=False, final_phase='error',
-                        error_code='not_ready', error_message=f'尚未收到主机控制关节列表，无法回到{pose_label}',
+                        error_code='not_ready', error_message=f'尚未收到可控关节列表，无法回到{pose_label}',
                     )
                 standard_pose: dict[str, float] = {}
                 if is_standard:
@@ -1241,8 +1753,8 @@ class ActionPlayerNode(Node):
                             error_message=f'目标关节未接入当前控制会话: {", ".join(missing)}',
                         )
                     req_set = set(dedup_req)
-                    # Reject partial coupled groups
-                    for g in groups:
+                    # Reject partial coupled groups (including 3-DoF neck RBF group)
+                    for g in planning_groups:
                         g_joints = [str(j) for j in (g.get('joints') or [])]
                         if any(j in req_set for j in g_joints) and not all(j in req_set for j in g_joints):
                             return self._finish_result(
@@ -1252,7 +1764,7 @@ class ActionPlayerNode(Node):
                             )
                     target_names = dedup_req
                 elif regions_set is not None:
-                    active_groups = [g for g in groups if g.get('joints') and all(j in cset for j in g['joints'])]
+                    active_groups = [g for g in planning_groups if g.get('joints') and all(j in cset for j in g['joints'])]
                     allowed = set(select_active_follow_joints(active_groups, regions_set))
                     target_names = [n for n in all_controlled if n in allowed]
                     if not target_names:
@@ -1263,6 +1775,7 @@ class ActionPlayerNode(Node):
                 else:
                     target_names = list(all_controlled)
                 name_set = set(target_names)
+                target_neck = [n for n in target_names if n in neck_joint_set]
                 target_ids = sorted({
                     int(m['id'])
                     for g in groups
@@ -1272,6 +1785,7 @@ class ActionPlayerNode(Node):
                 })
                 gate = self._check_hardware_gate(
                     model=model, model_meta=model_meta, target_ids=target_ids,
+                    neck_joints=target_neck,
                     confirm_unprotected=bool(goal.confirm_unprotected),
                 )
                 if not gate.ok:
@@ -1296,10 +1810,11 @@ class ActionPlayerNode(Node):
                 pre_names = list(all_controlled)
                 if regions_set is not None and all_controlled:
                     cset = set(all_controlled)
-                    active_groups = [g for g in groups if g.get('joints') and all(j in cset for j in g['joints'])]
+                    active_groups = [g for g in planning_groups if g.get('joints') and all(j in cset for j in g['joints'])]
                     allowed = set(select_active_follow_joints(active_groups, regions_set))
                     pre_names = [n for n in all_controlled if n in allowed]
                 pre_name_set = set(pre_names)
+                pre_neck = [n for n in pre_names if n in neck_joint_set]
                 pre_ids = sorted({
                     int(m['id'])
                     for g in groups
@@ -1309,6 +1824,7 @@ class ActionPlayerNode(Node):
                 })
                 gate = self._check_hardware_gate(
                     model=model, model_meta=model_meta, target_ids=pre_ids,
+                    neck_joints=pre_neck,
                     confirm_unprotected=bool(goal.confirm_unprotected),
                 )
                 if not gate.ok:
@@ -1395,23 +1911,66 @@ class ActionPlayerNode(Node):
                 motion = _load_trajectory(raw_npz)
                 with self._state_lock:
                     base_pose_snap = dict(self._joint_positions)
+                now_pre_plan = time.monotonic()
+                if (
+                    self._should_heartbeat_run(slot, now_pre_plan, convert_deadline)
+                    and now_pre_plan - last_hb_mono[0] >= HEARTBEAT_INTERVAL_S
+                ):
+                    hb = self._call_sync(
+                        self._cli_heartbeat,
+                        HeartbeatLease.Request(client_id=slot.owner_id, token=slot.lease_token),
+                        timeout_s=1.5,
+                    )
+                    last_hb_mono[0] = now_pre_plan
+                    if hb is None or not hb.ok:
+                        return self._finish_result(
+                            goal_handle, slot, ok=False, final_phase='error',
+                            error_code='lease_lost', error_message='规划前控制权续期失败或已丢失',
+                            elapsed_ms=int((now_pre_plan - t_start) * 1000),
+                        )
                 try:
                     col_pusher, col_limits, col_workspace = self._get_collision_pusher(model)
                     plan = build_bvh_plan(
-                        motion, all_controlled, groups, vel_limits,
+                        motion, all_controlled, planning_groups, vel_limits,
                         align_ms=align_ms, speed=speed, regions=regions_set,
                         collision_pusher=col_pusher,
                         base_pose=base_pose_snap,
                         joint_limits_map=col_limits,
                         workspace=col_workspace,
+                        loop=loop,
                     )
                 except PlannerError as exc:
                     return self._finish_result(
                         goal_handle, slot, ok=False, final_phase='error',
                         error_code=exc.code, error_message=str(exc),
                     )
+                except Exception as exc:
+                    self.get_logger().error(f'BVH 轨迹规划异常: {exc!r}')
+                    return self._finish_result(
+                        goal_handle, slot, ok=False, final_phase='error',
+                        error_code='failed', error_message=f'BVH 轨迹规划失败：{exc}',
+                    )
+                now_post_plan = time.monotonic()
+                if (
+                    self._should_heartbeat_run(slot, now_post_plan, convert_deadline)
+                    and now_post_plan - last_hb_mono[0] >= HEARTBEAT_INTERVAL_S
+                ):
+                    hb = self._call_sync(
+                        self._cli_heartbeat,
+                        HeartbeatLease.Request(client_id=slot.owner_id, token=slot.lease_token),
+                        timeout_s=1.5,
+                    )
+                    last_hb_mono[0] = now_post_plan
+                    if hb is None or not hb.ok:
+                        return self._finish_result(
+                            goal_handle, slot, ok=False, final_phase='error',
+                            error_code='lease_lost', error_message='规划期间控制权续期失败或已丢失',
+                            elapsed_ms=int((now_post_plan - t_start) * 1000),
+                        )
+                plan_neck = [n for n in plan.names if n in neck_joint_set]
                 gate2 = self._check_hardware_gate(
                     model=model, model_meta=model_meta, target_ids=plan.ids,
+                    neck_joints=plan_neck,
                     confirm_unprotected=bool(goal.confirm_unprotected),
                 )
                 if not gate2.ok:
@@ -1452,8 +2011,10 @@ class ActionPlayerNode(Node):
                         goal_handle, slot, ok=False, final_phase='error',
                         error_code=exc.code, error_message=str(exc),
                     )
+                plan_neck = [n for n in plan.names if n in neck_joint_set]
                 gate = self._check_hardware_gate(
                     model=model, model_meta=model_meta, target_ids=plan.ids,
+                    neck_joints=plan_neck,
                     confirm_unprotected=bool(goal.confirm_unprotected),
                 )
                 if not gate.ok:
@@ -1470,10 +2031,11 @@ class ActionPlayerNode(Node):
 
             if kind in ('return_to_zero', 'return_to_standard'):
                 seg_idx += 1
-                ok_s, ecode, emsg, _el = self._run_segment(
+                ok_s, ecode, emsg, _el, _chunk_done = self._run_segment(
                     goal_handle, slot, plan,
                     phase_label='returning', round_num=1, segment_index=seg_idx,
-                    model_meta=model_meta, keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
+                    model_meta=model_meta, neck_joint_set=neck_joint_set,
+                    keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
                 )
                 if not ok_s:
                     return self._finish_result(
@@ -1484,15 +2046,24 @@ class ActionPlayerNode(Node):
                     )
                 rounds_completed = 1
             else:
-                round_num = 0
+                continuation_plan = (
+                    with_align_ms(plan, plan.chunk_wrap_ms)
+                    if (loop and plan.chunk_wrap_ms != plan.align_ms)
+                    else plan
+                )
+                chunk_idx = 0
                 while True:
-                    round_num += 1
+                    chunk_idx += 1
                     seg_idx += 1
-                    ok_s, ecode, emsg, _el = self._run_segment(
-                        goal_handle, slot, plan,
-                        phase_label='playing', round_num=round_num, segment_index=seg_idx,
-                        model_meta=model_meta, keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
+                    active_plan = plan if chunk_idx == 1 else continuation_plan
+                    ok_s, ecode, emsg, _el, chunk_done = self._run_segment(
+                        goal_handle, slot, active_plan,
+                        phase_label='playing', round_num=rounds_completed + 1, segment_index=seg_idx,
+                        model_meta=model_meta, neck_joint_set=neck_joint_set,
+                        keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
+                        round_offset=rounds_completed,
                     )
+                    rounds_completed += chunk_done
                     if not ok_s:
                         return self._finish_result(
                             goal_handle, slot, ok=False,
@@ -1501,7 +2072,6 @@ class ActionPlayerNode(Node):
                             rounds_completed=rounds_completed,
                             elapsed_ms=int((time.monotonic() - t_start) * 1000),
                         )
-                    rounds_completed += 1
                     if not loop:
                         break
 
@@ -1520,10 +2090,11 @@ class ActionPlayerNode(Node):
                     ):
                         return_plan = build_return_pose_plan(plan.names, plan.ids, last_pos, target_pos)
                         seg_idx += 1
-                        ok_z, zcode, zmsg, _el = self._run_segment(
+                        ok_z, zcode, zmsg, _el, _zd = self._run_segment(
                             goal_handle, slot, return_plan,
                             phase_label='returning', round_num=rounds_completed, segment_index=seg_idx,
-                            model_meta=model_meta, keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
+                            model_meta=model_meta, neck_joint_set=neck_joint_set,
+                            keepalive_deadline=keepalive_deadline, last_hb_mono=last_hb_mono,
                         )
                         if not ok_z:
                             return self._finish_result(

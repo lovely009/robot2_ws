@@ -1,12 +1,24 @@
 import { store } from './store';
 import { describeMotorState } from './motor_state';
-import { isNeckAnyEnabled, neckMotorIds, neckServoIdForMotor } from './joint_control';
-export { isNeckAnyEnabled, neckMotorIds, neckServoIdForMotor };
+import { isNeckAnyEnabled } from './joint_control';
+import { classifyJointRegion, type BodyRegion } from './live_robot_follow';
+export { isNeckAnyEnabled };
 
 export const SPRING_TORQUE_KEEP = -1;
 export const SPRING_TORQUE_UNLIMITED = 0;
 
+function isGravityActive(state: any): boolean {
+  const host = state.commandStatus?.data;
+  return host?.gravity_enabled === true || host?.mode === 'gravity' || host?.mode === 'return';
+}
+
 function readSpringCap(state: any, model: string, id: number): number {
+  if (!isGravityActive(state)) {
+    return SPRING_TORQUE_UNLIMITED;
+  }
+  if (gravityExcludedMotorIds(state, model).has(id)) {
+    return SPRING_TORQUE_UNLIMITED;
+  }
   if (state.springTorqueLimits?.has(id)) {
     const raw = Number(state.springTorqueLimits.get(id) ?? 0);
     return Number.isFinite(raw) && raw > 0 ? raw : SPRING_TORQUE_UNLIMITED;
@@ -116,7 +128,19 @@ function isMotorArmable(state: any, id: number, now = Date.now()): boolean {
   return lc === undefined || lc === 3 || lc === 4 || lc === 5;
 }
 
-export function jointPolicyTargets(state: any, model: string, enabled: boolean, now = Date.now()) {
+function groupMatchesRegions(group: any, regions: ReadonlySet<BodyRegion>): boolean {
+  const joints: string[] = Array.isArray(group?.joints) ? group.joints : [];
+  if (!joints.length) return false;
+  return joints.every((name) => regions.has(classifyJointRegion(String(name))));
+}
+
+export function jointPolicyTargets(
+  state: any,
+  model: string,
+  enabled: boolean,
+  now = Date.now(),
+  regions?: ReadonlySet<BodyRegion> | null,
+) {
   if (!state.conn.connected) throw new Error('未连接 BFF 网关');
   const metadata = state.modelTransmissions;
   if (metadata?.model !== model || metadata.error || !Array.isArray(metadata.groups)
@@ -127,12 +151,16 @@ export function jointPolicyTargets(state: any, model: string, enabled: boolean, 
       .some(status => status?.model && status.model !== model)) {
     throw new Error('页面模型与主机控制模型不一致，请等待模型切换完成');
   }
-  const allMapped: number[] = [...new Set<number>(metadata.groups.flatMap((group: any) => group.motors.map((motor: any) => Number(motor.id))))];
-  if (allMapped.some(id => !Number.isInteger(id) || id < 1 || id > 64)) {
+  const activeGroups = enabled && regions
+    ? metadata.groups.filter((group: any) => groupMatchesRegions(group, regions))
+    : metadata.groups;
+  if (enabled && regions && !activeGroups.length) {
+    return [];
+  }
+  const mapped: number[] = [...new Set<number>(activeGroups.flatMap((group: any) => group.motors.map((motor: any) => Number(motor.id))))];
+  if (mapped.some(id => !Number.isInteger(id) || id < 1 || id > 64)) {
     throw new Error('模型电机 ID 无效');
   }
-  const neckIds = neckMotorIds(state, model);
-  const mapped: number[] = allMapped.filter(id => !neckIds.has(id));
   const disabledIds = disabledMotorIds(state, model);
   // 使能按就绪的在线电机生成（跳过配置关闭及仍在识别/配置中的电机）；失能覆盖已发现或曾请求使能的电机，允许掉线后撤权。
   const ids = mapped.filter(id => {
@@ -151,7 +179,7 @@ export function jointPolicyTargets(state: any, model: string, enabled: boolean, 
     }
     throw new Error('当前模型没有可控制的在线电机');
   }
-  if (ids.length > 48) throw new Error('单次使能策略最多支持 48 台电机');
+  if (ids.length > 37) throw new Error('单次使能策略最多支持 37 台电机');
   const runtime = state.transmissionStatus;
   const runtimeDefaults = runtime?.data?.model === model && Object.hasOwn(runtime.data, 'policy_defaults');
   if (enabled && runtimeDefaults && (!runtime.last || now - runtime.last < 0 || now - runtime.last > 2500)) {
@@ -186,11 +214,10 @@ export function springLimitPolicyTargets(
   if (!state.conn.connected || !motorIds.length) return [];
   const disabledIds = disabledMotorIds(state, model);
   const excludedIds = gravityExcludedMotorIds(state, model);
-  const neckIds = neckMotorIds(state, model);
   const isGravity = state.commandStatus?.data?.mode === 'gravity';
   const out: any[] = [];
   for (const id of [...new Set(motorIds)].sort((a, b) => a - b)) {
-    if (disabledIds.has(id) || neckIds.has(id)) continue;
+    if (disabledIds.has(id)) continue;
     const view = describeMotorState(state, id, now);
     if (!view.online || view.fault || view.policyEnabled !== true) continue;
     const gains = resolvePolicyGains(state, model, id);

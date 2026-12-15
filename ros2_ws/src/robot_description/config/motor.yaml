@@ -120,7 +120,7 @@ motor_types:
       device_max_speed_rpm: 3325
       device_max_current_ma: 5000
 
-  # ── 飞特 / HLS3640M 串行总线舵机（DM-MC02 UART7 1 Mbps 半双工）──
+  # ── 飞特 / HLS3640M 串行总线舵机（DM-MC02 UART9 1 Mbps 半双工）──
   hls3640m:
     protocol: hls_uart
     parameters:

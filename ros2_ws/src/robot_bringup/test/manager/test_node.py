@@ -386,10 +386,9 @@ def test_configure_subscribes_to_real_control_status_without_creating_a_ros_grap
     node.create_service = lambda kind, name, callback: services.append(name)
     node.create_timer = lambda *args: object()
     assert node.on_configure(None) is TransitionCallbackReturn.SUCCESS
-    from firmware_msgs.msg import MotorSystemState, NeckServoState
+    from firmware_msgs.msg import MotorSystemState
     from rclpy.qos import qos_profile_sensor_data
     assert subscriptions == [(MotorSystemState, '/motor/state', node._on_motor_state, qos_profile_sensor_data),
-                             (NeckServoState, '/neck/state', node._on_neck_state, qos_profile_sensor_data),
                              (String, '/control/status', node._on_control_status, 10)]
     assert '/bench/start_gravity_feedforward' in services
     assert '/bench/stop_gravity_feedforward' in services

@@ -61,7 +61,7 @@ def test_resolve_and_load_robot2_150_pairs():
     assert Path(col_srdf).name == 'robot2.srdf'
 
     pusher = SelfCollisionPusher(urdf, col_urdf, col_srdf)
-    assert pusher.active_pair_count == 150
+    assert pusher.active_pair_count == 204
     assert pusher.min_distance({}) > 0.05
 
 
@@ -231,7 +231,7 @@ def test_workbench_model_robot2_auto_loads_follow_collision_guard():
     wm = WorkbenchModel(str(driver), str(urdf))
     assert wm.collision_pusher is not None
     assert wm.follow_collision_guard is not None
-    assert wm.collision_pusher.active_pair_count == 150
+    assert wm.collision_pusher.active_pair_count == 204
 
     # Push a colliding robot2 pose (right arm swung tightly into torso/pelvis) out of 15mm cushion
     box_lim = {n: (wm.limits[n][0], wm.limits[n][1]) for n in wm.joint_names}
@@ -271,7 +271,7 @@ def test_host_trajectory_launch_collision_parameters():
     gp = params['/host_control/gravity_controller']['ros__parameters']
     assert gp['collision_urdf_file'] == col_urdf
     assert gp['collision_srdf_file'] == col_srdf
-    assert gp['collision_margin_m'] == pytest.approx(0.01)
+    assert gp['collision_margin_m'] == pytest.approx(0.02)
     assert gp['collision_enabled'] is False
 
 
@@ -419,29 +419,26 @@ def test_cached_interval_rejects_cubic_fallback_collision_when_quintic_clears(tm
     wm.collision_pusher = pusher
     wm._last_measured_full = {}
 
-    # Symmetric curve around u=0.5: p0 = p1 = -0.032 (d=18mm), v0 = -0.06, v1 = +0.06, dt = 1.0:
-    # Cubic Hermite midpoint = -0.032 + (v0 - v1)/8 = -0.047 (d = 3mm < 10mm)!
-    # Symmetric quintic (a0 = +0.6, a1 = +0.6) raises interior above p0:
-    # mid = -0.032 + 5/32*(-0.12) + 1/64*(0.6 - (-0.6)) -> wait: for symmetric p(1-u)=p(u),
-    # p(0.5) = p0 + 5/32*dt*(v0 - v1) + 1/64*dt^2*(a0 + a1) = -0.032 - 0.01875 + 1.2/64 = -0.032 (d=18mm)!
-    # With a0 = +0.8, a1 = +0.8 -> quintic stays >= 15mm everywhere while cubic dips to 3mm (< 10mm)!
-    before = {'j1': Axis(-0.032, -0.06, 0.0), 'j2': Axis(0.0, 0.0, 0.0)}
-    after = {'j1': Axis(-0.032, 0.06, 0.0), 'j2': Axis(0.0, 0.0, 0.0)}
+    # Symmetric curve around u=0.5: p0 = p1 = -0.022 (d=28mm), v0 = -0.06, v1 = +0.06, dt = 1.0:
+    # Cubic Hermite midpoint = -0.022 + (v0 - v1)/8 = -0.037 (d = 13mm < 20mm)!
+    # With a0 = +0.8, a1 = +0.8 -> quintic stays >= 25mm everywhere while cubic dips to 13mm (< 20mm)!
+    before = {'j1': Axis(-0.022, -0.06, 0.0), 'j2': Axis(0.0, 0.0, 0.0)}
+    after = {'j1': Axis(-0.022, 0.06, 0.0), 'j2': Axis(0.0, 0.0, 0.0)}
     before_a = {'j1': 0.8, 'j2': 0.0}
     after_a = {'j1': 0.8, 'j2': 0.0}
 
     ok_q, d_q = pusher.verify_segment_clearance(
-        np.array([-0.032, 0.0]), np.array([-0.06, 0.0]), np.array([0.8, 0.0]),
-        np.array([-0.032, 0.0]), np.array([0.06, 0.0]), np.array([0.8, 0.0]),
+        np.array([-0.022, 0.0]), np.array([-0.06, 0.0]), np.array([0.8, 0.0]),
+        np.array([-0.022, 0.0]), np.array([0.06, 0.0]), np.array([0.8, 0.0]),
         1.0, ['j1', 'j2'], linear=False, sample_hz=200.0,
     )
     ok_c, d_c = pusher.verify_segment_clearance(
-        np.array([-0.032, 0.0]), np.array([-0.06, 0.0]), None,
-        np.array([-0.032, 0.0]), np.array([0.06, 0.0]), None,
+        np.array([-0.022, 0.0]), np.array([-0.06, 0.0]), None,
+        np.array([-0.022, 0.0]), np.array([0.06, 0.0]), None,
         1.0, ['j1', 'j2'], linear=False, sample_hz=200.0,
     )
-    assert ok_q is True and d_q >= 0.014
-    assert ok_c is False and d_c < 0.010
+    assert ok_q is True and d_q >= 0.024
+    assert ok_c is False and d_c < DEFAULT_L1_MARGIN_M
 
     with pytest.raises(ValueError, match='自碰撞风险'):
         wm._interval(before, after, 1.0, linear=False, before_accel=before_a, after_accel=after_a)
@@ -607,12 +604,9 @@ def test_workbench_control_subset_reads_production_external_full_state_sources(t
     ctrl.mapping = sub_wm
     ctrl._feedback = ctrl_js
     ctrl._feedback_received = time.monotonic()
-    ctrl._ext_joint_states = None
-    ctrl._ext_joint_states_received = 0.0
+    ctrl._ext_joint_positions = {}
     ctrl._ext_motion = None
     ctrl._ext_motion_received = 0.0
-    ctrl._ext_neck = None
-    ctrl._ext_neck_received = 0.0
 
     class _FakeClock:
         def now(self):
@@ -622,14 +616,13 @@ def test_workbench_control_subset_reads_production_external_full_state_sources(t
 
     ctrl.get_clock = lambda: _FakeClock()
 
-    # Path A: HIL / Simulation full /joint_states source
+    # Path A: HIL / Simulation / independent neck /joint_states source
     ctrl._full_model = None
     ctrl._full_can_id_to_actuator = {}
-    ctrl._full_neck_idx_to_actuator = {}
     ext_js = JointState()
     ext_js.header.stamp = stamp
-    ext_js.name = list(full_model.joint_names)
-    ext_js.position = [0.0] * len(full_model.joint_names)
+    ext_js.name = list(full_model.joint_names) + ['neck_yaw', 'neck_pitch', 'neck_roll']
+    ext_js.position = [0.0] * len(ext_js.name)
     ctrl._on_external_joint_states(ext_js)
 
     measured_hil = ctrl._measured()
@@ -640,18 +633,11 @@ def test_workbench_control_subset_reads_production_external_full_state_sources(t
     out_hil = sub_wm.joint_target(target_msg, measured_hil, now_ns)
     assert out_hil.position[0] == pytest.approx(0.05)
 
-    # Path B: Real HW motor_ids=17 with full_config_file decoding /motor/motion + /neck/state
-    ctrl._ext_joint_states = None
+    # Path B: Real HW motor_ids=17 with full_config_file decoding CAN /motor/motion + independent /joint_states neck
+    ctrl._ext_joint_positions = {}
     ctrl._full_model = full_model
-    raw_full = yaml.safe_load(driver.read_text(encoding='utf-8'))
-    for act_name, spec in raw_full['motor_hardware']['motors'].items():
-        if act_name not in full_model.actuator_ids:
-            continue
-        nsid = spec.get('neck_servo_id')
-        if nsid not in (None, ''):
-            ctrl._full_neck_idx_to_actuator[int(nsid) - 1] = act_name
-        else:
-            ctrl._full_can_id_to_actuator[int(full_model.actuator_ids[act_name])] = act_name
+    for act_name, mid in full_model.actuator_ids.items():
+        ctrl._full_can_id_to_actuator[int(mid)] = act_name
 
     mot_msg = MotorMotionStateArray()
     mot_msg.header.stamp = stamp
@@ -660,14 +646,12 @@ def test_workbench_control_subset_reads_production_external_full_state_sources(t
         MotorMotionStateTarget(motor_id=mid, position=0.0, velocity=0.0, effort=0.0, state_age_ms=2)
         for mid in sorted(ctrl._full_can_id_to_actuator)
     ]
-    neck_msg = NeckServoState()
-    neck_msg.header.stamp = stamp
-    neck_msg.sequence = 1
-    neck_msg.position_valid_mask = 0xFF
-    neck_msg.position_raw = [2048] * 8
-    neck_msg.position_age_ms = [2] * 8
+    neck_js = JointState()
+    neck_js.header.stamp = stamp
+    neck_js.name = ['neck_yaw', 'neck_pitch', 'neck_roll']
+    neck_js.position = [0.0, 0.0, 0.0]
     ctrl._on_external_motion(mot_msg)
-    ctrl._on_external_neck(neck_msg)
+    ctrl._on_external_joint_states(neck_js)
 
     measured_hw = ctrl._measured()
     out_hw = sub_wm.joint_target(target_msg, measured_hw, now_ns)
@@ -1093,9 +1077,23 @@ def test_adaptive_subset_excludes_offline_joints_while_protecting_online_limbs(t
     assert not (set(sub_wm.joint_names) & offline_joints)
     assert sub_wm.collision_pusher is not None
 
-    # Adaptive pair count drops pairs referencing offline links, yet keeps torso/arms/legs active!
+    # Adaptive pair count drops pairs referencing disconnected branches (neck/left_wrist),
+    # yet keeps torso/arms/legs AND online-limb leaf feet (left/right_ankle_roll) active!
     active_cnt = sub_wm.collision_pusher.active_pair_count_for(sub_wm.joint_names)
-    assert 0 < active_cnt < 150
+    assert 0 < active_cnt < 185
+
+    # 33-axis robot2 with offline left/right_ankle_roll MUST still catch ankle_pitch housing and
+    # staggered/toed-in foot overlaps instead of letting the feet slice through each other!
+    for label, degs in (
+        ('staggered_feet', {'right_hip_pitch': -6.0, 'left_hip_roll': -8.0, 'right_hip_roll': 8.0}),
+        ('adducted_ankles', {'left_hip_roll': -8.0, 'right_hip_roll': 7.0}),
+        ('toed_in_feet', {'left_hip_roll': -7.0, 'right_hip_roll': 7.0, 'left_hip_yaw': -30.0, 'right_hip_yaw': 30.0}),
+    ):
+        leg_pose = {n: 0.0 for n in sub_wm.joint_names}
+        for jn, deg in degs.items():
+            leg_pose[jn] = math.radians(deg)
+        d_leg = sub_wm.collision_pusher.min_distance(leg_pose, require_full_state=True, adaptive_subset=True)
+        assert d_leg < 0.0, f'{label} expected penetration (<0), got {d_leg * 1000.0:.2f} mm'
 
     # Static active_joints constructor pruning matches dynamic adaptive pair count exactly.
     col_urdf, col_srdf = resolve_collision_assets(urdf)
@@ -1164,4 +1162,177 @@ def test_adaptive_subset_excludes_offline_joints_while_protecting_online_limbs(t
     ]
     with pytest.raises(ValueError, match='自碰撞风险'):
         sub_wm.joint_trajectory(traj, measured_tilted, now_ns)
+
+    # 3) BVH push_pose / push_bvh_sequence with FULL-URDF CoupledLimits workspace (containing offline
+    #    right_wrist_pitch/right_wrist_roll) MUST skip offline coupled groups without KeyError!
+    offline_real = {
+        'right_wrist_pitch', 'right_wrist_roll',
+        'left_ankle_roll', 'right_ankle_roll',
+        'neck_yaw', 'neck_pitch', 'neck_roll',
+    }
+    online_33 = [n for n in full_wm.joint_names if n not in offline_real]
+    arm_movable = ['right_shoulder_pitch', 'right_shoulder_roll', 'right_shoulder_yaw', 'right_elbow_pitch']
+    pose_33 = {n: 0.0 for n in online_33}
+    pose_33['right_shoulder_pitch'] = -0.35
+    pose_33['right_shoulder_roll'] = 0.08
+    pose_33['right_shoulder_yaw'] = -0.8
+    pose_33['right_elbow_pitch'] = -1.2
+    full_box_lim = {n: (full_wm.limits[n][0], full_wm.limits[n][1]) for n in full_wm.joint_names}
+    pushed_33, ok_33, d_33 = full_wm.collision_pusher.push_pose(
+        pose_33,
+        arm_movable,
+        full_box_lim,
+        workspace=full_wm.workspace,
+        adaptive_subset=True,
+    )
+    assert 'right_wrist_pitch' not in pushed_33
+    assert ok_33 is True
+    assert d_33 >= DEFAULT_L1_MARGIN_M - 5e-4
+
+
+def test_escape_recovery_slow_pullback_from_inside_buffer_and_scapula_stiffness(tmp_path: Path):
+    """When live pose already sits inside 1cm buffer (e.g. 5mm), allow slow non-worsening escape & enable-hold, still reject deepening."""
+    from builtin_interfaces.msg import Duration, Time
+    from sensor_msgs.msg import JointState
+    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+    from motor_hardware_interface.trajectory_planner import RECOVERY_MAX_VEL_RAD_S, RECOVERY_MIN_DURATION_S
+
+    # 1) Verify robot2 scapula coupled motors (6, 7, 15, 16) stiffness raised to kp=60, kd=2
+    driver, urdf_r2, srdf_r2 = _robot2_paths()
+    if driver.is_file() and urdf_r2.is_file() and srdf_r2.is_file():
+        wm_r2 = WorkbenchModel(str(driver), str(urdf_r2))
+        for mid in (6, 7, 15, 16):
+            assert wm_r2.policy_defaults[mid]['kp'] == pytest.approx(60.0)
+            assert wm_r2.policy_defaults[mid]['kd'] == pytest.approx(2.0)
+
+    # 2) Controlled two-sphere model starting inside 1cm buffer: j1 = -0.045 -> d_start = 5.0 mm (< 10 mm)
+    urdf = tmp_path / 'two_sphere_rec.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    drv = tmp_path / 'two_sphere_rec_driver.yaml'
+    drv.write_text(
+        'motor_hardware:\n'
+        '  motors:\n'
+        '    m1: {id: 1, joint: j1, command: {kp: 20, kd: 1}}\n'
+        '    m2: {id: 2, joint: j2, command: {kp: 20, kd: 1}}\n',
+        encoding='utf-8',
+    )
+    wm = WorkbenchModel(str(drv), str(urdf))
+    wm.collision_pusher = SelfCollisionPusher(urdf, urdf)
+    wm.follow_collision_guard = FollowCollisionGuard(wm.collision_pusher)
+
+    now_ns = 10_000_000_000
+    stamp = Time(sec=10, nanosec=0)
+    fb = JointState(name=['j1', 'j2'], position=[-0.045, 0.0], velocity=[0.0, 0.0], effort=[0.0, 0.0])
+    fb.header.stamp = stamp
+    measured = wm.feedback(fb, now_ns)
+    assert wm.collision_pusher.min_distance({'j1': -0.045, 'j2': 0.0}) == pytest.approx(0.005, abs=1e-4)
+
+    # 2a) Enable-hold (commanded=set(), target == measured) pulls out smoothly to >= 15mm instead of deadlocking!
+    hold_msg = JointState(name=['j1', 'j2'], position=[-0.045, 0.0])
+    hold_msg.header.stamp = stamp
+    out_hold = wm.joint_target(hold_msg, measured, now_ns, commanded=set(), reset_guard=True)
+    assert wm.collision_pusher.min_distance({'j1': out_hold.position[0], 'j2': out_hold.position[1]}) >= 0.0145
+
+    # 2b) Direct follow escape target (j1 = 0.05 -> d = 100mm) passes without rejecting at t=0!
+    esc_msg = JointState(name=['j1'], position=[0.05])
+    esc_msg.header.stamp = stamp
+    out_esc = wm.joint_target(esc_msg, measured, now_ns, reset_guard=True)
+    assert out_esc.position[0] == pytest.approx(0.05)
+
+    # 2c) Trajectory escaping from j1=-0.045 (5mm) -> j1=+0.155 (205mm, delta=0.20m) in fast 0.2s
+    #     is allowed AND automatically slowed down to <= RECOVERY_MAX_VEL_RAD_S (>= 1.0s)!
+    traj_esc = JointTrajectory()
+    traj_esc.header.stamp = stamp
+    traj_esc.joint_names = ['j1']
+    traj_esc.points = [
+        JointTrajectoryPoint(positions=[0.155], velocities=[0.0], time_from_start=Duration(sec=0, nanosec=200_000_000)),
+    ]
+    out_traj = wm.joint_trajectory(traj_esc, measured, now_ns)
+    dt0_s = out_traj.points[0].time_from_start.sec + out_traj.points[0].time_from_start.nanosec * 1e-9
+    assert dt0_s >= max(RECOVERY_MIN_DURATION_S, 0.20 / RECOVERY_MAX_VEL_RAD_S) - 1e-3
+    assert '缓慢拉回' in wm.last_clamp_notice
+
+    # 2d) Trajectory moving DEEPER into collision from 5mm -> -0.048 (2mm < recovery floor 3.5mm) MUST STILL REJECT!
+    traj_deep = JointTrajectory()
+    traj_deep.header.stamp = stamp
+    traj_deep.joint_names = ['j1']
+    traj_deep.points = [
+        JointTrajectoryPoint(positions=[-0.048], velocities=[0.0], time_from_start=Duration(sec=1, nanosec=0)),
+    ]
+    with pytest.raises(ValueError, match='自碰撞风险'):
+        wm.joint_trajectory(traj_deep, measured, now_ns)
+
+
+def test_lipschitz_trajectory_verification_catches_mid_segment_and_static_collisions_fast(tmp_path: Path):
+    import time
+
+    # 1) Narrow mid-segment dip between two safe waypoints MUST still be rejected by adaptive subdivision
+    urdf = tmp_path / 'two_sphere_lip.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+
+    # Waypoints at j1 = 0.0 (50mm clear) -> j1 = -0.022 (28mm clear) -> j1 = -0.022 (28mm clear),
+    # with cubic Hermite velocities (-0.06 -> +0.06 over dt=1.0s) dipping to j1 = -0.037 (13mm < 20mm) at midpoint!
+    start_pos = np.array([0.0, 0.0], dtype=np.float64)
+    start_vel = np.array([0.0, 0.0], dtype=np.float64)
+    positions = np.array([[-0.022, 0.0], [-0.022, 0.0]], dtype=np.float64)
+    velocities = np.array([[-0.06, 0.0], [0.06, 0.0]], dtype=np.float64)
+    times_s = np.array([1.0, 2.0], dtype=np.float64)
+    ok_dip, d_dip, seg_dip, _, _, _ = pusher.verify_trajectory_clearance_detailed(
+        start_pos, start_vel, positions, velocities, None, times_s, ['j1', 'j2'],
+        linear=False, sample_hz=200.0,
+    )
+    assert ok_dip is False
+    assert seg_dip == 1
+    assert d_dip < DEFAULT_L1_MARGIN_M
+
+    # 2) Static colliding pair must still reject even when only an unrelated joint moves
+    ok_static, d_static, _, _, _, _ = pusher.verify_trajectory_clearance_detailed(
+        np.array([-0.046, 0.0], dtype=np.float64),
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([[-0.046, 0.0], [-0.046, 0.0]], dtype=np.float64),
+        np.array([[0.0, 0.0], [0.0, 0.0]], dtype=np.float64),
+        None,
+        np.array([0.5, 1.0], dtype=np.float64),
+        ['j1', 'j2'],
+        linear=True,
+        sample_hz=200.0,
+    )
+    assert ok_static is False
+    assert d_static < 0.010
+
+    # 3) Long stretched robot2 dual-arm trajectory (1500 frames over 150s) must verify well under 500ms
+    #    (regression guard against fixed-200Hz wall-clock sampling blocking WorkbenchControl > ack_timeout_s)
+    driver, urdf_r2, srdf_r2 = _robot2_paths()
+    if driver.is_file() and urdf_r2.is_file() and srdf_r2.is_file():
+        wm_r2 = WorkbenchModel(str(driver), str(urdf_r2))
+        n_pts = 1500
+        j_names = list(wm_r2.joint_names)
+        idx_l = j_names.index('left_shoulder_pitch')
+        idx_r = j_names.index('right_shoulder_pitch')
+        t_s = np.linspace(2.5, 152.5, n_pts, dtype=np.float64)
+        pos = np.zeros((n_pts, len(j_names)), dtype=np.float64)
+        vel = np.zeros_like(pos)
+        acc = np.zeros_like(pos)
+        omega = 2.0 * math.pi / 30.0
+        pos[:, idx_l] = 0.25 * np.sin(omega * (t_s - 2.5))
+        vel[:, idx_l] = 0.25 * omega * np.cos(omega * (t_s - 2.5))
+        acc[:, idx_l] = -0.25 * omega * omega * np.sin(omega * (t_s - 2.5))
+        pos[:, idx_r] = -0.25 * np.sin(omega * (t_s - 2.5))
+        vel[:, idx_r] = -0.25 * omega * np.cos(omega * (t_s - 2.5))
+        acc[:, idx_r] = 0.25 * omega * omega * np.sin(omega * (t_s - 2.5))
+        start_p = np.zeros(len(j_names), dtype=np.float64)
+        start_v = np.zeros(len(j_names), dtype=np.float64)
+        base_pose = {n: 0.0 for n in j_names}
+
+        t0 = time.monotonic()
+        ok_r2, worst_d, _, _, _, _ = wm_r2.collision_pusher.verify_trajectory_clearance_detailed(
+            start_p, start_v, pos, vel, acc, t_s, j_names,
+            linear=False, base_pose=base_pose, require_full_state=True, adaptive_subset=True, sample_hz=200.0,
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert ok_r2 is True
+        assert worst_d >= 0.010
+        assert elapsed_ms < 500.0, f'1500-frame stretched trajectory verification too slow: {elapsed_ms:.1f}ms'
+
 

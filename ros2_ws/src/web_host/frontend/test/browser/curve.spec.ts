@@ -4,6 +4,7 @@ import { installBffRouteMock } from "./helpers/bff_mock";
 async function openWorkbenchCurve(page: Page) {
   await installBffRouteMock(page, { controlMode: "readonly", robotModel: "" });
   await page.goto("/workbench/#/run");
+  await page.locator(".observer-head").getByRole("button", { name: "展开观察区", exact: true }).click();
   await expect(page.locator("#chart")).toBeVisible();
   await expect.poll(() => page.evaluate(() =>
     (window as any).__workbench.store.conn.connected)).toBe(true);

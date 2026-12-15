@@ -1,8 +1,8 @@
 """Layer 2 whole-body elastic self-collision soft position push-out (Pinocchio + coal).
 
-Complements the 200 Hz C++ RT repulsive torque field (L1, 10 mm margin) by gently pushing
+Complements the 200 Hz C++ RT repulsive torque field (L1, 20 mm margin) by gently pushing
 commanded BVH playback trajectories and continuous follow targets outside a wider L2
-inflation margin (default 15 mm), preventing MIT position springs from fighting L1 torque.
+inflation margin (default 25 mm), preventing MIT position springs from fighting L1 torque.
 """
 from __future__ import annotations
 
@@ -12,12 +12,21 @@ from typing import Any, Iterable
 
 import numpy as np
 import pinocchio as pin
-from scipy.signal import butter, sosfiltfilt
+from scipy.ndimage import gaussian_filter1d
 
-DEFAULT_L1_MARGIN_M = 0.010  # 10 mm (1 cm) L1 RT elastic layer
-DEFAULT_L2_MARGIN_M = 0.015  # 15 mm L2 planning/follow cushion (> L1 to avoid chatter)
+DEFAULT_L1_MARGIN_M = 0.020  # 20 mm (2 cm) L1 RT elastic layer
+DEFAULT_L2_MARGIN_M = 0.025  # 25 mm (2.5 cm) L2 planning/follow cushion (> L1 to avoid chatter)
 DEFAULT_HYSTERESIS_M = 0.002
+RECOVERY_WORSEN_TOL_M = 0.0015  # 1.5 mm non-worsening slack when escaping from <1cm buffer
+RECOVERY_CONTACT_FLOOR_M = 0.001  # Never allow physical contact when starting >1mm clear
 REQUIRED_COLLISION_MODELS = frozenset({'robot2'})
+
+
+def _escape_recovery_floor(d_start: float) -> float:
+    """Strict non-worsening clearance floor when live pose already sits inside the 1cm buffer."""
+    if d_start > RECOVERY_CONTACT_FLOOR_M:
+        return max(RECOVERY_CONTACT_FLOOR_M, d_start - RECOVERY_WORSEN_TOL_M)
+    return d_start - RECOVERY_WORSEN_TOL_M
 
 
 def resolve_collision_assets(urdf_file: str | Path) -> tuple[str, str]:
@@ -140,7 +149,14 @@ class SelfCollisionPusher:
         # contribution R_j for Lipschitz-certified clearance bounds:
         # |d(q2) - d(q1)| <= sum_j R_j * |q2_j - q1_j| (1.0 for prismatic; for revolute, max chain
         # length + downstream prismatic strokes + geom radius, or inf if any downstream prismatic is unbounded).
+        has_child_joint = [False] * int(self.model.njoints)
+        for jid in range(1, int(self.model.njoints)):
+            p_jid = int(self.model.parents[jid])
+            if p_jid > 0:
+                has_child_joint[p_jid] = True
+
         self._geom_chains: list[frozenset[str]] = []
+        self._geom_required_chains: list[frozenset[str]] = []
         self._geom_lever_contrib: list[dict[str, float]] = []
         for go in self.geom_model.geometryObjects:
             go.geometry.computeLocalAABB()
@@ -171,27 +187,52 @@ class SelfCollisionPusher:
                         dist_from_joint = math.inf
                 dist_from_joint += float(np.linalg.norm(self.model.jointPlacements[cur].translation))
                 cur = int(self.model.parents[cur])
-            self._geom_chains.append(frozenset(chain_names))
+            chain_fs = frozenset(chain_names)
+            self._geom_chains.append(chain_fs)
+            # If a geometry hangs off a terminal leaf joint (no child joints, has an online parent
+            # limb — e.g. foot sole on offline left_ankle_roll while left_ankle_pitch is online),
+            # keep it active at nominal 0.0 when ONLY that leaf joint is offline so the physically
+            # mounted distal body still triggers self-collision protection. Multi-joint offline
+            # branches (e.g. disconnected neck or wrist) remain excluded ("不在就不参与").
+            parent_jid = int(go.parentJoint)
+            parent_name = self._jid_to_name.get(parent_jid)
+            if (
+                parent_jid > 0
+                and parent_name
+                and not has_child_joint[parent_jid]
+                and int(self.model.parents[parent_jid]) > 0
+            ):
+                req_fs = chain_fs - {parent_name}
+            else:
+                req_fs = chain_fs
+            self._geom_required_chains.append(req_fs)
             self._geom_lever_contrib.append(contrib)
 
         # Optional static session pruning (mirrors C++ L1 SelfCollisionField joint_active_fk_mask):
-        # any geometry downstream of a joint absent from active_joints does not participate.
+        # any geometry whose required ancestor chain is not in active_joints does not participate.
+        static_active_set: frozenset[str] | None = None
         if active_joints is not None:
-            active_set = frozenset(active_joints)
+            static_active_set = frozenset(active_joints)
             inactive_pairs = [
                 pin.CollisionPair(int(cp.first), int(cp.second))
                 for cp in self.geom_model.collisionPairs
-                if not (self._geom_chains[cp.first] <= active_set and self._geom_chains[cp.second] <= active_set)
+                if not (
+                    self._geom_required_chains[cp.first] <= static_active_set
+                    and self._geom_required_chains[cp.second] <= static_active_set
+                )
             ]
             for cp in inactive_pairs:
                 self.geom_model.removeCollisionPair(cp)
             self.geom_data = pin.GeometryData(self.geom_model)
 
-        self.active_pair_joints, self.joint_lever_radius = self._compute_pair_metadata(self.geom_model)
+        self.active_pair_joints, self.joint_lever_radius = self._compute_pair_metadata(
+            self.geom_model, present_joints=static_active_set
+        )
         self._full_view = _CollisionView(
             self.geom_model, self.geom_data, self.active_pair_joints, self.joint_lever_radius
         )
         self._view_cache: dict[frozenset[str], _CollisionView] = {}
+        self._moving_view_cache: dict[tuple[int, frozenset[str]], tuple[_CollisionView, list[int]]] = {}
 
         self._q_neutral = pin.neutral(self.model)
         # Warm-up & neutral-pose clearance assertion
@@ -205,7 +246,12 @@ class SelfCollisionPusher:
                 f'模型零位自碰撞间隙不足（{min_d * 1000.0:.1f} mm <= {neutral_assert_margin_m * 1000.0:.1f} mm）'
             )
 
-    def _compute_pair_metadata(self, geom_model: pin.GeometryModel) -> tuple[set[str], dict[str, float]]:
+    def _compute_pair_metadata(
+        self,
+        geom_model: pin.GeometryModel,
+        *,
+        present_joints: frozenset[str] | None = None,
+    ) -> tuple[set[str], dict[str, float]]:
         active_gids: set[int] = set()
         for cp in geom_model.collisionPairs:
             active_gids.add(int(cp.first))
@@ -213,8 +259,11 @@ class SelfCollisionPusher:
         active_joints: set[str] = set()
         lever_radius: dict[str, float] = {}
         for gid in active_gids:
-            active_joints.update(self._geom_chains[gid])
+            chain = self._geom_chains[gid] if present_joints is None else (self._geom_chains[gid] & present_joints)
+            active_joints.update(chain)
             for jname, r_val in self._geom_lever_contrib[gid].items():
+                if present_joints is not None and jname not in present_joints:
+                    continue
                 if r_val > lever_radius.get(jname, 0.0):
                     lever_radius[jname] = r_val
         return active_joints, lever_radius
@@ -243,10 +292,13 @@ class SelfCollisionPusher:
         for go in self.geom_model.geometryObjects:
             sub_gm.addGeometryObject(go.copy())
         for cp in self.geom_model.collisionPairs:
-            if self._geom_chains[cp.first] <= key and self._geom_chains[cp.second] <= key:
+            if (
+                self._geom_required_chains[cp.first] <= key
+                and self._geom_required_chains[cp.second] <= key
+            ):
                 sub_gm.addCollisionPair(cp)
         sub_gd = pin.GeometryData(sub_gm)
-        active_joints, lever_radius = self._compute_pair_metadata(sub_gm)
+        active_joints, lever_radius = self._compute_pair_metadata(sub_gm, present_joints=key)
         view = _CollisionView(sub_gm, sub_gd, active_joints, lever_radius)
         if len(self._view_cache) >= 64:
             self._view_cache.clear()
@@ -261,6 +313,19 @@ class SelfCollisionPusher:
         """Number of collision pairs whose both links have complete ancestor chains in present_joints."""
         view = self._resolve_view(frozenset(present_joints), adaptive_subset=True)
         return len(view.geom_model.collisionPairs)
+
+    def resolve_active_view_key(
+        self,
+        pose: dict[str, float],
+        *,
+        adaptive_subset: bool = True,
+    ) -> frozenset[str]:
+        """Return the exact active-pair joint set selected for `pose`."""
+        if not self.geom_model.collisionPairs:
+            return frozenset()
+        if not adaptive_subset:
+            return frozenset(self.active_pair_joints)
+        return self._present_joints(pose) & self.active_pair_joints
 
     def _dict_to_q(
         self,
@@ -740,16 +805,23 @@ class SelfCollisionPusher:
         if not groups:
             return candidate
         out = dict(candidate)
-        for group_name in groups:
+        for group_name, spec in groups.items():
+            group_joints = spec[0]
+            if not all(
+                j in out and j in prev_valid and j in box_limits and j in inf_step
+                and math.isfinite(out[j]) and math.isfinite(prev_valid[j])
+                for j in group_joints
+            ):
+                continue
             try:
                 workspace.validate(out, groups=[group_name])
             except ValueError:
                 try:
                     proj = workspace.project_step(box_limits, prev_valid, out, inf_step, groups=[group_name])
-                    for jname in groups[group_name][0]:
+                    for jname in group_joints:
                         out[jname] = proj[jname]
                 except ValueError:
-                    for jname in groups[group_name][0]:
+                    for jname in group_joints:
                         out[jname] = prev_valid[jname]
         return out
 
@@ -785,12 +857,14 @@ class SelfCollisionPusher:
         # Fast path: scan raw sequence first; if already >= l2_margin everywhere, return untouched.
         q_buf = self._dict_to_q(base, view=view)
         q_cols = [self.joint_to_q.get(name, -1) for name in joint_names]
+        raw_dists = np.empty(n_pts, dtype=np.float64)
         min_raw = math.inf
         for i in range(n_pts):
             for j, q_idx in enumerate(q_cols):
                 if q_idx >= 0:
                     q_buf[q_idx] = float(positions[i, j])
             d = self.min_distance_for_q(q_buf, view=view)
+            raw_dists[i] = d
             if d < min_raw:
                 min_raw = d
         if min_raw >= l2_margin_m:
@@ -803,6 +877,11 @@ class SelfCollisionPusher:
         all_ok = True
         worst_d = math.inf
         for i in range(n_pts):
+            if warm_delta is None and raw_dists[i] >= l2_margin_m:
+                d_i = float(raw_dists[i])
+                if d_i < worst_d:
+                    worst_d = d_i
+                continue
             pose_i = dict(base)
             for j, name in enumerate(joint_names):
                 pose_i[name] = float(positions[i, j])
@@ -827,30 +906,85 @@ class SelfCollisionPusher:
             all_ok = all_ok and ok_i
             worst_d = min(worst_d, d_i)
 
-        # Pass 2: zero-phase low-pass smooth the correction sequence deltas, then refine any frame
-        # where smoothing eroded clearance below l2_margin_m.
+        # Pass 2: zero-overshoot Gaussian smoothing of correction deltas with iterative smooth
+        # residual lifting, eliminating C0 envelope kinks and unsmoothed per-frame polish steps.
         if smooth_cutoff_hz > 0.0 and n_pts >= 6:
             nyq = 0.5 / frame_time
-            wn = smooth_cutoff_hz / nyq
-            if 0.0 < wn < 0.9:
-                sos = butter(2, wn, btype='low', output='sos')
-                padlen = min(3 * (2 * sos.shape[0] + 1), n_pts - 1)
-                smooth_deltas = sosfiltfilt(sos, deltas, axis=0, padtype='odd', padlen=padlen)
-                # Max-magnitude envelope per sign so smoothing never removes required clearance
-                same_sign = (deltas * smooth_deltas) > 0.0
-                envelope_deltas = np.where(
-                    same_sign & (np.abs(deltas) > np.abs(smooth_deltas)),
-                    deltas,
-                    smooth_deltas,
-                )
+            if 0.0 < smooth_cutoff_hz < 0.9 * nyq:
+                base_sigma = (0.132505 / float(smooth_cutoff_hz)) / float(frame_time)
                 lo_vec = np.array([limits[n][0] if n in limits else -math.inf for n in joint_names])
                 hi_vec = np.array([limits[n][1] if n in limits else math.inf for n in joint_names])
-                pushed = np.clip(positions + envelope_deltas, lo_vec[None, :], hi_vec[None, :])
+                total_deltas = deltas.copy()
+                sigma_cur = max(0.25, base_sigma)
+                l1_safe_floor = float(l1_margin_m) + 0.001
 
-                # Final polish on any frame that still sits under l2_margin_m
+                for refine_iter in range(3):
+                    smooth_deltas = gaussian_filter1d(
+                        total_deltas, sigma=sigma_cur, axis=0, mode='nearest',
+                    )
+                    pushed = np.clip(positions + smooth_deltas, lo_vec[None, :], hi_vec[None, :])
+                    q_buf = self._dict_to_q(base, view=view)
+                    post_dists = np.empty(n_pts, dtype=np.float64)
+                    for i in range(n_pts):
+                        for j, q_idx in enumerate(q_cols):
+                            if q_idx >= 0:
+                                q_buf[q_idx] = float(pushed[i, j])
+                        post_dists[i] = self.min_distance_for_q(q_buf, view=view)
+                    worst_d = float(np.min(post_dists))
+                    need_thresh = float(l2_margin_m) if refine_iter == 0 else l1_safe_floor
+                    if worst_d >= need_thresh:
+                        all_ok = True
+                        break
+                    # Lift under-cleared frames with warm-started residual, then re-smooth cleanly
+                    lift_target = float(l2_margin_m) + 0.002
+                    residual = np.zeros_like(total_deltas)
+                    warm_res: dict[str, float] | None = None
+                    any_lifted = False
+                    for i in range(n_pts):
+                        if post_dists[i] >= need_thresh:
+                            warm_res = None
+                            continue
+                        pose_i = dict(base)
+                        for j, name in enumerate(joint_names):
+                            pose_i[name] = float(pushed[i, j])
+                        res_pose, _, _ = self.push_pose(
+                            pose_i,
+                            joint_names,
+                            limits,
+                            workspace=workspace,
+                            margin_m=lift_target,
+                            min_accept_margin_m=l1_margin_m,
+                            warm_delta=warm_res,
+                            adaptive_subset=adaptive_subset,
+                        )
+                        row_res = {}
+                        for j, name in enumerate(joint_names):
+                            dv = res_pose[name] - float(pushed[i, j])
+                            residual[i, j] = dv
+                            if abs(dv) > 1e-6:
+                                row_res[name] = dv
+                                any_lifted = True
+                        warm_res = row_res if row_res else None
+                    if not any_lifted:
+                        break
+                    total_deltas = smooth_deltas + residual
+                    sigma_cur = max(0.35, sigma_cur * 0.65)
+
+                # Hard safety floor fallback ONLY for extreme frames still below l1_margin_m
                 all_ok = True
                 worst_d = math.inf
+                q_buf = self._dict_to_q(base, view=view)
+                warm_fb: dict[str, float] | None = None
                 for i in range(n_pts):
+                    for j, q_idx in enumerate(q_cols):
+                        if q_idx >= 0:
+                            q_buf[q_idx] = float(pushed[i, j])
+                    d_pre = self.min_distance_for_q(q_buf, view=view)
+                    if d_pre >= l1_margin_m:
+                        warm_fb = None
+                        if d_pre < worst_d:
+                            worst_d = d_pre
+                        continue
                     pose_i = dict(base)
                     for j, name in enumerate(joint_names):
                         pose_i[name] = float(pushed[i, j])
@@ -861,14 +995,296 @@ class SelfCollisionPusher:
                         workspace=workspace,
                         margin_m=l2_margin_m,
                         min_accept_margin_m=l1_margin_m,
+                        warm_delta=warm_fb,
                         adaptive_subset=adaptive_subset,
                     )
+                    row_fb = {}
                     for j, name in enumerate(joint_names):
+                        dv = res_pose[name] - float(pushed[i, j])
                         pushed[i, j] = res_pose[name]
+                        if abs(dv) > 1e-6:
+                            row_fb[name] = dv
+                    warm_fb = row_fb if row_fb else None
                     all_ok = all_ok and ok_i
                     worst_d = min(worst_d, d_i)
 
         return pushed, all_ok, worst_d
+
+    @staticmethod
+    def _segment_bezier_controls(
+        p0: np.ndarray,
+        v0: np.ndarray,
+        a0: np.ndarray | None,
+        p1: np.ndarray,
+        v1: np.ndarray,
+        a1: np.ndarray | None,
+        dt: float,
+        *,
+        linear: bool,
+    ) -> np.ndarray:
+        """Exact Bernstein/Bezier control polygon for a linear, cubic Hermite, or quintic segment."""
+        if linear:
+            return np.stack((p0, p1), axis=0)
+        if a0 is not None and a1 is not None:
+            dt2 = dt * dt
+            return np.stack(
+                (
+                    p0,
+                    p0 + 0.2 * dt * v0,
+                    p0 + 0.4 * dt * v0 + 0.05 * dt2 * a0,
+                    p1 - 0.4 * dt * v1 + 0.05 * dt2 * a1,
+                    p1 - 0.2 * dt * v1,
+                    p1,
+                ),
+                axis=0,
+            )
+        third_dt = dt / 3.0
+        return np.stack(
+            (
+                p0,
+                p0 + third_dt * v0,
+                p1 - third_dt * v1,
+                p1,
+            ),
+            axis=0,
+        )
+
+    @staticmethod
+    def _split_bezier_midpoint(ctrl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Exact de Casteljau subdivision of a Bezier curve at u = 0.5."""
+        deg = ctrl.shape[0] - 1
+        left = np.empty_like(ctrl)
+        right = np.empty_like(ctrl)
+        work = ctrl
+        left[0] = work[0]
+        right[deg] = work[-1]
+        for r in range(1, deg + 1):
+            work = 0.5 * (work[:-1] + work[1:])
+            left[r] = work[0]
+            right[deg - r] = work[-1]
+        return left, right
+
+    def _pair_distances_for_q(self, q: np.ndarray, *, view: _CollisionView) -> np.ndarray:
+        n_pairs = len(view.geom_model.collisionPairs)
+        if n_pairs == 0:
+            return np.empty(0, dtype=np.float64)
+        pin.computeDistances(self.model, self.data, view.geom_model, view.geom_data, q)
+        dists = np.fromiter(
+            (r.min_distance for r in view.geom_data.distanceResults),
+            dtype=np.float64,
+            count=n_pairs,
+        )
+        if not np.isfinite(dists).all():
+            raise ValueError('自碰撞距离计算返回非有限值')
+        return dists
+
+    def _resolve_moving_view(
+        self,
+        view: _CollisionView,
+        moving_joints: frozenset[str],
+    ) -> tuple[_CollisionView, list[int]]:
+        """Split `view` into pairs affected by `moving_joints` and indices of static pairs."""
+        key = (id(view), moving_joints)
+        cached = self._moving_view_cache.get(key)
+        if cached is not None:
+            return cached
+        static_indices: list[int] = []
+        moving_pairs: list[pin.CollisionPair] = []
+        for idx, cp in enumerate(view.geom_model.collisionPairs):
+            c1 = self._geom_chains[cp.first]
+            c2 = self._geom_chains[cp.second]
+            # Symmetric difference: common ancestors move both links rigidly together (zero relative motion).
+            if (c1 ^ c2) & moving_joints:
+                moving_pairs.append(cp)
+            else:
+                static_indices.append(idx)
+        if not static_indices:
+            res = (view, [])
+        else:
+            sub_gm = pin.GeometryModel()
+            for go in view.geom_model.geometryObjects:
+                sub_gm.addGeometryObject(go.copy())
+            for cp in moving_pairs:
+                sub_gm.addCollisionPair(cp)
+            sub_gd = pin.GeometryData(sub_gm)
+            sub_view = _CollisionView(sub_gm, sub_gd, view.active_pair_joints, view.joint_lever_radius)
+            res = (sub_view, static_indices)
+        if len(self._moving_view_cache) >= 64:
+            self._moving_view_cache.clear()
+        self._moving_view_cache[key] = res
+        return res
+
+    def _pair_lever_matrix(
+        self,
+        joint_names: list[str],
+        view: _CollisionView,
+    ) -> tuple[np.ndarray, bool]:
+        """Exact per-pair, per-joint Lipschitz lever-arm matrix (shape: n_pairs x n_joints).
+
+        Common ancestors of both bodies in a pair apply an identical rigid transform and contribute 0.0.
+        """
+        n_pairs = len(view.geom_model.collisionPairs)
+        n_j = len(joint_names)
+        mat = np.zeros((n_pairs, n_j), dtype=np.float64)
+        for k, cp in enumerate(view.geom_model.collisionPairs):
+            c1 = self._geom_lever_contrib[cp.first]
+            c2 = self._geom_lever_contrib[cp.second]
+            for j, name in enumerate(joint_names):
+                in1 = name in c1
+                in2 = name in c2
+                if in1 == in2:
+                    continue
+                r = c1[name] if in1 else c2[name]
+                if not math.isfinite(r) or r < 0.0:
+                    return mat, False
+                mat[k, j] = float(r)
+        return mat, True
+
+    def _eval_vec_pair_distances(
+        self,
+        vec: np.ndarray,
+        q_buf: np.ndarray,
+        q_cols: list[int],
+        view: _CollisionView,
+    ) -> np.ndarray:
+        for j, q_idx in enumerate(q_cols):
+            if q_idx >= 0:
+                q_buf[q_idx] = float(vec[j])
+        return self._pair_distances_for_q(q_buf, view=view)
+
+    def _verify_segment_with_view(
+        self,
+        p0: np.ndarray,
+        v0: np.ndarray,
+        a0: np.ndarray | None,
+        p1: np.ndarray,
+        v1: np.ndarray,
+        a1: np.ndarray | None,
+        dt: float,
+        *,
+        linear: bool,
+        view: _CollisionView,
+        q_buf: np.ndarray,
+        q_cols: list[int],
+        pair_lever: np.ndarray,
+        lipschitz_ok: bool,
+        allow_escape_recovery: bool = False,
+        min_margin_m: float = DEFAULT_L1_MARGIN_M,
+        sample_hz: float = 200.0,
+        pair_d_start_known: np.ndarray | None = None,
+        pair_d_end_known: np.ndarray | None = None,
+    ) -> tuple[bool, float, np.ndarray]:
+        """Verify one segment with exact per-pair Lipschitz-certified Bezier subdivision.
+
+        Returns `(ok, worst_d, pair_d_end)`. Falls back to dense `sample_hz` stepping when any active
+        joint has an unbounded lever arm.
+        """
+        margin_thresh = min_margin_m - 3e-4
+        n_steps = max(2, int(math.ceil(dt * sample_hz)))
+        if len(view.geom_model.collisionPairs) == 0:
+            return True, math.inf, np.empty(0, dtype=np.float64)
+
+        if not lipschitz_ok:
+            use_quintic = (not linear) and (a0 is not None and a1 is not None)
+            if use_quintic:
+                dp = p1 - p0
+                V0, V1 = v0 * dt, v1 * dt
+                A0, A1 = 0.5 * a0 * dt * dt, 0.5 * a1 * dt * dt
+                c1, c2 = V0, A0
+                c3 = 10.0 * dp - 6.0 * V0 - 4.0 * V1 - 3.0 * A0 + A1
+                c4 = -15.0 * dp + 8.0 * V0 + 7.0 * V1 + 3.0 * A0 - 2.0 * A1
+                c5 = 6.0 * dp - 3.0 * (V0 + V1) - (A0 - A1)
+            elif not linear:
+                ca = 2.0 * p0 - 2.0 * p1 + dt * (v0 + v1)
+                cb = -3.0 * p0 + 3.0 * p1 - dt * (2.0 * v0 + v1)
+                cc = dt * v0
+            path_floor = margin_thresh
+            in_recovery = False
+            worst_d = math.inf
+            last_pair_d = np.empty(0, dtype=np.float64)
+            last_d = math.inf
+            for s_idx in range(0, n_steps + 1):
+                if s_idx == 0 and pair_d_start_known is not None:
+                    pair_d = pair_d_start_known
+                elif s_idx == n_steps and pair_d_end_known is not None:
+                    pair_d = pair_d_end_known
+                else:
+                    u = s_idx / n_steps
+                    if linear:
+                        vec = p0 + u * (p1 - p0)
+                    elif use_quintic:
+                        vec = p0 + (c1 + (c2 + (c3 + (c4 + c5 * u) * u) * u) * u) * u
+                    else:
+                        vec = ((ca * u + cb) * u + cc) * u + p0
+                    pair_d = self._eval_vec_pair_distances(vec, q_buf, q_cols, view)
+                d = float(np.min(pair_d))
+                last_pair_d = pair_d
+                last_d = d
+                if s_idx == 0 and allow_escape_recovery and d < margin_thresh:
+                    in_recovery = True
+                    path_floor = _escape_recovery_floor(d)
+                if d < worst_d:
+                    worst_d = d
+                if d < path_floor:
+                    return False, worst_d, last_pair_d
+            if in_recovery and last_d < margin_thresh:
+                return False, last_d, last_pair_d
+            return True, worst_d, last_pair_d
+
+        pair_d0 = (
+            pair_d_start_known
+            if pair_d_start_known is not None
+            else self._eval_vec_pair_distances(p0, q_buf, q_cols, view)
+        )
+        d0 = float(np.min(pair_d0))
+        in_recovery = allow_escape_recovery and d0 < margin_thresh
+        path_floor = _escape_recovery_floor(d0) if in_recovery else margin_thresh
+        if d0 < path_floor:
+            return False, d0, pair_d0
+
+        pair_d1 = (
+            pair_d_end_known
+            if pair_d_end_known is not None
+            else self._eval_vec_pair_distances(p1, q_buf, q_cols, view)
+        )
+        d1 = float(np.min(pair_d1))
+        worst_d = d0 if d0 < d1 else d1
+        if d1 < path_floor:
+            return False, worst_d, pair_d1
+        if in_recovery and d1 < margin_thresh:
+            return False, d1, pair_d1
+
+        ctrl0 = self._segment_bezier_controls(p0, v0, a0, p1, v1, a1, dt, linear=linear)
+        min_du = 1.0 / float(n_steps)
+        tight_prune_floor = margin_thresh + 0.0045
+        stack: list[tuple[np.ndarray, np.ndarray, float, np.ndarray, float, float]] = [
+            (ctrl0, pair_d0, d0, pair_d1, d1, 1.0)
+        ]
+        while stack:
+            ctrl, pda, da, pdb, db, du = stack.pop()
+            span_a = np.max(np.abs(ctrl - ctrl[0]), axis=0)
+            span_b = np.max(np.abs(ctrl - ctrl[-1]), axis=0)
+            lb_a = pda - (pair_lever @ span_a)
+            lb_b = pdb - (pair_lever @ span_b)
+            d_lb = float(np.min(np.maximum(lb_a, lb_b)))
+            min_end = da if da < db else db
+            if d_lb >= path_floor and (d_lb >= min_end - 0.004 or d_lb >= tight_prune_floor):
+                if d_lb < worst_d:
+                    worst_d = d_lb
+                continue
+            if du <= min_du:
+                continue
+            left, right = self._split_bezier_midpoint(ctrl)
+            pair_d_mid = self._eval_vec_pair_distances(left[-1], q_buf, q_cols, view)
+            d_mid = float(np.min(pair_d_mid))
+            if d_mid < worst_d:
+                worst_d = d_mid
+            if d_mid < path_floor:
+                return False, worst_d, pair_d1
+            half_du = 0.5 * du
+            stack.append((right, pair_d_mid, d_mid, pdb, db, half_du))
+            stack.append((left, pda, da, pair_d_mid, d_mid, half_du))
+        return True, worst_d, pair_d1
 
     def verify_segment_clearance(
         self,
@@ -885,10 +1301,11 @@ class SelfCollisionPusher:
         base_pose: dict[str, float] | None = None,
         require_full_state: bool = False,
         adaptive_subset: bool = False,
+        allow_escape_recovery: bool = False,
         min_margin_m: float = DEFAULT_L1_MARGIN_M,
         sample_hz: float = 200.0,
     ) -> tuple[bool, float]:
-        """Densely verify a single linear, cubic Hermite, or quintic segment at sample_hz."""
+        """Verify a single linear, cubic Hermite, or quintic segment using Lipschitz-certified pruning."""
         if dt <= 0.0 or not self.geom_model.collisionPairs:
             return True, math.inf
         full_seed = dict(base_pose or {})
@@ -902,38 +1319,167 @@ class SelfCollisionPusher:
             return True, math.inf
         q_buf = self._dict_to_q(full_seed, require_full_state=require_full_state, view=view)
         q_cols = [self.joint_to_q.get(name, -1) for name in joint_names]
-        n_steps = max(2, int(math.ceil(dt * sample_hz)))
-        use_quintic = (not linear) and (a0 is not None and a1 is not None)
-        if use_quintic:
-            dp = p1 - p0
-            V0, V1 = v0 * dt, v1 * dt
-            A0, A1 = 0.5 * a0 * dt * dt, 0.5 * a1 * dt * dt
-            c1, c2 = V0, A0
-            c3 = 10.0 * dp - 6.0 * V0 - 4.0 * V1 - 3.0 * A0 + A1
-            c4 = -15.0 * dp + 8.0 * V0 + 7.0 * V1 + 3.0 * A0 - 2.0 * A1
-            c5 = 6.0 * dp - 3.0 * (V0 + V1) - (A0 - A1)
-        elif not linear:
-            ca = 2.0 * p0 - 2.0 * p1 + dt * (v0 + v1)
-            cb = -3.0 * p0 + 3.0 * p1 - dt * (2.0 * v0 + v1)
-            cc = dt * v0
-        worst_d = math.inf
-        for s_idx in range(0, n_steps + 1):
-            u = s_idx / n_steps
-            if linear:
-                vec = p0 + u * (p1 - p0)
-            elif use_quintic:
-                vec = p0 + (c1 + (c2 + (c3 + (c4 + c5 * u) * u) * u) * u) * u
-            else:
-                vec = ((ca * u + cb) * u + cc) * u + p0
-            for j, q_idx in enumerate(q_cols):
-                if q_idx >= 0:
-                    q_buf[q_idx] = float(vec[j])
-            d = self.min_distance_for_q(q_buf, view=view)
-            if d < worst_d:
-                worst_d = d
-            if worst_d < min_margin_m - 3e-4:
-                return False, worst_d
-        return True, worst_d
+        pair_lever, lipschitz_ok = self._pair_lever_matrix(joint_names, view)
+        ok, worst_d, _ = self._verify_segment_with_view(
+            p0, v0, a0, p1, v1, a1, dt,
+            linear=linear,
+            view=view,
+            q_buf=q_buf,
+            q_cols=q_cols,
+            pair_lever=pair_lever,
+            lipschitz_ok=lipschitz_ok,
+            allow_escape_recovery=allow_escape_recovery,
+            min_margin_m=min_margin_m,
+            sample_hz=sample_hz,
+        )
+        return ok, worst_d
+
+    def verify_trajectory_clearance_detailed(
+        self,
+        start_pos: np.ndarray,
+        start_vel: np.ndarray,
+        positions: np.ndarray,
+        velocities: np.ndarray,
+        accelerations: np.ndarray | None,
+        times_s: np.ndarray,
+        joint_names: list[str],
+        *,
+        linear: bool = False,
+        base_pose: dict[str, float] | None = None,
+        require_full_state: bool = False,
+        adaptive_subset: bool = False,
+        min_margin_m: float = DEFAULT_L1_MARGIN_M,
+        sample_hz: float = 200.0,
+    ) -> tuple[bool, float, int, float, frozenset[str], dict[str, float]]:
+        """Verify full-body trajectory and also return interior_worst_d + view metadata for cache bounds."""
+        if not self.geom_model.collisionPairs:
+            return True, math.inf, -1, math.inf, frozenset(), {}
+        pose_for_view = dict(base_pose or {})
+        for j, name in enumerate(joint_names):
+            pose_for_view[name] = float(start_pos[j])
+        present = self._present_joints(pose_for_view)
+        view = self._resolve_view(present, adaptive_subset=adaptive_subset)
+        view_key = (present & self.active_pair_joints) if adaptive_subset else frozenset(self.active_pair_joints)
+        lever_radius = dict(view.joint_lever_radius)
+
+        n_pts = positions.shape[0]
+        if n_pts == 0 or not view.geom_model.collisionPairs:
+            return True, math.inf, -1, math.inf, view_key, lever_radius
+        q_buf = self._dict_to_q(pose_for_view, require_full_state=require_full_state, view=view)
+        q_cols = [self.joint_to_q.get(name, -1) for name in joint_names]
+        has_accel = (not linear) and (accelerations is not None)
+
+        # Identify actually moving joints so completely static collision pairs are checked once at start_pos.
+        moving_mask = (
+            np.any(positions != start_pos[None, :], axis=0)
+            | (start_vel != 0.0)
+            | np.any(velocities != 0.0, axis=0)
+        )
+        if has_accel and accelerations is not None:
+            moving_mask = moving_mask | np.any(accelerations != 0.0, axis=0)
+        moving_joints = frozenset(name for j, name in enumerate(joint_names) if bool(moving_mask[j]))
+        moving_view, static_indices = self._resolve_moving_view(view, moving_joints)
+
+        margin_thresh = min_margin_m - 3e-4
+        static_min_d = math.inf
+        if static_indices:
+            full_start_d = self._eval_vec_pair_distances(start_pos, q_buf, q_cols, view)
+            static_min_d = float(np.min(full_start_d[static_indices]))
+            if static_min_d < margin_thresh:
+                return False, static_min_d, 0, static_min_d, view_key, lever_radius
+
+        pair_lever, lipschitz_ok = self._pair_lever_matrix(joint_names, moving_view)
+
+        zero_a = np.zeros_like(start_pos)
+        worst_d = static_min_d
+        worst_seg = 0 if math.isfinite(static_min_d) else -1
+        interior_worst_d = static_min_d
+        pair_d_prev_end: np.ndarray | None = None
+
+        # Segment 0: measured start -> P[0] (when times_s[0] > 0); allow non-worsening escape recovery
+        # if live pose already drifted inside the 1cm cushion (e.g. gravity droop while disabled).
+        if float(times_s[0]) > 0.0:
+            ok0, d0, pair_d_p0 = self._verify_segment_with_view(
+                start_pos, start_vel, zero_a if has_accel else None,
+                positions[0], velocities[0], accelerations[0] if has_accel else None,
+                float(times_s[0]),
+                linear=linear, view=moving_view, q_buf=q_buf, q_cols=q_cols,
+                pair_lever=pair_lever, lipschitz_ok=lipschitz_ok,
+                allow_escape_recovery=True,
+                min_margin_m=min_margin_m, sample_hz=sample_hz,
+            )
+            if d0 < worst_d:
+                worst_d, worst_seg = d0, 0
+            if not ok0:
+                return False, worst_d, 0, interior_worst_d, view_key, lever_radius
+            pair_d_prev_end = pair_d_p0
+            # Conservatively also verify cubic on segment 0 when quintic (matches JTC fallback guard)
+            if has_accel:
+                ok0_c, d0_c, _ = self._verify_segment_with_view(
+                    start_pos, start_vel, None,
+                    positions[0], velocities[0], None,
+                    float(times_s[0]),
+                    linear=False, view=moving_view, q_buf=q_buf, q_cols=q_cols,
+                    pair_lever=pair_lever, lipschitz_ok=lipschitz_ok,
+                    allow_escape_recovery=True,
+                    min_margin_m=min_margin_m, sample_hz=sample_hz,
+                    pair_d_end_known=pair_d_p0,
+                )
+                if d0_c < worst_d:
+                    worst_d, worst_seg = d0_c, 0
+                if not ok0_c:
+                    return False, worst_d, 0, interior_worst_d, view_key, lever_radius
+
+        if len(moving_view.geom_model.collisionPairs) == 0:
+            return True, worst_d, worst_seg, interior_worst_d, view_key, lever_radius
+
+        anchor_vec: np.ndarray | None = positions[0] if pair_d_prev_end is not None else None
+        anchor_pair_d: np.ndarray | None = pair_d_prev_end
+        anchor_d: float = float(np.min(anchor_pair_d)) if anchor_pair_d is not None else -math.inf
+        anchor_floor = margin_thresh + 0.0045
+
+        for seg in range(n_pts - 1):
+            dt = float(times_s[seg + 1] - times_s[seg])
+            if dt <= 0.0:
+                continue
+            p_a = positions[seg]
+            v_a = velocities[seg]
+            a_a = accelerations[seg] if has_accel else None
+            p_b = positions[seg + 1]
+            v_b = velocities[seg + 1]
+            a_b = accelerations[seg + 1] if has_accel else None
+
+            if lipschitz_ok and anchor_vec is not None and anchor_pair_d is not None:
+                ctrl = self._segment_bezier_controls(p_a, v_a, a_a, p_b, v_b, a_b, dt, linear=linear)
+                span_anchor = np.max(np.abs(ctrl - anchor_vec), axis=0)
+                d_lb = float(np.min(anchor_pair_d - (pair_lever @ span_anchor)))
+                if d_lb >= max(anchor_floor, 0.5 * anchor_d):
+                    if d_lb < interior_worst_d:
+                        interior_worst_d = d_lb
+                    if d_lb < worst_d:
+                        worst_d, worst_seg = d_lb, seg + 1
+                    pair_d_prev_end = None
+                    continue
+
+            ok_s, d_s, pair_d_end = self._verify_segment_with_view(
+                p_a, v_a, a_a, p_b, v_b, a_b, dt,
+                linear=linear, view=moving_view, q_buf=q_buf, q_cols=q_cols,
+                pair_lever=pair_lever, lipschitz_ok=lipschitz_ok,
+                min_margin_m=min_margin_m, sample_hz=sample_hz,
+                pair_d_start_known=pair_d_prev_end,
+            )
+            if d_s < interior_worst_d:
+                interior_worst_d = d_s
+            if d_s < worst_d:
+                worst_d, worst_seg = d_s, seg + 1
+            if not ok_s:
+                return False, worst_d, seg + 1, interior_worst_d, view_key, lever_radius
+            pair_d_prev_end = pair_d_end
+            anchor_vec = p_b
+            anchor_pair_d = pair_d_end
+            anchor_d = float(np.min(pair_d_end))
+
+        return True, worst_d, worst_seg, interior_worst_d, view_key, lever_radius
 
     def verify_trajectory_clearance(
         self,
@@ -953,61 +1499,22 @@ class SelfCollisionPusher:
         sample_hz: float = 200.0,
     ) -> tuple[bool, float, int]:
         """Densely verify full-body trajectory including segment 0 (align from start_pos -> P[0])."""
-        n_pts = positions.shape[0]
-        if n_pts == 0 or not self.geom_model.collisionPairs:
-            return True, math.inf, -1
-        has_accel = (not linear) and (accelerations is not None)
-        zero_a = np.zeros_like(start_pos)
-        worst_d = math.inf
-        worst_seg = -1
-
-        # Segment 0: measured start -> P[0] (when times_s[0] > 0)
-        if float(times_s[0]) > 0.0:
-            ok0, d0 = self.verify_segment_clearance(
-                start_pos, start_vel, zero_a if has_accel else None,
-                positions[0], velocities[0], accelerations[0] if has_accel else None,
-                float(times_s[0]), joint_names, linear=linear,
-                base_pose=base_pose, require_full_state=require_full_state,
-                adaptive_subset=adaptive_subset,
-                min_margin_m=min_margin_m, sample_hz=sample_hz,
-            )
-            if d0 < worst_d:
-                worst_d, worst_seg = d0, 0
-            if not ok0:
-                return False, worst_d, 0
-            # Conservatively also verify cubic on segment 0 when quintic (matches JTC fallback guard)
-            if has_accel:
-                ok0_c, d0_c = self.verify_segment_clearance(
-                    start_pos, start_vel, None,
-                    positions[0], velocities[0], None,
-                    float(times_s[0]), joint_names, linear=False,
-                    base_pose=base_pose, require_full_state=require_full_state,
-                    adaptive_subset=adaptive_subset,
-                    min_margin_m=min_margin_m, sample_hz=sample_hz,
-                )
-                if d0_c < worst_d:
-                    worst_d, worst_seg = d0_c, 0
-                if not ok0_c:
-                    return False, worst_d, 0
-
-        for seg in range(n_pts - 1):
-            dt = float(times_s[seg + 1] - times_s[seg])
-            if dt <= 0.0:
-                continue
-            ok_s, d_s = self.verify_segment_clearance(
-                positions[seg], velocities[seg], accelerations[seg] if has_accel else None,
-                positions[seg + 1], velocities[seg + 1], accelerations[seg + 1] if has_accel else None,
-                dt, joint_names, linear=linear,
-                base_pose=base_pose, require_full_state=require_full_state,
-                adaptive_subset=adaptive_subset,
-                min_margin_m=min_margin_m, sample_hz=sample_hz,
-            )
-            if d_s < worst_d:
-                worst_d, worst_seg = d_s, seg + 1
-            if not ok_s:
-                return False, worst_d, seg + 1
-
-        return True, worst_d, worst_seg
+        ok, worst_d, worst_seg, _, _, _ = self.verify_trajectory_clearance_detailed(
+            start_pos,
+            start_vel,
+            positions,
+            velocities,
+            accelerations,
+            times_s,
+            joint_names,
+            linear=linear,
+            base_pose=base_pose,
+            require_full_state=require_full_state,
+            adaptive_subset=adaptive_subset,
+            min_margin_m=min_margin_m,
+            sample_hz=sample_hz,
+        )
+        return ok, worst_d, worst_seg
 
     def verify_quintic_clearance(
         self,
@@ -1022,45 +1529,101 @@ class SelfCollisionPusher:
         min_margin_m: float = DEFAULT_L1_MARGIN_M,
         sample_hz: float = 200.0,
     ) -> tuple[bool, float, int]:
-        """Densely sample a C2 quintic trajectory (plus align segment if base_pose provided) at sample_hz."""
+        """Verify a C2 quintic trajectory (plus align segment if base_pose provided) with Lipschitz pruning."""
         n_pts = positions.shape[0]
         if n_pts == 0 or not self.geom_model.collisionPairs:
             return True, math.inf, -1
 
         base = dict(base_pose or {})
-        worst_d = math.inf
-        worst_seg = -1
+        pose_for_view = dict(base)
+        for j, name in enumerate(joint_names):
+            pose_for_view.setdefault(name, float(positions[0, j]))
+        view = self._resolve_view(
+            self._present_joints(pose_for_view) if adaptive_subset else None,
+            adaptive_subset=adaptive_subset,
+        )
+        if not view.geom_model.collisionPairs:
+            return True, math.inf, -1
+        q_buf = self._dict_to_q(pose_for_view, view=view)
+        q_cols = [self.joint_to_q.get(name, -1) for name in joint_names]
+        moving_view, static_indices = self._resolve_moving_view(view, frozenset(joint_names))
+
+        margin_thresh = min_margin_m - 3e-4
+        static_min_d = math.inf
+        if static_indices:
+            p_ref = (
+                np.array([float(base.get(n, positions[0, j])) for j, n in enumerate(joint_names)], dtype=np.float64)
+                if base else positions[0]
+            )
+            full_start_d = self._eval_vec_pair_distances(p_ref, q_buf, q_cols, view)
+            static_min_d = float(np.min(full_start_d[static_indices]))
+            if static_min_d < margin_thresh:
+                return False, static_min_d, 0
+
+        pair_lever, lipschitz_ok = self._pair_lever_matrix(joint_names, moving_view)
+
+        worst_d = static_min_d
+        worst_seg = 0 if math.isfinite(static_min_d) else -1
+        pair_d_prev_end: np.ndarray | None = None
 
         # Verify align segment from base_pose -> positions[0] whenever base_pose has controlled joints & times_s[0] > 0
         if base and float(times_s[0]) > 0.0 and any(n in base for n in joint_names):
             p_start = np.array([float(base.get(n, positions[0, j])) for j, n in enumerate(joint_names)], dtype=np.float64)
             z = np.zeros(len(joint_names), dtype=np.float64)
-            ok0, d0 = self.verify_segment_clearance(
+            ok0, d0, pair_d_p0 = self._verify_segment_with_view(
                 p_start, z, z, positions[0], velocities[0], accelerations[0],
-                float(times_s[0]), joint_names, linear=False, base_pose=base,
-                adaptive_subset=adaptive_subset,
+                float(times_s[0]),
+                linear=False, view=moving_view, q_buf=q_buf, q_cols=q_cols,
+                pair_lever=pair_lever, lipschitz_ok=lipschitz_ok,
+                allow_escape_recovery=True,
                 min_margin_m=min_margin_m, sample_hz=sample_hz,
             )
             if d0 < worst_d:
                 worst_d, worst_seg = d0, 0
             if not ok0:
                 return False, worst_d, 0
+            pair_d_prev_end = pair_d_p0
+
+        if len(moving_view.geom_model.collisionPairs) == 0:
+            return True, worst_d, worst_seg
+
+        anchor_vec: np.ndarray | None = positions[0] if pair_d_prev_end is not None else None
+        anchor_pair_d: np.ndarray | None = pair_d_prev_end
+        anchor_d: float = float(np.min(anchor_pair_d)) if anchor_pair_d is not None else -math.inf
+        anchor_floor = margin_thresh + 0.0045
 
         for seg in range(n_pts - 1):
             dt = float(times_s[seg + 1] - times_s[seg])
             if dt <= 0.0:
                 continue
-            ok_s, d_s = self.verify_segment_clearance(
-                positions[seg], velocities[seg], accelerations[seg],
-                positions[seg + 1], velocities[seg + 1], accelerations[seg + 1],
-                dt, joint_names, linear=False, base_pose=base,
-                adaptive_subset=adaptive_subset,
+            p_a, v_a, a_a = positions[seg], velocities[seg], accelerations[seg]
+            p_b, v_b, a_b = positions[seg + 1], velocities[seg + 1], accelerations[seg + 1]
+
+            if lipschitz_ok and anchor_vec is not None and anchor_pair_d is not None:
+                ctrl = self._segment_bezier_controls(p_a, v_a, a_a, p_b, v_b, a_b, dt, linear=False)
+                span_anchor = np.max(np.abs(ctrl - anchor_vec), axis=0)
+                d_lb = float(np.min(anchor_pair_d - (pair_lever @ span_anchor)))
+                if d_lb >= max(anchor_floor, 0.5 * anchor_d):
+                    if d_lb < worst_d:
+                        worst_d, worst_seg = d_lb, seg + 1
+                    pair_d_prev_end = None
+                    continue
+
+            ok_s, d_s, pair_d_end = self._verify_segment_with_view(
+                p_a, v_a, a_a, p_b, v_b, a_b, dt,
+                linear=False, view=moving_view, q_buf=q_buf, q_cols=q_cols,
+                pair_lever=pair_lever, lipschitz_ok=lipschitz_ok,
                 min_margin_m=min_margin_m, sample_hz=sample_hz,
+                pair_d_start_known=pair_d_prev_end,
             )
             if d_s < worst_d:
                 worst_d, worst_seg = d_s, seg + 1
             if not ok_s:
                 return False, worst_d, seg + 1
+            pair_d_prev_end = pair_d_end
+            anchor_vec = p_b
+            anchor_pair_d = pair_d_end
+            anchor_d = float(np.min(pair_d_end))
 
         return True, worst_d, worst_seg
 
@@ -1382,6 +1945,7 @@ class FollowCollisionGuard:
         now_s: float | None = None,
         require_full_state: bool = False,
         adaptive_subset: bool = False,
+        recovery_joints: Iterable[str] | None = None,
         dry_run: bool = False,
     ) -> tuple[dict[str, float], bool, bool]:
         """Filter a continuous follow target through the 1cm+ elastic cushion.
@@ -1461,43 +2025,58 @@ class FollowCollisionGuard:
             self._profile_init_ep = new_ep
             self._profile_init_ev = new_ev
 
-        def _sweep_min(candidate: dict[str, float], threshold_m: float) -> float:
-            best = self.pusher.min_distance(
-                candidate, require_full_state=require_full_state, adaptive_subset=adaptive_subset
+        accept_thresh = self.l1_margin_m - 3e-4
+        d_meas = (
+            self.pusher.min_distance(
+                measured_pose, require_full_state=require_full_state, adaptive_subset=adaptive_subset
             )
-            if best < threshold_m:
-                return best
+            if measured_pose is not None else math.inf
+        )
+        in_recovery = d_meas < accept_thresh
+        recovery_floor = _escape_recovery_floor(d_meas) if in_recovery else accept_thresh
+
+        def _sweep_ok(candidate: dict[str, float], endpoint_thresh: float) -> bool:
+            if (
+                self.pusher.min_distance(
+                    candidate, require_full_state=require_full_state, adaptive_subset=adaptive_subset
+                )
+                < endpoint_thresh
+            ):
+                return False
             for ref in refs:
-                d_sw = self.pusher.min_linear_segment_distance(
-                    ref, candidate, samples=8,
-                    require_full_state=require_full_state,
-                    adaptive_subset=adaptive_subset,
-                    check_axis_corners=True,
-                )
-                if d_sw < best:
-                    best = d_sw
-                if best < threshold_m:
-                    return best
-                d_prof0 = self.pusher.min_profile_distance_certified(
-                    ref, None, candidate, velocity_limits,
-                    threshold_m=threshold_m, require_full_state=require_full_state,
-                    adaptive_subset=adaptive_subset,
-                )
-                if d_prof0 < best:
-                    best = d_prof0
-                if best < threshold_m:
-                    return best
+                seg_thresh = recovery_floor if (in_recovery and ref is measured_pose) else endpoint_thresh
+                if (
+                    self.pusher.min_linear_segment_distance(
+                        ref, candidate, samples=8,
+                        require_full_state=require_full_state,
+                        adaptive_subset=adaptive_subset,
+                        check_axis_corners=True,
+                    )
+                    < seg_thresh
+                ):
+                    return False
+                if (
+                    self.pusher.min_profile_distance_certified(
+                        ref, None, candidate, velocity_limits,
+                        threshold_m=seg_thresh, require_full_state=require_full_state,
+                        adaptive_subset=adaptive_subset,
+                    )
+                    < seg_thresh
+                ):
+                    return False
             if measured_pose is not None and measured_vel:
-                d_prof_v = self.pusher.min_profile_distance_certified(
-                    measured_pose, measured_vel, candidate, velocity_limits,
-                    threshold_m=threshold_m, require_full_state=require_full_state,
-                    adaptive_subset=adaptive_subset,
-                )
-                if d_prof_v < best:
-                    best = d_prof_v
-                if best < threshold_m:
-                    return best
+                vel_thresh = recovery_floor if in_recovery else endpoint_thresh
+                if (
+                    self.pusher.min_profile_distance_certified(
+                        measured_pose, measured_vel, candidate, velocity_limits,
+                        threshold_m=vel_thresh, require_full_state=require_full_state,
+                        adaptive_subset=adaptive_subset,
+                    )
+                    < vel_thresh
+                ):
+                    return False
             if inflight_window is not None:
+                win_thresh = recovery_floor if in_recovery else endpoint_thresh
                 t_lo_w, t_hi_w, t_nom_w = inflight_window
                 win_view = (
                     self.pusher._resolve_view(
@@ -1508,24 +2087,24 @@ class FollowCollisionGuard:
                 )
                 init_pad = self._compute_init_uncertainty_pad_m(t_lo_w, candidate, view=win_view)
                 if not math.isfinite(init_pad):
-                    return -math.inf
+                    return False
                 d_win = self._verify_inflight_window_certified(
                     min(t_lo_w, self._active_profile_dur),
                     min(t_hi_w, self._active_profile_dur),
                     t_nom_w, live_base, candidate, velocity_limits,
-                    threshold_m + init_pad, require_full_state,
+                    win_thresh + init_pad, require_full_state,
                     adaptive_subset=adaptive_subset, view=win_view,
                 ) - init_pad
-                if d_win < best:
-                    best = d_win
-            return best
+                if d_win < win_thresh:
+                    return False
+            return True
 
         req_d = self.pusher.min_distance(
             requested, require_full_state=require_full_state, adaptive_subset=adaptive_subset
         )
 
         if not self._active:
-            if req_d >= self.l2_margin_m and _sweep_min(requested, self.l2_margin_m) >= self.l2_margin_m:
+            if req_d >= self.l2_margin_m and _sweep_ok(requested, self.l2_margin_m):
                 safe_req = dict(requested)
                 if not dry_run:
                     _commit_profile(safe_req)
@@ -1537,7 +2116,7 @@ class FollowCollisionGuard:
         else:
             if (
                 req_d >= self.l2_margin_m + self.hysteresis_m
-                and _sweep_min(requested, self.l2_margin_m - 3e-4) >= self.l2_margin_m - 3e-4
+                and _sweep_ok(requested, self.l2_margin_m - 3e-4)
             ):
                 safe_req = dict(requested)
                 if not dry_run:
@@ -1547,7 +2126,6 @@ class FollowCollisionGuard:
                     self._last_delta = None
                 return dict(safe_req), False, False
 
-        accept_thresh = self.l1_margin_m - 3e-4
         pushed, ok, _ = self.pusher.push_pose(
             requested,
             movable_list,
@@ -1560,8 +2138,29 @@ class FollowCollisionGuard:
         )
         # Verify BOTH measured_pose -> pushed, last_safe -> pushed, and full reachable in-flight window!
         if ok and (refs or inflight_window is not None):
-            if _sweep_min(pushed, accept_thresh) < accept_thresh:
+            if not _sweep_ok(pushed, accept_thresh):
                 ok = False
+
+        # When live robot posture already drifted inside the 1cm buffer (e.g. gravity droop while
+        # disabled, or an uncommanded limb sagging), allow gentle whole-body push-out across
+        # recovery_joints so enable-hold / follow can pull back safely instead of deadlocking.
+        if not ok and in_recovery and recovery_joints is not None:
+            rec_list = list(recovery_joints)
+            if rec_list and set(rec_list) != set(movable_list):
+                pushed_rec, ok_rec, _ = self.pusher.push_pose(
+                    requested,
+                    rec_list,
+                    limits,
+                    workspace=workspace,
+                    margin_m=self.l2_margin_m,
+                    min_accept_margin_m=self.l1_margin_m,
+                    warm_delta=self._last_delta,
+                    adaptive_subset=adaptive_subset,
+                )
+                if ok_rec and (not (refs or inflight_window is not None) or _sweep_ok(pushed_rec, accept_thresh)):
+                    pushed = pushed_rec
+                    ok = True
+                    movable_list = rec_list
 
         if not ok:
             if self._last_safe is not None:
@@ -1572,6 +2171,7 @@ class FollowCollisionGuard:
                     for k, v in measured_pose.items():
                         if k not in movable_set:
                             hold_pose[k] = v
+                hold_seg_thresh = recovery_floor if in_recovery else accept_thresh
                 hold_ok = (
                     self.pusher.min_distance(
                         hold_pose, require_full_state=require_full_state, adaptive_subset=adaptive_subset
@@ -1585,17 +2185,17 @@ class FollowCollisionGuard:
                             require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset,
                             check_axis_corners=True,
-                        ) >= accept_thresh
+                        ) >= hold_seg_thresh
                         and self.pusher.min_profile_distance_certified(
                             measured_pose, measured_vel, hold_pose, velocity_limits,
-                            threshold_m=accept_thresh, require_full_state=require_full_state,
+                            threshold_m=hold_seg_thresh, require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset,
-                        ) >= accept_thresh
+                        ) >= hold_seg_thresh
                         and self.pusher.min_profile_distance_certified(
                             measured_pose, None, hold_pose, velocity_limits,
-                            threshold_m=accept_thresh, require_full_state=require_full_state,
+                            threshold_m=hold_seg_thresh, require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset,
-                        ) >= accept_thresh
+                        ) >= hold_seg_thresh
                     )
                 if hold_ok and inflight_window is not None:
                     t_lo_w, t_hi_w, t_nom_w = inflight_window
@@ -1615,9 +2215,9 @@ class FollowCollisionGuard:
                                 min(t_lo_w, self._active_profile_dur),
                                 min(t_hi_w, self._active_profile_dur),
                                 t_nom_w, live_base, hold_pose, velocity_limits,
-                                accept_thresh + init_pad, require_full_state,
+                                hold_seg_thresh + init_pad, require_full_state,
                                 adaptive_subset=adaptive_subset, view=hold_view,
-                            ) - init_pad >= accept_thresh
+                            ) - init_pad >= hold_seg_thresh
                         )
                 if hold_ok:
                     return hold_pose, True, True
@@ -1640,7 +2240,7 @@ class FollowCollisionGuard:
                     limited = SelfCollisionPusher._project_coupled(
                         limited, self._last_safe, box_limits, dict.fromkeys(limited, math.inf), workspace
                     )
-                if _sweep_min(limited, accept_thresh) >= accept_thresh:
+                if _sweep_ok(limited, accept_thresh):
                     pushed = limited
 
         if not dry_run:

@@ -37,7 +37,7 @@ from rclpy.lifecycle import LifecycleNode, TransitionCallbackReturn
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String, Empty
-from firmware_msgs.msg import MotorSystemState, NeckServoState
+from firmware_msgs.msg import MotorSystemState
 
 from bench_msgs.srv import (
     GetAgentStatus,
@@ -70,6 +70,7 @@ _LOG_LINES_MAX = 2000
 
 _GRAVITY_SERVICE = '/host_control/gravity_controller/set_parameters_atomically'
 _OWN_FEEDBACK_NODES = {'firmware_topic_bridge', 'workbench_control'}
+_AUXILIARY_JOINT_STATE_NODES = {'neck_controller'}
 
 
 class BenchManager(LifecycleNode):
@@ -101,7 +102,6 @@ class BenchManager(LifecycleNode):
             ))
         self._feedback_inventory = FeedbackInventory()
         self._feedback_inventory_sub = None
-        self._neck_inventory_sub = None
         self._feedback_stop_pub = None
         self._bench_services = []
         self._feedback_error = ''
@@ -137,9 +137,6 @@ class BenchManager(LifecycleNode):
         self._feedback_stop_pub = self.create_publisher(Empty, '/control/stop', 10)
         self._feedback_inventory_sub = self.create_subscription(
             MotorSystemState, '/motor/state', self._on_motor_state,
-            qos_profile_sensor_data)
-        self._neck_inventory_sub = self.create_subscription(
-            NeckServoState, '/neck/state', self._on_neck_state,
             qos_profile_sensor_data)
         self._control_status_sub = self.create_subscription(
             String, '/control/status', self._on_control_status, 10)
@@ -232,9 +229,6 @@ class BenchManager(LifecycleNode):
         if self._feedback_inventory_sub is not None:
             self.destroy_subscription(self._feedback_inventory_sub)
             self._feedback_inventory_sub = None
-        if getattr(self, '_neck_inventory_sub', None) is not None:
-            self.destroy_subscription(self._neck_inventory_sub)
-            self._neck_inventory_sub = None
         if self._feedback_stop_pub is not None:
             self.destroy_publisher(self._feedback_stop_pub)
             self._feedback_stop_pub = None
@@ -266,9 +260,6 @@ class BenchManager(LifecycleNode):
                 )
             )
 
-    def _on_neck_state(self, message):
-        self._feedback_inventory.observe_neck(message)
-
     def _validate_feedback_parameters(self, parameters):
         try:
             for parameter in parameters:
@@ -286,7 +277,10 @@ class BenchManager(LifecycleNode):
         try:
             feedback = self.feedback.status()
             publishes_feedback = feedback['state'] == 'running' and feedback['publishes_joint_states']
-            publishers = self.get_publishers_info_by_topic('/joint_states')
+            publishers = [
+                p for p in self.get_publishers_info_by_topic('/joint_states')
+                if p.node_name not in _AUXILIARY_JOINT_STATE_NODES
+            ]
             own_count = sum(p.node_name in _OWN_FEEDBACK_NODES for p in publishers)
             external = [p.node_name for p in publishers
                         if p.node_name not in _OWN_FEEDBACK_NODES or not publishes_feedback or own_count > 1]

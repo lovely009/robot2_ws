@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { releaseHold } from "../core/gravity_control";
-import { buildJointTarget, jointControlError } from "../core/joint_control";
+import {
+  buildJointTarget,
+  buildNeckJointTarget,
+  hasNeckSubsystem,
+  isNeckAnyEnabled,
+  isNeckJoint,
+  jointControlError,
+  neckControlError,
+  neckJointNames,
+} from "../core/joint_control";
 import {
   hasAnyCustomJointLimits,
   jointLimitsParameter,
@@ -9,7 +18,6 @@ import {
   resetJointLimitParameter,
 } from "../core/joint_limits";
 import { describeMotorEnable, isSimulationExternal } from "../core/motor_enable";
-import { isNeckAnyEnabled, neckMotorIds } from "../core/control_policy";
 import { policyControlError } from "../core/motor_state";
 import { callService, getConnectionGeneration, isConnected, pub } from "../core/ros";
 import { MODEL, store } from "../core/store";
@@ -42,12 +50,36 @@ const revision = computed(
     + workbenchStore.statusRevision
     + workbenchStore.paramRevision
     + workbenchStore.modelRevision
-    + workbenchStore.benchRevision,
+    + workbenchStore.benchRevision
+    + workbenchStore.neckRevision,
 );
 
 const joints = computed(() => {
   void workbenchStore.modelRevision;
   return store.modelJoints;
+});
+
+const neckJointNameSet = computed(() => {
+  void workbenchStore.modelRevision;
+  void workbenchStore.neckRevision;
+  return new Set(neckJointNames(store, MODEL));
+});
+
+const bodyJoints = computed(() =>
+  joints.value.filter((j: any) => !neckJointNameSet.value.has(j.name)),
+);
+
+const neckJoints = computed(() =>
+  joints.value.filter((j: any) => neckJointNameSet.value.has(j.name)),
+);
+
+const neckSectionStatus = computed(() => {
+  void revision.value;
+  if (!neckJoints.value.length) return { text: "", cls: "" };
+  if (simulationSelected()) return { text: "MuJoCo 外部仿真", cls: "" };
+  const err = neckControlError(store, MODEL);
+  if (!err) return { text: "独立子系统 · 已就绪", cls: "ok" };
+  return { text: err, cls: "warn" };
 });
 
 function toggleUnit() {
@@ -180,6 +212,7 @@ const approx = (a: unknown, b: number) => typeof a === "number" && Math.abs(a - 
 
 function limitEditError(name?: string): string {
   if (simulationSelected()) return "仿真模式下使用模型几何范围，不支持自定义限位";
+  if (name && isNeckJoint(store, MODEL, name)) return "颈部为独立子系统，软限位由 neck.yaml 管理";
   if (!bridgeReady()) return "主机控制会话未就绪";
   if (pending.value) return "正在更新关节控制设置";
   const cmd = store.commandStatus.data;
@@ -253,11 +286,13 @@ function sendError(name: string): string {
     return Date.now() - advertised < 300 ? "关节控制入口准备中" : "";
   }
   if (!slidersUnlocked.value) return "请先勾选「解锁滑块」";
-  const neckIds = neckMotorIds(store, MODEL);
+  if (isNeckJoint(store, MODEL, name)) {
+    return neckControlError(store, MODEL, name)
+      || (Date.now() - advertised < 300 ? "关节控制入口准备中" : "");
+  }
   const motorIds = store.modelTransmissions.groups
     .filter((group: any) => group.joints.includes(name))
-    .flatMap((group: any) => group.motors.map((motor: any) => motor.id))
-    .filter((id: number) => !neckIds.has(Number(id)));
+    .flatMap((group: any) => group.motors.map((motor: any) => motor.id));
   return policyControlError(store, motorIds)
     || (pending.value ? "正在更新关节控制设置" : "")
     || jointControlError(store, MODEL, name)
@@ -278,6 +313,14 @@ function send(joint: any, value: number): string {
       ? `已钳位至 ${clampedVal.toFixed(3)} rad`
       : `已提交 ${clampedVal.toFixed(3)} rad`;
   }
+  if (isNeckJoint(store, MODEL, joint.name)) {
+    const message = buildNeckJointTarget(store, MODEL, joint, value);
+    const sentVal = message.position[0]!;
+    if (!pub("neckJointTarget", message)) throw new Error("连接已断开，未提交颈部目标");
+    return sentVal !== value
+      ? `已钳位至 ${sentVal.toFixed(3)} rad（经 neck_controller）`
+      : `已提交 ${sentVal.toFixed(3)} rad（经 neck_controller）`;
+  }
   const message = buildJointTarget(store, MODEL, joint, value);
   const sentVal = message.position[0]!;
   if (!pub("jointTarget", message)) throw new Error("连接已断开，未提交目标");
@@ -294,7 +337,7 @@ const panelStatus = computed(() => {
   const motorView = describeMotorEnable(store, MODEL);
   const neckEnabled = isNeckAnyEnabled(store, MODEL);
   const anyJointEnabled = motorView.anyEnabled || neckEnabled;
-  const hasNeck = neckMotorIds(store, MODEL).size > 0;
+  const hasNeck = hasNeckSubsystem(store, MODEL);
   const hostReject = !simSelected && store.commandStatus.data?.model === MODEL
     ? String(store.commandStatus.data.reject || "")
     : "";
@@ -414,7 +457,33 @@ onBeforeUnmount(() => {
         <ul id="jointRows" class="joints">
           <template v-if="joints.length">
             <JointRow
-              v-for="joint in joints"
+              v-for="joint in bodyJoints"
+              :key="`${MODEL}:${joint.name}`"
+              ref="rowRefs"
+              :joint="joint"
+              :model="MODEL"
+              :display-deg="unitMode === 'deg'"
+              :now-ms="nowMs"
+              :revision="revision"
+              :hidden="isRowHidden(joint.name)"
+              :send="send"
+              :send-error="sendError"
+              :sync-limits="syncLimits"
+              :reset-joint-limit="resetJointLimit"
+              :limit-edit-error="limitEditError"
+              :simulation-bounds="simulationBounds"
+              :command-context="commandContext"
+            />
+            <li
+              v-if="neckJoints.length && neckJoints.some((j: any) => !isRowHidden(j.name))"
+              class="joint-group-divider"
+              aria-label="颈部独立子系统"
+            >
+              <span class="joint-group-title">颈部（独立子系统）</span>
+              <span class="tiny muted" :class="neckSectionStatus.cls">{{ neckSectionStatus.text }}</span>
+            </li>
+            <JointRow
+              v-for="joint in neckJoints"
               :key="`${MODEL}:${joint.name}`"
               ref="rowRefs"
               :joint="joint"
@@ -438,3 +507,27 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.joint-group-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 5px 6px 4px;
+  border-top: 1px dashed var(--line-2);
+  list-style: none;
+}
+.joint-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2, var(--text));
+}
+.joint-group-divider .ok {
+  color: var(--ok);
+}
+.joint-group-divider .warn {
+  color: var(--warn);
+}
+</style>

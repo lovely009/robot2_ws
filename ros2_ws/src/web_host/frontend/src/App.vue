@@ -63,7 +63,7 @@ const mobilePanes = [
   {id:'objects', title:'电机'}, {id:'stage', title:'工作区'},
   {id:'observer', title:'观察'}, {id:'parameters', title:'参数'},
 ];
-const observe = ref(true);
+const observe = ref(false);
 const navCollapsed = ref(
   localStorage.getItem("robot2.navCollapsed") === null
     ? window.matchMedia("(max-width: 1250px)").matches
@@ -160,12 +160,12 @@ function activeChannels(): string[] {
     "telemetry:playback",
   ];
   if (screen.value === "run") {
-    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:events", "telemetry:neck_state", "motion:library");
+    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:events", "telemetry:neck_state", "telemetry:neck_status", "motion:library");
     if (observe.value && observation.value === "imu") ch.push("telemetry:imu", "telemetry:imu_temp");
   } else if (screen.value === "teach") {
-    ch.push("telemetry:motor_motion", "telemetry:events", "telemetry:neck_state");
+    ch.push("telemetry:motor_motion", "telemetry:events", "telemetry:neck_state", "telemetry:neck_status");
   } else if (screen.value === "motion") {
-    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "motion:library");
+    ch.push("telemetry:joints", "telemetry:sim_position", "telemetry:motor_motion", "telemetry:neck_state", "telemetry:neck_status", "motion:library");
   }
   return ch;
 }
@@ -185,6 +185,19 @@ function stopPortPoll() {
     portPollTimer = null;
   }
 }
+watch(
+  () => [snapshot.value.connected, snapshot.value.agent, snapshot.value.agentDevice] as const,
+  ([connected, agentState, agentDevice]) => {
+    if (
+      connected &&
+      agentState === "running" &&
+      agentDevice &&
+      workbenchStore.selectedSerialPort !== agentDevice
+    ) {
+      void runtime.refreshAgentControls(true);
+    }
+  },
+);
 function onHardwarePopoverToggle(event: Event) {
   stopPortPoll();
   if (!(event.target as HTMLDetailsElement | null)?.open) return;
@@ -299,7 +312,14 @@ onBeforeUnmount(() => {
       <span class="header-spacer" />
       <div v-show="screen === 'run'" class="topbar-status">
         <span class="micro" :title="snapshot.communication.detail">
-          <i class="dot" :class="fresh ? 'green' : 'amber'" />{{ snapshot.online }}/{{ snapshot.total }} · MCU:{{ snapshot.communication.link }}
+          <i class="dot" :class="fresh ? 'green' : 'amber'" />机身 {{ snapshot.online }}/{{ snapshot.total }} · MCU:{{ snapshot.communication.link }}
+        </span>
+        <span
+          v-if="snapshot.neckSummary.available"
+          class="micro"
+          :title="`颈部独立子系统：在线 ${snapshot.neckSummary.onlineCount}/${snapshot.neckSummary.total}，使能 ${snapshot.neckSummary.enabledCount}/${snapshot.neckSummary.total}`"
+        >
+          <i class="dot" :class="snapshot.neckSummary.cls === 'ok' ? 'green' : snapshot.neckSummary.cls === 'err' ? 'red' : 'amber'" />颈部:{{ snapshot.neckSummary.text }}
         </span>
         <span
           v-if="!leaseStore.isOwner"

@@ -50,6 +50,7 @@ _STATE_CHANNELS = (
     'telemetry:motor_motion',
     'telemetry:motor_state',
     'telemetry:neck_state',
+    'telemetry:neck_status',
 )
 
 __all__ = ['ConnectionHub', 'MockRosGateway', 'create_app']

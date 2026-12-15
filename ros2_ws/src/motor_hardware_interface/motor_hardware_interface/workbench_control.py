@@ -686,7 +686,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
                         if cur_view_key != cached_col_cert.get('view_key'):
                             cache_ok = False
                         else:
-                            # If live start entered the 1cm buffer, invalidate cache so joint_trajectory()
+                            # If live start entered the 20mm (L1) buffer, invalidate cache so joint_trajectory()
                             # stretches segment 0 via RECOVERY_MAX_VEL_RAD_S.
                             d_live_start = pusher.min_distance(
                                 cur_full, require_full_state=True, adaptive_subset=True,

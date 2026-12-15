@@ -342,7 +342,7 @@ def generate_launch_description():
         DeclareLaunchArgument('gravity_config_file', default_value='',
                               description='可选重力补偿分关节增益 YAML（joint_effort_gains: {joint: gain}）'),
         DeclareLaunchArgument('collision_enabled', default_value='auto', choices=['auto', 'true', 'false'],
-                              description='是否启用 200Hz 自碰撞 1cm 弹性排斥力场（auto: 仿真默认开启、实机默认关闭）'),
+                              description='是否启用 200Hz 自碰撞 20mm 弹性排斥力场（auto: 仿真默认开启、实机默认关闭）'),
         DeclareLaunchArgument('joint_limits_file', default_value='',
                               description='持久化关节软限位 JSON 路径；留空时按 model 自动使用 XDG 数据目录'),
         OpaqueFunction(function=launch_control_stack),

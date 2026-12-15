@@ -1,4 +1,4 @@
-# 单个参数写目标（上层 → MCU，稀疏）。见 ParamSetArray 的头注释。
+# 单个参数写目标（上层 → MCU，稀疏）。见 ConfigRequest.msg 的头注释。
 #
 # field 取值 = param_device_slot_t（firmware lib/storage/include/param_field.h）：
 # 与 DeviceParamEntry 的行序、mismatch_mask / record_dirty_slots 的位序、

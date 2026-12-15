@@ -22,6 +22,8 @@ TEST(JointFollowController, ContinuousRetargetDelayedFeedbackAndStopBarrier) {
     rclcpp::Parameter("joints", std::vector<std::string>{"other"})}).successful);
   EXPECT_FALSE(controller.get_node()->set_parameters_atomically({
     rclcpp::Parameter("max_velocity", std::vector<double>{3.0})}).successful);
+  EXPECT_FALSE(controller.get_node()->set_parameters_atomically({
+    rclcpp::Parameter("jerk_smoothing_s", 0.1)}).successful);
   double measured = 0, p = 0, v = 0, e = 4;
   hardware_interface::CommandInterface cp("joint", "position", &p),
     cv("joint", "velocity", &v), ce("joint", "effort", &e);
@@ -37,6 +39,12 @@ TEST(JointFollowController, ContinuousRetargetDelayedFeedbackAndStopBarrier) {
   auto diagnostic_sub = node->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
     "/follow_test/diagnostics", 1, [&](const diagnostic_msgs::msg::DiagnosticArray &message) {
       diagnostics.push_back(message);
+    });
+  std::vector<sensor_msgs::msg::JointState> command_states;
+  auto command_state_sub = node->create_subscription<sensor_msgs::msg::JointState>(
+    "/follow_test/command_state", rclcpp::SensorDataQoS(),
+    [&](const sensor_msgs::msg::JointState &message) {
+      command_states.push_back(message);
     });
   auto publisher = node->create_publisher<sensor_msgs::msg::JointState>("/follow_test/target", 1);
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -80,6 +88,19 @@ TEST(JointFollowController, ContinuousRetargetDelayedFeedbackAndStopBarrier) {
     ASSERT_EQ(tick(), Return::OK);
   }
   EXPECT_DOUBLE_EQ(p, .5);
+  command_states.clear();
+  const auto cmd_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (command_states.empty() && std::chrono::steady_clock::now() < cmd_deadline) {
+    executor.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_FALSE(command_states.empty());
+  EXPECT_EQ(command_states.back().name, (std::vector<std::string>{"joint"}));
+  ASSERT_EQ(command_states.back().position.size(), 1U);
+  ASSERT_EQ(command_states.back().velocity.size(), 1U);
+  EXPECT_NEAR(command_states.back().position[0], .5, 1e-6);
+  EXPECT_NEAR(command_states.back().velocity[0], 0.0, 1e-6);
+  EXPECT_GT(std::stoll(command_states.back().header.frame_id), 0);
   measured = p;
   ASSERT_EQ(tick(), Return::OK);
   measured = std::numeric_limits<double>::quiet_NaN();

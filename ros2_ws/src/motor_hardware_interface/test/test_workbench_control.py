@@ -621,6 +621,7 @@ class FakeControl(Node):
         self.effort_gain = .75
         self.gravity_param_requests = []
         self.policy_requests = []
+        self.call_log = []
         self.policy_accept = True
         self.policy_reject_count = 0
         self.policy_reject_reason = 'rejected'
@@ -656,6 +657,7 @@ class FakeControl(Node):
 
     def submit_policy(self, request, response):
         self.policy_requests.append(copy.deepcopy(request))
+        self.call_log.append(('policy', {t.motor_id: t.kp for t in request.targets}))
         if self.policy_reject_count > 0:
             self.policy_reject_count -= 1
             response.accepted = False
@@ -707,6 +709,7 @@ class FakeControl(Node):
 
     def switch(self, request, response):
         self.switches.append(copy.deepcopy(request))
+        self.call_log.append(('switch', list(request.activate_controllers), list(request.deactivate_controllers)))
         delay, self.switch_delay = self.switch_delay, 0.
         time.sleep(delay)
         response.ok = self.switch_ok or not request.activate_controllers
@@ -1889,13 +1892,32 @@ def test_ros_disabling_gravity_or_motors_or_estop_cleans_up_zero_gravity(graph):
     peer.effort_gain = 1.0
     assert wait_for(lambda: gateway._mode == 'gravity')
 
-    # Turning off gravity_enabled exits gravity_controller and restores default gains.
+    # Turning off gravity_enabled while motors stay enabled transitions seamlessly into
+    # follow position-hold (never dropping all controllers / MCU lease) and restores default gains.
+    stops_before_off = len(peer.hardware_stops)
+    switches_before_off = len(peer.switches)
     peer.gravity_enabled = False
     peer.effort_gain = 0.0
-    assert wait_for(lambda: gateway._mode == 'stopped' and stopped(peer))
+    assert wait_for(lambda: gateway._mode == 'follow' and gateway._enable_hold is True)
+    assert peer.states['follow_controller'] == 'active'
+    assert peer.states['gravity_controller'] == 'active'
+    assert len(peer.hardware_stops) == stops_before_off
+    assert all(
+        'gravity_controller' not in req.deactivate_controllers
+        for req in peer.switches[switches_before_off:]
+    )
     assert all(t.kp == 120.0 for t in peer.policy_requests[-1].targets)
+    assert all(
+        t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+        for t in peer.policy_requests[-1].targets
+    )
+    assert wait_for(
+        lambda: peer.follow_targets
+        and peer.follow_targets[-1].position == pytest.approx([0.2, 0.1, 0.3])
+    )
 
-    # Re-enable gravity, then simulate motor disable via /motor/state -> turns off gravity params.
+    # Re-enable gravity from enable-hold seamlessly re-enters zero-gravity,
+    # then simulate motor disable via /motor/state -> turns off gravity params.
     peer.gravity_enabled = True
     peer.effort_gain = 1.0
     assert wait_for(lambda: gateway._mode == 'gravity')
@@ -1918,6 +1940,61 @@ def test_ros_disabling_gravity_or_motors_or_estop_cleans_up_zero_gravity(graph):
     assert len(peer.policy_requests) == req_before_stop
     assert gateway._last_stop_explicit is True
     assert gateway._last_stop_reason == ''
+
+
+def test_ros_disabling_gravity_in_return_mode_resets_follow_before_restoring_stiffness(graph):
+    peer, gateway = graph
+    _setup_zero_gravity_peer(peer, gateway)
+    peer.gravity_enabled = True
+    peer.effort_gain = 1.0
+    assert wait_for(lambda: gateway._mode == 'gravity')
+
+    # Enter return mode targeting [0.0, 0.0, 0.0] while live measured pose is [0.2, 0.1, 0.3].
+    return_cfg = {
+        'enabled': True,
+        'max_error_deg': 5.0,
+        'max_return_torque_nm': 2.0,
+        'kd_scale': 0.3,
+        'locked_groups': [],
+        'standard_angles_rad': {'yaw': 0.0, 'pitch': 0.0, 'elbow': 0.0},
+    }
+    param_res = gateway.set_parameters([Parameter('return_mode_json', value=json.dumps(return_cfg))])
+    assert param_res[0].successful
+    assert wait_for(
+        lambda: gateway._mode == 'return'
+        and peer.states['follow_controller'] == 'active'
+        and peer.states['gravity_controller'] == 'active'
+        and peer.follow_targets
+        and peer.follow_targets[-1].position == pytest.approx([0.0, 0.0, 0.0])
+    )
+
+    log_before = len(peer.call_log)
+    targets_before = len(peer.follow_targets)
+    stops_before = len(peer.hardware_stops)
+
+    peer.gravity_enabled = False
+    peer.effort_gain = 0.0
+    assert wait_for(
+        lambda: gateway._mode == 'follow'
+        and gateway._enable_hold is True
+        and len(peer.follow_targets) > targets_before
+    )
+    assert peer.states['follow_controller'] == 'active'
+    assert peer.states['gravity_controller'] == 'active'
+    assert len(peer.hardware_stops) == stops_before
+    # Strict ordering: deactivate follow_controller -> restore default full-stiffness policy -> reactivate follow_controller
+    # (gravity_controller stays active throughout so MCU lease never expires).
+    events = peer.call_log[log_before:]
+    assert len(events) == 3
+    assert events[0] == ('switch', [], ['follow_controller'])
+    assert events[1][0] == 'policy' and all(kp == 120.0 for kp in events[1][1].values())
+    assert events[2] == ('switch', ['follow_controller'], [])
+    assert all(
+        t.max_spring_torque_nm == wc.MotorPolicyTarget.SPRING_TORQUE_UNLIMITED
+        for t in peer.policy_requests[-1].targets
+    )
+    # Published hold target must match live measured pose [0.2, 0.1, 0.3], NOT stale return target [0, 0, 0].
+    assert peer.follow_targets[-1].position == pytest.approx([0.2, 0.1, 0.3])
 
 
 def test_ros_zero_gravity_retries_transient_mailbox_busy_without_dropping_enable(graph):

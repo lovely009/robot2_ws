@@ -16,6 +16,12 @@ import {
 } from './live_robot_follow';
 import { describeMotorState, policyRequestState, policyControlError, applyPolicySubmission, stopPolicyIntents } from './motor_state';
 import { stopGravityFeedforward } from './agent';
+import {
+  describeCollisionControl,
+  describeGravityControl,
+  setCollisionEnabled,
+  setGravityEnabled,
+} from './gravity_control';
 import { bffClient } from '../api/bff_client';
 
 export interface MotorEnableView {
@@ -260,6 +266,59 @@ function checkNeckServiceAck(resp: any, label: string, requireAllEnabled = false
   return '';
 }
 
+function scheduleDefaultSafetyEnable(
+  opGen: number,
+  model: string,
+  connection: number,
+  enabledIds: number[],
+): void {
+  if (!enabledIds.length) return;
+  void (async () => {
+    const stale = () => (
+      opGen !== policyOpGeneration
+      || model !== MODEL
+      || connection !== getConnectionGeneration()
+      || !store.conn.connected
+      || store.runtimeMode !== 'bench'
+    );
+    if (stale()) return;
+
+    // 1) Enable L1 self-collision repulsion field immediately if available & currently off.
+    const colView = describeCollisionControl(store, model);
+    if (colView.enabled === false && colView.available && !colView.blocked) {
+      try {
+        await setCollisionEnabled(true);
+      } catch {
+        /* non-fatal: keep motors enabled even if collision toggle is rejected */
+      }
+    }
+    if (stale()) return;
+
+    // 2) Wait briefly for MCU /motor/state to confirm policy_enabled, then auto-enable gravity
+    //    compensation so the robot settles into zero-gravity standby without showing Release Hold.
+    const deadline = Date.now() + 4000;
+    while (!stale() && Date.now() < deadline) {
+      const gravView = describeGravityControl(store, model);
+      if (gravView.enabled === null || gravView.enabled === true) return;
+      if (!gravView.blocked && !gravView.pending) {
+        try {
+          await setGravityEnabled(true);
+        } catch {
+          /* non-fatal: keep motors enabled on topologies where gravity cannot start */
+        }
+        return;
+      }
+      const anyConfirmed = enabledIds.some(
+        id => describeMotorState(store, id).policyEnabled === true,
+      );
+      if (anyConfirmed && gravView.blocked && gravView.blocked !== '请先开启整机使能') {
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+  })();
+}
+
 export async function setMotorEnabled(enabled: boolean): Promise<void> {
   if (isSimulationExternal(store, MODEL)) return;
   if (enabled && (submittingPolicy || pendingPolicy)) return;
@@ -457,6 +516,12 @@ export async function setMotorEnabled(enabled: boolean): Promise<void> {
     };
     policyResult = '请求已发送，等待 MCU 确认';
     markDirty(DIRTY.POLICY, DIRTY.STATUS, DIRTY.NECK);
+    scheduleDefaultSafetyEnable(
+      opGen,
+      model,
+      connection,
+      targets.map(target => target.motor_id),
+    );
   } catch (error: any) {
     if (neckEnabledByThisCall) {
       void bffClient.callNeckService({

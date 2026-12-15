@@ -168,7 +168,7 @@ class _ControlModeMixin:
             return False
         return True
 
-    def _enter_enable_hold(self):
+    def _enter_enable_hold(self, *, reason='整机使能位置保持中', reset_follow=False):
         def build(measured, now, *, dry_run=False):
             msg = JointState(
                 name=list(self.mapping.joint_names),
@@ -176,8 +176,11 @@ class _ControlModeMixin:
             )
             msg.header.stamp = self.get_clock().now().to_msg()
             follow_active = (
-                getattr(self, '_mode', '') in ('follow', 'return')
-                or 'follow_controller' in getattr(self, '_active', ())
+                not reset_follow
+                and (
+                    getattr(self, '_mode', '') in ('follow', 'return')
+                    or 'follow_controller' in getattr(self, '_active', ())
+                )
             )
             output = self.mapping.joint_target(
                 msg, measured, now, commanded=set(),
@@ -189,10 +192,24 @@ class _ControlModeMixin:
                 self._follow_commanded = set()
             return output
         self._enable_hold = True
-        if not self._submit('follow', build):
+        self._enable_hold_reason = reason
+        if not self._submit('follow', build, reset_follow=reset_follow):
             self._clear_follow()
-            return
-        self._reason = '整机使能位置保持中'
+            return False
+        self._reason = reason
+        return True
+
+    def _exit_gravity_to_hold(self, reason='已关闭重力补偿'):
+        prev_mode = self._mode
+        self._clear_return_mode_state()
+        if self._can_enter_enable_hold():
+            if self._enter_enable_hold(
+                reason=f'{reason}，当前位置保持中',
+                reset_follow=(prev_mode == 'return'),
+            ):
+                return
+            self.get_logger().warning(f'{reason}后切入位置保持失败，退回释放保持')
+        self._release_hold(reason)
 
     def _try_enter_idle_mode(self):
         if self._busy or self._stopping or self._reject:

@@ -43,6 +43,11 @@ motor_hardware:
     right_shank_yaw: 0.5
     right_ankle_pitch: 0.5
     right_ankle_roll: 0.5
+  follow_velocity_limits:
+    left_wrist_pitch: 0.85
+    left_wrist_roll: 1.6
+    right_wrist_pitch: 0.85
+    right_wrist_roll: 1.6
   buses:
     arm:
       transport: serial_slcan
@@ -143,15 +148,15 @@ motor_hardware:
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
+        kp: 0.004
+        kd: 0.5
     motor_14:
       id: 14
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
+        kp: 0.004
+        kd: 0.5
     motor_15:
       id: 15
       type: cerb_r48_101
@@ -211,15 +216,15 @@ motor_hardware:
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
+        kp: 0.004
+        kd: 0.5
     motor_23:
       id: 23
       type: vaxor_2550
       bus: arm
       command:
-        kp: 0.008
-        kd: 1.0
+        kp: 0.004
+        kd: 0.5
     motor_24:
       id: 24
       type: cerb_r58_101

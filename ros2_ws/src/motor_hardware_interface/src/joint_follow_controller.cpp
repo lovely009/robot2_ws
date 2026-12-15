@@ -1,5 +1,6 @@
 #include "motor_hardware_interface/joint_follow_controller.hpp"
 #include <set>
+#include <string>
 #include "controller_interface/helpers.hpp"
 #include "pluginlib/class_list_macros.hpp"
 
@@ -7,18 +8,46 @@ namespace motor_hardware_interface {
 using Callback = controller_interface::CallbackReturn;
 using Return = controller_interface::return_type;
 
+void JointFollowController::publish_command_state_rt(int64_t stamp_ns, bool active) {
+  const uint64_t seq = command_state_seq_.load(std::memory_order_relaxed);
+  command_state_seq_.store(seq + 1, std::memory_order_release);
+  command_state_slot_.stamp_ns = stamp_ns;
+  command_state_slot_.target_stamp_ns = target_stamp_;
+  command_state_slot_.count = profiles_.size();
+  command_state_slot_.active = active;
+  for (std::size_t i = 0; i < profiles_.size(); ++i) {
+    command_state_slot_.position[i] = profiles_[i].position();
+    command_state_slot_.velocity[i] = profiles_[i].velocity();
+  }
+  command_state_seq_.store(seq + 2, std::memory_order_release);
+}
+
+bool JointFollowController::read_command_state_nonrt(CommandStateSample &out) const {
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const uint64_t seq1 = command_state_seq_.load(std::memory_order_acquire);
+    if ((seq1 & 1U) != 0U) continue;
+    out = command_state_slot_;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t seq2 = command_state_seq_.load(std::memory_order_acquire);
+    if (seq1 == seq2) return true;
+  }
+  return false;
+}
+
 Callback JointFollowController::on_init() {
   try {
     auto_declare<std::vector<std::string>>("joints", {});
     auto_declare<std::vector<double>>("max_velocity", {});
+    auto_declare<double>("jerk_smoothing_s", 0.05);
     parameter_callback_ = get_node()->add_on_set_parameters_callback(
       [](const std::vector<rclcpp::Parameter> &parameters) {
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
         for (const auto &parameter : parameters) {
-          if (parameter.get_name() == "joints" || parameter.get_name() == "max_velocity") {
+          if (parameter.get_name() == "joints" || parameter.get_name() == "max_velocity" ||
+              parameter.get_name() == "jerk_smoothing_s") {
             result.successful = false;
-            result.reason = "follow joints and velocity limits are immutable";
+            result.reason = "follow joints, velocity limits and jerk smoothing are immutable";
           }
         }
         return result;
@@ -34,13 +63,15 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
   try {
     joints_ = get_node()->get_parameter("joints").as_string_array();
     const auto limits = get_node()->get_parameter("max_velocity").as_double_array();
+    jerk_smoothing_s_ = get_node()->get_parameter("jerk_smoothing_s").as_double();
     const std::set<std::string> names(joints_.begin(), joints_.end());
     if (joints_.empty() || joints_.size() > TargetSample::kMaxJoints ||
-        names.count("") || names.size() != joints_.size() || limits.size() != joints_.size()) {
-      throw std::invalid_argument("follow joints and velocity limits must match and be unique");
+        names.count("") || names.size() != joints_.size() || limits.size() != joints_.size() ||
+        !std::isfinite(jerk_smoothing_s_) || jerk_smoothing_s_ < 0.0 || jerk_smoothing_s_ > 0.5) {
+      throw std::invalid_argument("follow joints, velocity limits and jerk smoothing must be valid");
     }
     profiles_.clear();
-    for (const auto velocity : limits) profiles_.emplace_back(velocity, 2 * velocity);
+    for (const auto velocity : limits) profiles_.emplace_back(velocity, 2 * velocity, jerk_smoothing_s_);
     target_.initRT(TargetSample{});
     subscription_ = get_node()->create_subscription<sensor_msgs::msg::JointState>("~/target", 1,
       [this](sensor_msgs::msg::JointState::SharedPtr message) {
@@ -56,6 +87,24 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
         }
         target_.writeFromNonRT(sample);
       });
+    command_state_pub_ = rclcpp::create_publisher<sensor_msgs::msg::JointState>(
+      get_node(), "~/command_state", rclcpp::SensorDataQoS());
+    // Publish real-time commanded (position, velocity) outside the RT update loop at 50 Hz
+    // so upstream collision guards observe exact profile state instead of blind time-window guessing.
+    command_state_timer_ = get_node()->create_wall_timer(std::chrono::milliseconds(20), [this]() {
+      CommandStateSample snap;
+      if (!read_command_state_nonrt(snap) || !snap.active || snap.count != joints_.size() ||
+          snap.stamp_ns <= 0) {
+        return;
+      }
+      sensor_msgs::msg::JointState msg;
+      msg.header.stamp = rclcpp::Time(snap.stamp_ns);
+      msg.header.frame_id = std::to_string(snap.target_stamp_ns);
+      msg.name = joints_;
+      msg.position.assign(snap.position.begin(), snap.position.begin() + snap.count);
+      msg.velocity.assign(snap.velocity.begin(), snap.velocity.begin() + snap.count);
+      command_state_pub_->publish(msg);
+    });
     diagnostics_pub_ = rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       get_node(), "~/diagnostics", 1);
     // Publish outside the update loop. Keep the original fault stamp so an old
@@ -113,12 +162,14 @@ Callback JointFollowController::on_activate(const rclcpp_lifecycle::State &) {
   target_stamp_ = 0;
   fault_stamp_ = 0;
   active_ = true;
+  publish_command_state_rt(activation_stamp_, true);
   return Callback::SUCCESS;
 }
 
 Callback JointFollowController::on_deactivate(const rclcpp_lifecycle::State &) {
   active_ = false;
   fault_stamp_ = 0;
+  publish_command_state_rt(0, false);
   for (auto &command : velocities_) command.get().set_value(0);
   return Callback::SUCCESS;
 }
@@ -133,6 +184,7 @@ Return JointFollowController::update(const rclcpp::Time &time, const rclcpp::Dur
       fault_joint_ = std::isfinite(measured) ? -1 : static_cast<int>(i);
       fault_stamp_ = std::max<int64_t>(1, get_node()->now().nanoseconds());
       RCLCPP_ERROR(get_node()->get_logger(), "follow feedback or update period invalid: %s", joints_[i].c_str());
+      publish_command_state_rt(0, false);
       for (auto &command : velocities_) command.get().set_value(0);
       return Return::ERROR;
     }
@@ -151,6 +203,7 @@ Return JointFollowController::update(const rclcpp::Time &time, const rclcpp::Dur
     positions_[i].get().set_value(profiles_[i].position());
     velocities_[i].get().set_value(profiles_[i].velocity());
   }
+  publish_command_state_rt(time.nanoseconds(), true);
   return Return::OK;
 }
 }  // namespace motor_hardware_interface

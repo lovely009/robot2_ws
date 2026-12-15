@@ -642,6 +642,7 @@ class ActionPlayerNode(Node):
                 rounds_per_chunk=plan.rounds_per_chunk,
                 round_end_ms=list(plan.round_end_ms),
                 chunk_wrap_ms=plan.chunk_wrap_ms,
+                collision_clamped=plan.collision_clamped,
             )
 
         return _slice(body_idx, list(plan.ids)), _slice(neck_idx, [])
@@ -744,6 +745,7 @@ class ActionPlayerNode(Node):
             rounds_per_chunk=neck_plan.rounds_per_chunk,
             round_end_ms=list(neck_plan.round_end_ms),
             chunk_wrap_ms=neck_plan.chunk_wrap_ms,
+            collision_clamped=neck_plan.collision_clamped,
         )
 
     def _source_time_ns(self) -> int:
@@ -1939,6 +1941,8 @@ class ActionPlayerNode(Node):
                         workspace=col_workspace,
                         loop=loop,
                     )
+                    if plan.collision_clamped:
+                        self.get_logger().warning('BVH 自碰撞段已钳位保持')
                 except PlannerError as exc:
                     return self._finish_result(
                         goal_handle, slot, ok=False, final_phase='error',

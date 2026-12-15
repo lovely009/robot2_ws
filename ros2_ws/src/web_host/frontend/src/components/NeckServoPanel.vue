@@ -236,9 +236,16 @@ async function centerNeck() {
     return;
   }
   centering.value = true;
-  const offManifold = controllerStatus.value?.pose_fresh === false;
-  if (offManifold) {
-    statusNotice.value = { text: "颈部偏离流形：正在原始舵机空间慢速回中…", warn: false };
+  const needsRawCenter =
+    controllerStatus.value?.pose_fresh === false || controllerStatus.value?.pose_in_workspace === false;
+  if (needsRawCenter) {
+    statusNotice.value = {
+      text:
+        controllerStatus.value?.pose_fresh === false
+          ? "颈部偏离流形：正在原始舵机空间慢速回中…"
+          : "颈部超出耦合可动网格：正在原始舵机空间慢速回中…",
+      warn: false,
+    };
     try {
       const resp = await bffClient.centerNeckRaw();
       if (resp.published) {
@@ -338,7 +345,7 @@ function statusSingleSelected() {
       </div>
 
       <div class="ctrl-row neck-actions">
-        <button type="button" class="compact" :disabled="!canMutate || centering" @click="enableAll(true)">
+        <button type="button" class="primary compact" :disabled="!canMutate || centering" @click="enableAll(true)">
           8 轴使能
         </button>
         <button type="button" class="secondary compact" :disabled="!canMutate" @click="enableAll(false)">
@@ -424,7 +431,7 @@ function statusSingleSelected() {
         <button type="button" class="secondary compact" :disabled="!canRead" @click="statusSingleSelected">
           单轴状态
         </button>
-        <button type="button" class="compact" :disabled="!canMutate" @click="enableSingle(true)">
+        <button type="button" class="primary compact" :disabled="!canMutate" @click="enableSingle(true)">
           单轴使能
         </button>
         <button type="button" class="secondary compact" :disabled="!canMutate" @click="enableSingle(false)">

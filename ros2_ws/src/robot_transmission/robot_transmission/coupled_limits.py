@@ -70,10 +70,10 @@ class CoupledLimits:
             bounds[joint] = (lo, hi)
         return bounds
 
-    def active_limits(self, limits, targets, *, groups=None):
+    def active_limits(self, limits, targets, *, groups=None, sweep_from=None):
         bounds = dict(limits)
         for name in self.groups if groups is None else groups:
-            bounds.update(self._group_bounds(self.groups[name], limits, targets))
+            bounds.update(self._group_bounds(self.groups[name], limits, targets, sweep_from=sweep_from))
         return bounds
 
     def project_step(self, limits, previous, requested, max_step, *, groups=None):

@@ -72,7 +72,8 @@ export function describeGravityControl(state: any, model: string, now = Date.now
     : zeroGravity ? 'zero_gravity' : returnModeActive ? 'return' : feedforward ? 'feedforward' : 'waiting';
   const active = Boolean(zeroGravity || feedforward || returnModeActive);
   const canReleaseHold = Boolean(
-    known && state.runtimeMode === 'bench' && ['follow', 'trajectory', 'return'].includes(host.mode),
+    known && state.runtimeMode === 'bench' && enabled === true
+    && ['follow', 'trajectory', 'return'].includes(host.mode),
   );
   const effortGain = known ? Number(host.effort_gain) : null;
   const jointEffortGains: Record<string, number> =

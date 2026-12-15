@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   generation: vi.fn(),
   submitPolicy: vi.fn(),
+  callService: vi.fn(),
+  pub: vi.fn(),
+  startGravity: vi.fn(),
   stopGravity: vi.fn(),
+  setGravityGain: vi.fn(),
   callNeckService: vi.fn(),
   triggerStop: vi.fn(),
 }));
@@ -11,9 +15,13 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../src/core/ros.ts', () => ({
   getConnectionGeneration: mocks.generation,
   submitPolicy: mocks.submitPolicy,
+  callService: mocks.callService,
+  pub: mocks.pub,
 }));
 vi.mock('../src/core/agent.ts', () => ({
+  startGravityFeedforward: mocks.startGravity,
   stopGravityFeedforward: mocks.stopGravity,
+  setGravityFeedforwardGain: mocks.setGravityGain,
 }));
 vi.mock('../src/api/bff_client.ts', () => ({
   bffClient: {
@@ -30,7 +38,11 @@ beforeEach(() => {
   vi.stubGlobal('location', { search: '' });
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} });
   mocks.generation.mockReturnValue(1);
+  mocks.callService.mockResolvedValue({ result: { successful: true, reason: '' } });
+  mocks.pub.mockReturnValue(true);
+  mocks.startGravity.mockResolvedValue(undefined);
   mocks.stopGravity.mockResolvedValue(undefined);
+  mocks.setGravityGain.mockResolvedValue(undefined);
   mocks.triggerStop.mockResolvedValue({ accepted: true, published: true });
 });
 
@@ -209,5 +221,62 @@ describe('motor_enable region consistency and atomic enable', () => {
     await stopPromise;
     expect(mocks.callNeckService).toHaveBeenLastCalledWith(expect.objectContaining({ op: 2, axis_mask: 0xff }));
     expect(mocks.submitPolicy.mock.calls[0][0].map((t: any) => t.motor_id)).toEqual([1, 2, 3]);
+  });
+
+  it('auto-enables collision detection and gravity compensation by default after CAN enable', async () => {
+    const { api, s, model } = await setupFixture();
+    s.transmissionStatus.data.trajectory_enabled = true;
+    s.commandStatus = {
+      last: 10000,
+      data: {
+        model,
+        mode: 'follow',
+        controllers_ready: true,
+        feedback_fresh: true,
+        gravity_enabled: false,
+        effort_gain: 0,
+        collision_enabled: false,
+        collision_available: true,
+        joint_names: ['left_shoulder_pitch_joint', 'right_shoulder_pitch_joint', 'left_hip_pitch_joint'],
+        active_controllers: ['follow_controller'],
+        gravity_model_error: '',
+        output_topic: '/motor/command',
+        trajectory_output_topic: '/host_control/trajectory_controller/follow_joint_trajectory',
+      },
+    };
+    s.bench.gravity_feedforward_last = 10000;
+    s.bench.gravity_feedforward = { fresh: true, pending: '', config: { model }, error: '' };
+    mocks.callNeckService.mockResolvedValue({ result: { status: 0, enabled_mask: 0xff } });
+    mocks.submitPolicy.mockResolvedValue({ ticket: 9, policy_seq: 9 });
+    mocks.callService.mockImplementation(async () => {
+      s.commandStatus.data.collision_enabled = true;
+      s.commandStatus.last = Date.now() + 1;
+      return { result: { successful: true, reason: '' } };
+    });
+    mocks.startGravity.mockImplementation(async () => {
+      s.commandStatus.data.gravity_enabled = true;
+      s.commandStatus.data.effort_gain = 1;
+      s.commandStatus.last = Date.now() + 1;
+      s.bench.gravity_feedforward_last = Date.now() + 1;
+    });
+
+    await api.setMotorEnabled(true);
+    // Simulate MCU confirming policy_enabled shortly after submitPolicy
+    for (const id of [1, 2, 3]) {
+      s.controlStates.byId.get(id).policy_enabled = true;
+      s.controlStates.byId.get(id).applied_policy_seq = 9;
+    }
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(mocks.callService).toHaveBeenCalledWith(
+      '/host_control/gravity_controller/set_parameters_atomically',
+      'rcl_interfaces/srv/SetParametersAtomically',
+      { parameters: [{ name: 'collision_enabled', value: { type: 1, bool_value: true } }] },
+    );
+    expect(mocks.startGravity).toHaveBeenCalledWith({
+      model,
+      joint_map: '',
+      effort_gain: 1,
+    });
   });
 });

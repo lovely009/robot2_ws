@@ -605,12 +605,22 @@ class MockRosGateway:
         self.events_log.append(f'count:{count}')
         return True
 
+    @property
+    def neck_stop_epoch(self) -> int:
+        return int(getattr(self, '_neck_stop_epoch', 0))
+
+    @property
+    def neck_boot_id(self) -> str:
+        return str(getattr(self, '_neck_boot_id', ''))
+
     def publish_stop(self) -> bool:
         self.stop_count += 1
+        self._neck_stop_epoch = int(getattr(self, '_neck_stop_epoch', 0)) + 1
         self.events_log.append('stop')
         return True
 
     def publish_neck_stop(self) -> bool:
+        self._neck_stop_epoch = int(getattr(self, '_neck_stop_epoch', 0)) + 1
         self.publishes.append(RecordedPublish(topic='/neck/stop', payload={}))
         self.events_log.append('neck_stop')
         return True
@@ -629,10 +639,22 @@ class MockRosGateway:
         efforts: list[float],
         stamp_ns: int | None = None,
         frame_id: str = '',
+        *,
+        neck_epoch: int | None = None,
+        neck_boot_id: str | None = None,
     ) -> bool:
         clean_positions = _require_finite_floats(positions, 'positions')
         clean_velocities = _require_finite_floats(velocities, 'velocities')
         clean_efforts = _require_finite_floats(efforts, 'efforts')
+        if topic == '/neck/joint_target':
+            cur_epoch = int(getattr(self, '_neck_stop_epoch', 0))
+            cur_boot = str(getattr(self, '_neck_boot_id', ''))
+            if neck_epoch is not None and (isinstance(neck_epoch, bool) or int(neck_epoch) != cur_epoch):
+                return False
+            if cur_boot and neck_boot_id is not None and neck_boot_id != cur_boot:
+                return False
+            if neck_epoch is None and cur_epoch > 0 and (stamp_ns is None or stamp_ns <= 0):
+                return False
         self.publishes.append(RecordedPublish(
             topic=topic,
             payload={
@@ -642,6 +664,8 @@ class MockRosGateway:
                 'efforts': clean_efforts,
                 'stamp_ns': stamp_ns,
                 'frame_id': str(frame_id or ''),
+                'neck_epoch': neck_epoch,
+                'neck_boot_id': neck_boot_id,
             },
         ))
         return True
@@ -815,6 +839,13 @@ class RosGatewayThread:
 
         self._store = _ChannelStore(enable_sim=self._enable_sim)
         self._last_control_stamp_ns: int = 0
+        self._last_control_stamp_by_topic: dict[str, int] = {}
+        self._neck_stop_floor_ns: int = 0
+        self._neck_stop_epoch: int = 0
+        self._neck_boot_id: str = ''
+        self._neck_stop_pending: bool = False
+        self._neck_stop_expected_min_epoch: int = 0
+        self._neck_stop_epoch_cb: Callable[[int, str], None] | None = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -880,10 +911,84 @@ class RosGatewayThread:
     def set_lease_state_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         self._lease_state_cb = callback
 
+    def set_neck_stop_epoch_callback(self, callback: Callable[[int, str], None] | None) -> None:
+        self._neck_stop_epoch_cb = callback
+
+    def sync_neck_stop_epoch(self, reported_epoch: int, reported_boot_id: str = '') -> None:
+        if isinstance(reported_epoch, bool) or not isinstance(reported_epoch, int) or reported_epoch < 0:
+            return
+        clean_boot = reported_boot_id.strip() if isinstance(reported_boot_id, str) else ''
+        cb = None
+        changed = False
+        out_epoch = 0
+        out_boot = ''
+        with self._pub_lock:
+            cur = int(getattr(self, '_neck_stop_epoch', 0))
+            cur_boot = str(getattr(self, '_neck_boot_id', ''))
+            pending = bool(getattr(self, '_neck_stop_pending', False))
+            exp_min = int(getattr(self, '_neck_stop_expected_min_epoch', 0))
+            if clean_boot and clean_boot != cur_boot:
+                # Controller started or restarted: adopt authoritative boot_id & stop_epoch.
+                self._neck_boot_id = clean_boot
+                self._neck_stop_epoch = reported_epoch
+                self._neck_stop_pending = False
+                self._neck_stop_expected_min_epoch = reported_epoch
+                if cur_boot or reported_epoch > 0:
+                    self._neck_stop_floor_ns = max(int(getattr(self, '_neck_stop_floor_ns', 0)), self._now_ns())
+                changed = True
+            elif pending:
+                if reported_epoch >= exp_min:
+                    self._neck_stop_epoch = reported_epoch
+                    self._neck_stop_pending = False
+                    self._neck_stop_expected_min_epoch = reported_epoch
+                    self._neck_stop_floor_ns = max(int(getattr(self, '_neck_stop_floor_ns', 0)), self._now_ns())
+                    changed = True
+            elif reported_epoch > cur:
+                self._neck_stop_epoch = reported_epoch
+                self._neck_stop_expected_min_epoch = reported_epoch
+                self._neck_stop_floor_ns = max(int(getattr(self, '_neck_stop_floor_ns', 0)), self._now_ns())
+                changed = True
+            if changed:
+                out_epoch = self._neck_stop_epoch
+                out_boot = self._neck_boot_id
+                cb = getattr(self, '_neck_stop_epoch_cb', None)
+        if changed and cb is not None:
+            try:
+                cb(out_epoch, out_boot)
+            except Exception:
+                pass
+
+    @property
+    def neck_stop_epoch(self) -> int:
+        return int(getattr(self, '_neck_stop_epoch', 0))
+
+    @property
+    def neck_boot_id(self) -> str:
+        return str(getattr(self, '_neck_boot_id', ''))
+
+    def _now_ns(self) -> int:
+        if self._node is not None:
+            return int(self._node.get_clock().now().nanoseconds)
+        return time.time_ns()
+
+    def _advance_neck_stop_barrier(self) -> None:
+        now_ns = self._now_ns()
+        cur = int(getattr(self, '_neck_stop_epoch', 0))
+        prev_exp = int(getattr(self, '_neck_stop_expected_min_epoch', 0))
+        self._neck_stop_pending = True
+        self._neck_stop_expected_min_epoch = max(prev_exp + 1 if prev_exp > cur else cur + 1, cur + 1)
+        last_neck = int(self._last_control_stamp_by_topic.get('/neck/joint_target', 0))
+        self._neck_stop_floor_ns = max(
+            int(getattr(self, '_neck_stop_floor_ns', 0)),
+            now_ns,
+            last_neck + 1 if last_neck > 0 else 0,
+        )
+
     def publish_stop(self) -> bool:
         with self._client_lock, self._pub_lock:
             if self._closed or self._stop_pub is None or self._Empty is None:
                 return False
+            self._advance_neck_stop_barrier()
             self._stop_pub.publish(self._Empty())
             return True
 
@@ -891,6 +996,7 @@ class RosGatewayThread:
         with self._client_lock, self._pub_lock:
             if self._closed or self._neck_stop_pub is None or self._Empty is None:
                 return False
+            self._advance_neck_stop_barrier()
             self._neck_stop_pub.publish(self._Empty())
             return True
 
@@ -907,18 +1013,20 @@ class RosGatewayThread:
         *,
         monotonic: bool = False,
         max_age_ns: int = 250_000_000,
+        topic: str = '/control/joint_target',
     ) -> int:
-        now_ns = (
-            self._node.get_clock().now().nanoseconds
-            if self._node is not None
-            else time.time_ns()
-        )
+        now_ns = self._now_ns()
         chosen = stamp_ns if (stamp_ns is not None and stamp_ns > 0) else 0
         if chosen <= 0 or not (-30_000_000 <= now_ns - chosen <= max_age_ns):
             chosen = now_ns
         if monotonic:
-            chosen = max(chosen, self._last_control_stamp_ns + 1)
-            self._last_control_stamp_ns = chosen
+            last_for_topic = self._last_control_stamp_by_topic.get(topic, 0)
+            if topic == '/control/joint_target':
+                last_for_topic = max(last_for_topic, self._last_control_stamp_ns)
+            chosen = max(chosen, last_for_topic + 1)
+            self._last_control_stamp_by_topic[topic] = chosen
+            if topic == '/control/joint_target':
+                self._last_control_stamp_ns = chosen
         return chosen
 
     def _fill_stamp(self, msg: Any, stamp_ns: int | None) -> None:
@@ -937,6 +1045,9 @@ class RosGatewayThread:
         efforts: list[float],
         stamp_ns: int | None = None,
         frame_id: str = '',
+        *,
+        neck_epoch: int | None = None,
+        neck_boot_id: str | None = None,
     ) -> bool:
         clean_positions = _require_finite_floats(positions, 'positions')
         clean_velocities = _require_finite_floats(velocities, 'velocities')
@@ -945,8 +1056,41 @@ class RosGatewayThread:
             pub = self._joint_target_pubs.get(topic)
             if self._closed or pub is None or self._JointState is None:
                 return False
-            if topic == '/control/joint_target':
-                stamp_ns = self._fresh_control_stamp_ns(stamp_ns, monotonic=True)
+            if topic == '/neck/joint_target':
+                if bool(getattr(self, '_neck_stop_pending', False)):
+                    # Stop barrier awaiting authoritative confirmation from neck_controller /neck/status.
+                    return False
+                now_ns = self._now_ns()
+                cur_epoch = int(getattr(self, '_neck_stop_epoch', 0))
+                cur_boot = str(getattr(self, '_neck_boot_id', ''))
+                stop_floor = int(getattr(self, '_neck_stop_floor_ns', 0))
+                if neck_epoch is not None:
+                    if not cur_boot:
+                        # Do not emit epoch-gated neck targets before learning controller's boot_id.
+                        return False
+                    if isinstance(neck_epoch, bool) or int(neck_epoch) != cur_epoch:
+                        return False
+                    if not isinstance(neck_boot_id, str) or neck_boot_id != cur_boot:
+                        return False
+                    # Cross-channel epoch + boot_id verified: stamp strictly with host clock
+                    # and embed neck_epoch:<N>:<boot_id> so neck_controller enforces exact match.
+                    last_neck = int(self._last_control_stamp_by_topic.get(topic, 0))
+                    stamp_ns = max(now_ns, last_neck + 1)
+                    self._last_control_stamp_by_topic[topic] = stamp_ns
+                    frame_id = f'neck_epoch:{int(neck_epoch)}:{cur_boot}'
+                else:
+                    # Without explicit cross-channel neck_epoch: forbid future stamps, forbid unstamped
+                    # targets, and never refresh stale stamps forward across a stop barrier.
+                    if stamp_ns is not None and stamp_ns > now_ns:
+                        return False
+                    if stamp_ns is None or stamp_ns <= 0:
+                        return False
+                    if stop_floor > 0 and stamp_ns <= stop_floor:
+                        return False
+                    if stamp_ns > self._last_control_stamp_by_topic.get(topic, 0):
+                        self._last_control_stamp_by_topic[topic] = stamp_ns
+            elif topic == '/control/joint_target':
+                stamp_ns = self._fresh_control_stamp_ns(stamp_ns, monotonic=True, topic=topic)
             msg = self._JointState()
             self._fill_stamp(msg, stamp_ns)
             msg.header.frame_id = str(frame_id or '')
@@ -1068,6 +1212,11 @@ class RosGatewayThread:
             except Exception:
                 payload = {'raw': str(getattr(msg, 'data', ''))}
             self._store.record_snapshot(channel, payload)
+            if channel == 'telemetry:neck_status' and isinstance(payload, dict):
+                rep_ep = payload.get('stop_epoch')
+                rep_boot = payload.get('boot_id')
+                if isinstance(rep_ep, int) and not isinstance(rep_ep, bool) and rep_ep >= 0:
+                    self.sync_neck_stop_epoch(rep_ep, rep_boot if isinstance(rep_boot, str) else '')
         return _cb
 
     def send_play_action(

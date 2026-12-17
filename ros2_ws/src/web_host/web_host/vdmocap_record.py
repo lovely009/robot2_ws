@@ -6,7 +6,6 @@ from ipaddress import IPv4Address
 import json
 import math
 from pathlib import Path
-import runpy
 import sys
 import tempfile
 import time
@@ -14,9 +13,17 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .vdmocap_import import IMPORT_PATH
+from .vdmocap_sdk import (
+    BUNDLED_SDK_DIR,
+    INITIAL_POSITION_BODY,
+    INITIAL_POSITION_HAND_LEFT,
+    INITIAL_POSITION_HAND_RIGHT,
+    NAMES_JOINT_BODY,
+    load_sdk,
+)
 
 
-DEFAULT_SDK_DIR = Path.home() / '文档/DataRead_Python_Linux_SDK/DataRead_Python_Demo'
+DEFAULT_SDK_DIR = BUNDLED_SDK_DIR
 
 
 def sdk_frame(data):
@@ -61,25 +68,23 @@ def read_frames(sdk, peer, seconds):
 
 @contextmanager
 def body_connection(sdk_dir, ip, port):
-    # Use the vendor demo's joint order and T pose for the very same SDK connection.
-    demo_path = sdk_dir.resolve() / 'main.py'
-    sys.path.insert(0, str(demo_path.parent))
-    try:
-        demo = runpy.run_path(str(demo_path))
-        import vdmocapsdk_dataread as sdk
-    finally:
-        sys.path.pop(0)
-    rest = demo['global_initial_position_body']
+    sdk = load_sdk(sdk_dir)
+    rest = [list(point) for point in INITIAL_POSITION_BODY]
     peer = (0, str(ip), port)
     if not sdk.udp_open(0, 0):
         raise OSError('无法打开本地 UDP 接收端口')
     try:
-        if not sdk.udp_set_position_in_initial_tpose(*peer, sdk.WorldSpace.WS_Geo, rest,
-                demo['global_initial_position_hand_right'], demo['global_initial_position_hand_left']):
+        if not sdk.udp_set_position_in_initial_tpose(
+            *peer,
+            sdk.WorldSpace.WS_Geo,
+            rest,
+            INITIAL_POSITION_HAND_RIGHT,
+            INITIAL_POSITION_HAND_LEFT,
+        ):
             raise OSError('SDK 拒绝设置地理坐标系 T 姿')
         if not sdk.udp_send_request_connect(*peer):
             raise OSError(f'无法连接 {ip}:{port}/UDP')
-        yield sdk, peer, demo['NAMES_JOINT_BODY'], rest
+        yield sdk, peer, list(NAMES_JOINT_BODY), rest
     finally:
         try:
             sdk.udp_remove(*peer)

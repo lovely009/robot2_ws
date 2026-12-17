@@ -144,6 +144,17 @@ def create_app(
         on_state_changed=_on_lease_state_changed,
     )
     gateway.set_lease_state_callback(lease.on_remote_state)
+    if hasattr(gateway, 'set_neck_stop_epoch_callback'):
+        gateway.set_neck_stop_epoch_callback(
+            lambda ep, boot_id='': hub.schedule_broadcast(
+                'lease:state',
+                json.dumps({
+                    'op': 'neck:stop_epoch',
+                    'neck_stop_epoch': int(ep),
+                    'neck_boot_id': str(boot_id or ''),
+                }),
+            )
+        )
 
     owns_autoparser = motion_autoparser is None
     autoparser_enabled = (

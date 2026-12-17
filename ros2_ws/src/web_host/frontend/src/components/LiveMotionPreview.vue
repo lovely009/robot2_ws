@@ -8,6 +8,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { createMotionPreview } from '../renderers/motionPreview';
 import { store, MODEL } from '../core/store';
 import { pub } from '../core/ros';
+import { playbackSnapshot, subscribePlayback } from '../core/playback';
 import { runtime } from '../runtime';
 import { useLeaseStore } from '../stores/lease';
 import { bffClient } from '../api/bff_client';
@@ -17,9 +18,11 @@ import {
   detectLiveFollowTarget,
   LiveFollowController,
   mirrorRootQuaternion,
+  PlaybackTakeoverReleaseTracker,
   REGION_LABELS,
   REGION_PRESETS,
   selectActiveFollowJoints,
+  UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES,
   type BodyRegion,
   type LiveFollowPhase,
   type LiveFollowTargetStatus,
@@ -70,6 +73,8 @@ const armed = ref(false);
 const phase = ref<LiveFollowPhase>('idle');
 const rampProgress = ref(0);
 const disarmReason = ref('');
+const hostFeedbackAlert = ref('');
+const hostFeedbackLevel = ref<'warn' | 'err' | ''>('');
 const clampedCount = ref(0);
 const mirror = ref(false);
 const rampDurationSec = ref(2.0);
@@ -95,6 +100,7 @@ let abortController: AbortController | undefined;
 let display: { updateLiveFrame(pose: Frame): void; dispose(): void } | undefined;
 let animation = 0;
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+let lastStreamActivityAt = 0;
 let sceneControlVelocityLimits: Record<string, number> = {};
 let sceneMirrorMap: Record<string, [string, number]> | undefined;
 
@@ -166,15 +172,65 @@ function refreshTargetStatus(now = Date.now()) {
     {
       isOwner: leaseStore.isOwner,
       now,
+      playbackActive: playbackSnapshot().phase === 'running',
     },
   );
+  const cmdData = store.commandStatus?.data;
+  const cmdFresh = Boolean(store.commandStatus?.last && now - store.commandStatus.last >= 0 && now - store.commandStatus.last <= 2500);
+  const neckData = store.neckStatus?.data;
+  const neckFresh = Boolean(store.neckStatus?.at && now - store.neckStatus.at >= 0 && now - store.neckStatus.at <= 2500);
+  const hostReject = cmdFresh && typeof cmdData?.reject === 'string' ? cmdData.reject.trim() : '';
+  const hostClamp = cmdFresh && typeof cmdData?.clamp_notice === 'string' ? cmdData.clamp_notice.trim() : '';
+  const neckReject = neckFresh && typeof neckData?.reject === 'string' ? neckData.reject.trim() : '';
+  const errors: string[] = [];
+  if (hostReject) errors.push(`机身拒绝：${hostReject}`);
+  if (neckReject && (selectedRegions.value.has('neck') || controller.armed)) {
+    errors.push(`颈部拒绝：${neckReject}`);
+  }
+  if (errors.length) {
+    hostFeedbackAlert.value = errors.join('；');
+    hostFeedbackLevel.value = 'err';
+  } else if (hostClamp && controller.armed) {
+    hostFeedbackAlert.value = `主机安全保护：${hostClamp}`;
+    hostFeedbackLevel.value = 'warn';
+  } else {
+    hostFeedbackAlert.value = '';
+    hostFeedbackLevel.value = '';
+  }
+}
+
+let armedHasBody = false;
+let armedHasNeck = false;
+const releaseTracker = new PlaybackTakeoverReleaseTracker();
+
+function applyReleaseAction(action: { releaseBody: boolean; releaseNeck: boolean }) {
+  if (action.releaseBody) runtime.releaseHold();
+  if (action.releaseNeck) pub('neckStop', {});
+}
+
+function finalizeDisarmRelease(shouldReleaseHold: boolean) {
+  const action = releaseTracker.onDisarm(
+    shouldReleaseHold,
+    armedHasBody,
+    armedHasNeck,
+    playbackSnapshot(),
+  );
+  armedHasBody = false;
+  armedHasNeck = false;
+  applyReleaseAction(action);
+}
+
+function settlePlaybackTransition(snap: ReturnType<typeof playbackSnapshot>) {
+  if (snap.phase === 'running' && controller.armed) {
+    disarmRobot('动作回放接管控制，已自动退出同步控制');
+    return;
+  }
+  applyReleaseAction(releaseTracker.onPlaybackTransition(snap));
 }
 
 function disarmRobot(reason = '') {
   const res = controller.disarm(reason);
-  if (res.shouldReleaseHold) {
-    runtime.releaseHold();
-  }
+  finalizeDisarmRelease(res.shouldReleaseHold);
   if (reason) disarmReason.value = reason;
   syncControllerRefs();
 }
@@ -209,6 +265,8 @@ function toggleSyncControl() {
       measuredPose: currentMeasuredPose(),
       boundsByJoint: targetStatus.value.boundsByJoint,
     });
+    armedHasBody = activeFollowJoints.value.some(j => classifyJointRegion(j) !== 'neck');
+    armedHasNeck = activeFollowJoints.value.some(j => classifyJointRegion(j) === 'neck');
     syncControllerRefs();
   } catch (err) {
     disarmReason.value = err instanceof Error ? err.message : String(err);
@@ -226,6 +284,8 @@ function toggleMirror() {
       currentMeasuredPose(),
       targetStatus.value.boundsByJoint,
     );
+    armedHasBody = armedHasBody || activeFollowJoints.value.some(j => classifyJointRegion(j) !== 'neck');
+    armedHasNeck = armedHasNeck || activeFollowJoints.value.some(j => classifyJointRegion(j) === 'neck');
     syncControllerRefs();
   }
 }
@@ -244,8 +304,20 @@ function applyPreset(presetId: RegionPresetId) {
   const next = new Set<BodyRegion>(preset.regions.filter(r => availableRegions.value.includes(r)));
   if (!next.size) return;
   selectedRegions.value = next;
-  if (controller.armed && activeFollowJoints.value.length === 0) {
-    disarmRobot('当前所选部位无在线可用关节，已自动退出同步控制');
+  if (controller.armed) {
+    if (activeFollowJoints.value.length === 0) {
+      disarmRobot('当前所选部位无在线可用关节，已自动退出同步控制');
+    } else {
+      const hasBodyNow = activeFollowJoints.value.some(j => classifyJointRegion(j) !== 'neck');
+      const hasNeckNow = activeFollowJoints.value.some(j => classifyJointRegion(j) === 'neck');
+      if (hasBodyNow) armedHasBody = true;
+      if (hasNeckNow) {
+        armedHasNeck = true;
+      } else if (armedHasNeck) {
+        if (controller.mode === 'host') pub('neckStop', {});
+        armedHasNeck = false;
+      }
+    }
   }
 }
 
@@ -258,12 +330,28 @@ function toggleRegion(region: BodyRegion) {
     next.add(region);
   }
   selectedRegions.value = next;
-  if (controller.armed && activeFollowJoints.value.length === 0) {
-    disarmRobot('当前所选部位无在线可用关节，已自动退出同步控制');
+  if (controller.armed) {
+    if (activeFollowJoints.value.length === 0) {
+      disarmRobot('当前所选部位无在线可用关节，已自动退出同步控制');
+    } else {
+      const hasBodyNow = activeFollowJoints.value.some(j => classifyJointRegion(j) !== 'neck');
+      const hasNeckNow = activeFollowJoints.value.some(j => classifyJointRegion(j) === 'neck');
+      if (hasBodyNow) armedHasBody = true;
+      if (hasNeckNow) {
+        armedHasNeck = true;
+      } else if (armedHasNeck) {
+        if (controller.mode === 'host') pub('neckStop', {});
+        armedHasNeck = false;
+      }
+    }
   }
 }
 
 function applyEndpoint() {
+  if (!leaseStore.isOwner) {
+    disarmReason.value = '未持有控制权时仅允许使用服务端默认动捕地址预览，请先在顶部栏获取控制权';
+    return;
+  }
   const ipText = endpointIp.value.trim();
   const portText = String(endpointPort.value).trim();
   if (ipText && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ipText)) {
@@ -325,6 +413,7 @@ async function connect() {
   sceneControlJointNames.value = [];
   sceneControlVelocityLimits = {};
   sceneMirrorMap = undefined;
+  lastStreamActivityAt = 0;
 
   let scene: Scene | undefined;
   let latest: Frame | undefined;
@@ -346,13 +435,25 @@ async function connect() {
     const ipText = endpointIp.value.trim();
     const portNum = Number(String(endpointPort.value).trim());
     const requestBody: Record<string, any> = { model: props.model, viewer };
-    if (ipText) requestBody.ip = ipText;
-    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) requestBody.port = portNum;
-    const response = await bffClient.openLiveVdmocapStream(requestBody, abort.signal);
+    const sentCustomEndpoint = Boolean(leaseStore.isOwner && (ipText || (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535)));
+    if (sentCustomEndpoint) {
+      if (ipText) requestBody.ip = ipText;
+      if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) requestBody.port = portNum;
+    }
+    let response = await bffClient.openLiveVdmocapStream(requestBody, abort.signal);
     if (!response.ok) {
       const errBody = await response.json().catch(() => ({}));
-      const msg = errBody.error || errBody.detail?.error || (typeof errBody.detail === 'string' ? errBody.detail : '');
-      throw Error(msg || `HTTP ${response.status}`);
+      const errCode = errBody.code || errBody.detail?.code;
+      if (response.status === 403 && errCode === 'lease_required' && sentCustomEndpoint) {
+        response = await bffClient.openLiveVdmocapStream({ model: props.model, viewer }, abort.signal);
+      }
+      if (!response.ok) {
+        const finalErr = response.status === 403 && errCode === 'lease_required' && sentCustomEndpoint
+          ? await response.json().catch(() => ({}))
+          : errBody;
+        const msg = finalErr.error || finalErr.detail?.error || (typeof finalErr.detail === 'string' ? finalErr.detail : '');
+        throw Error(msg || `HTTP ${response.status}`);
+      }
     }
     if (!response.body) throw Error('浏览器未提供动捕数据流');
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -420,6 +521,7 @@ async function connect() {
           refreshTargetStatus();
         }
         if (event.type === 'state') {
+          lastStreamActivityAt = Date.now();
           state.value = event.state;
           detail.value = event.message || '';
           if (event.endpoint) {
@@ -433,7 +535,7 @@ async function connect() {
           if (controller.armed) {
             const stateRes = controller.onStreamState(event.state, Date.now());
             if (stateRes.disarmed) {
-              if (stateRes.shouldReleaseHold) runtime.releaseHold();
+              finalizeDisarmRelease(stateRes.shouldReleaseHold);
               if (stateRes.reason) disarmReason.value = stateRes.reason;
             }
             syncControllerRefs();
@@ -444,6 +546,7 @@ async function connect() {
           state.value = 'streaming';
           detail.value = '';
           const now = Date.now();
+          lastStreamActivityAt = now;
           const controlNames = sceneControlJointNames.value;
           const rawControl = Array.isArray(event.control_joint_positions)
             ? event.control_joint_positions
@@ -463,10 +566,12 @@ async function connect() {
           });
 
           if (stepRes.disarmed) {
-            if (stepRes.shouldReleaseHold) runtime.releaseHold();
+            finalizeDisarmRelease(stepRes.shouldReleaseHold);
             if (stepRes.disarmReason) disarmReason.value = stepRes.disarmReason;
           } else if (stepRes.publishes.length) {
             for (const item of stepRes.publishes) {
+              if (item.topic === 'jointTarget') armedHasBody = true;
+              if (item.topic === 'neckJointTarget') armedHasNeck = true;
               const ok = pub(item.topic, item.message);
               if (!ok) {
                 disarmRobot('控制指令发送失败，连接已断开');
@@ -517,12 +622,16 @@ watch(() => props.model, () => {
 });
 
 let unsubStopMotion: (() => void) | null = null;
+let unsubPlayback: (() => void) | null = null;
 
 onMounted(() => {
   unsubStopMotion = runtime.onStopMotion(() => {
     if (controller.armed) {
       disarmRobot('已触发全部软停，自动退出同步控制');
     }
+  });
+  unsubPlayback = subscribePlayback((snap) => {
+    settlePlaybackTransition(snap);
   });
   refreshTargetStatus();
   watchdogTimer = setInterval(() => {
@@ -536,9 +645,15 @@ onMounted(() => {
     if (state.value !== 'streaming') {
       const stateRes = controller.onStreamState(state.value, now);
       if (stateRes.disarmed) {
-        if (stateRes.shouldReleaseHold) runtime.releaseHold();
+        finalizeDisarmRelease(stateRes.shouldReleaseHold);
         if (stateRes.reason) disarmReason.value = stateRes.reason;
       }
+    } else if (lastStreamActivityAt > 0 && now - lastStreamActivityAt >= 2000) {
+      disarmRobot(
+        controller.mode === 'host'
+          ? '动捕数据流超过 2 秒无响应，已自动退出同步控制并释放保持'
+          : '动捕数据流超过 2 秒无响应，已自动退出同步控制',
+      );
     }
     syncControllerRefs();
   }, 100);
@@ -552,6 +667,10 @@ onBeforeUnmount(() => {
     unsubStopMotion();
     unsubStopMotion = null;
   }
+  if (unsubPlayback) {
+    unsubPlayback();
+    unsubPlayback = null;
+  }
   if (watchdogTimer !== null) {
     clearInterval(watchdogTimer);
     watchdogTimer = null;
@@ -560,6 +679,22 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', handlePageHide);
   if (controller.armed) {
     disarmRobot('');
+  }
+  // If unmounted while playback preflight/conversion is still unconfirmed, keep a self-cleaning
+  // one-shot subscriber so a failed preflight or BVH conversion still releases body hold / stops neck.
+  if (releaseTracker.hasDeferred) {
+    const pending = releaseTracker.takeDeferred();
+    let detach: (() => void) | null = null;
+    detach = subscribePlayback((snap) => {
+      if (snap.phase === 'running' && UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES.has(snap.rawPhase)) return;
+      if (detach) {
+        detach();
+        detach = null;
+      }
+      if (snap.phase !== 'running') {
+        applyReleaseAction(pending);
+      }
+    });
   }
   release();
 });
@@ -685,6 +820,14 @@ onBeforeUnmount(() => {
         <span>{{ disarmReason }}</span>
         <button type="button" aria-label="关闭提示" @click="disarmReason = ''">×</button>
       </div>
+      <div
+        v-if="hostFeedbackAlert"
+        class="live-host-alert"
+        :class="hostFeedbackLevel"
+        role="status"
+      >
+        <span>{{ hostFeedbackAlert }}</span>
+      </div>
     </div>
 
     <div class="live-stage">
@@ -734,6 +877,9 @@ onBeforeUnmount(() => {
 .live-chip.active { color: var(--accent); border-color: var(--accent); background: #162a23; }
 .live-disarm-alert { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 9px; border-radius: 4px; background: #2d1b18; border: 1px solid #69463d; color: var(--err); font-size: 11px; }
 .live-disarm-alert button { padding: 0 4px; color: inherit; font-size: 14px; line-height: 1; }
+.live-host-alert { display: flex; align-items: center; gap: 8px; padding: 5px 9px; border-radius: 4px; font-size: 11px; border: 1px solid var(--line-2); }
+.live-host-alert.warn { background: #292212; border-color: #6e5928; color: var(--warn); }
+.live-host-alert.err { background: #2d1b18; border-color: #69463d; color: var(--err); }
 .live-stage { position: relative; flex: 1; min-height: 0; }
 .live-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .live-status { position: absolute; inset: 0; display: flex; gap: 7px; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; pointer-events: none; }

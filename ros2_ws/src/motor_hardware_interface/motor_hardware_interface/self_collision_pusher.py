@@ -6,13 +6,118 @@ inflation margin (default 25 mm), preventing MIT position springs from fighting 
 """
 from __future__ import annotations
 
+import ctypes
 import math
 from pathlib import Path
+import time
 from typing import Any, Iterable
 
 import numpy as np
 import pinocchio as pin
 from scipy.ndimage import gaussian_filter1d
+
+_C_DBL_P = ctypes.POINTER(ctypes.c_double)
+_C_I32_P = ctypes.POINTER(ctypes.c_int32)
+_C_U8_P = ctypes.POINTER(ctypes.c_uint8)
+_C_I8_P = ctypes.POINTER(ctypes.c_int8)
+_NATIVE_ABI_VERSION = 2
+_NATIVE_LIB_LOADED = False
+_NATIVE_LIB: ctypes.CDLL | None = None
+
+
+def _load_follow_collision_native() -> ctypes.CDLL | None:
+    """Lazy-load libfollow_collision_native.so (pure C ABI Pinocchio+coal accelerator)."""
+    global _NATIVE_LIB_LOADED, _NATIVE_LIB
+    if _NATIVE_LIB_LOADED:
+        return _NATIVE_LIB
+    _NATIVE_LIB_LOADED = True
+    candidates: list[Path] = []
+    try:
+        from ament_index_python.packages import get_package_prefix
+        candidates.append(Path(get_package_prefix('motor_hardware_interface')) / 'lib' / 'libfollow_collision_native.so')
+    except Exception:
+        pass
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        for rel in (
+            'lib/libfollow_collision_native.so',
+            'install/motor_hardware_interface/lib/libfollow_collision_native.so',
+            'build/motor_hardware_interface/libfollow_collision_native.so',
+        ):
+            p = parent / rel
+            if p.is_file():
+                candidates.append(p)
+    def _try_open_and_check_abi(target: str) -> ctypes.CDLL | None:
+        try:
+            cand = ctypes.CDLL(target)
+        except OSError:
+            return None
+        abi_fn = getattr(cand, 'fc_abi_version', None)
+        if abi_fn is None:
+            return None
+        abi_fn.argtypes = []
+        abi_fn.restype = ctypes.c_int
+        try:
+            if int(abi_fn()) != _NATIVE_ABI_VERSION:
+                return None
+        except Exception:
+            return None
+        return cand
+
+    lib: ctypes.CDLL | None = None
+    for path in candidates:
+        if not path.is_file():
+            continue
+        lib = _try_open_and_check_abi(str(path))
+        if lib is not None:
+            break
+    if lib is None:
+        lib = _try_open_and_check_abi('libfollow_collision_native.so')
+    if lib is None:
+        return None
+
+    lib.fc_create.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, _C_I32_P, _C_I32_P, ctypes.c_int, _C_DBL_P, ctypes.c_int,
+    ]
+    lib.fc_create.restype = ctypes.c_void_p
+    lib.fc_destroy.argtypes = [ctypes.c_void_p]
+    lib.fc_destroy.restype = None
+    lib.fc_model_nq.argtypes = [ctypes.c_void_p]
+    lib.fc_model_nq.restype = ctypes.c_int
+    lib.fc_model_ngeoms.argtypes = [ctypes.c_void_p]
+    lib.fc_model_ngeoms.restype = ctypes.c_int
+
+    lib.fc_min_profile_distance_certified_pair.argtypes = [
+        ctypes.c_void_p,
+        _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_DBL_P,
+        ctypes.c_int, _C_I32_P, ctypes.c_int, _C_U8_P, ctypes.c_int, _C_DBL_P,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+        _C_DBL_P, _C_DBL_P,
+    ]
+    lib.fc_min_profile_distance_certified_pair.restype = ctypes.c_int
+
+    lib.fc_verify_rt_envelope_certified.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_double,
+        _C_DBL_P, _C_DBL_P, _C_DBL_P, _C_U8_P,
+        _C_DBL_P, _C_DBL_P, _C_I8_P, _C_DBL_P, _C_DBL_P,
+        _C_I32_P, ctypes.c_int, _C_U8_P, ctypes.c_int,
+        ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+        _C_DBL_P,
+    ]
+    lib.fc_verify_rt_envelope_certified.restype = ctypes.c_int
+
+    lib.fc_min_linear_segment_distance.argtypes = [
+        ctypes.c_void_p,
+        _C_DBL_P, _C_DBL_P, _C_I32_P, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
+        _C_DBL_P,
+    ]
+    lib.fc_min_linear_segment_distance.restype = ctypes.c_int
+
+    _NATIVE_LIB = lib
+    return _NATIVE_LIB
 
 DEFAULT_L1_MARGIN_M = 0.020  # 20 mm (2 cm) L1 RT elastic layer
 DEFAULT_L2_MARGIN_M = 0.025  # 25 mm (2.5 cm) L2 planning/follow cushion (> L1 to avoid chatter)
@@ -60,7 +165,10 @@ def resolve_collision_assets(urdf_file: str | Path) -> tuple[str, str]:
 class _CollisionView:
     """Cached GeometryModel/GeometryData & lever-arm bounds for an active joint subset."""
 
-    __slots__ = ('geom_model', 'geom_data', 'active_pair_joints', 'joint_lever_radius')
+    __slots__ = (
+        'geom_model', 'geom_data', 'active_pair_joints', 'joint_lever_radius',
+        'lever_cache', 'moving_cache', 'full_pair_ids', 'active_joint_mask', 'owner',
+    )
 
     def __init__(
         self,
@@ -68,11 +176,19 @@ class _CollisionView:
         geom_data: pin.GeometryData,
         active_pair_joints: set[str],
         joint_lever_radius: dict[str, float],
+        full_pair_ids: np.ndarray | None = None,
+        active_joint_mask: np.ndarray | None = None,
+        owner: Any = None,
     ) -> None:
         self.geom_model = geom_model
         self.geom_data = geom_data
         self.active_pair_joints = active_pair_joints
         self.joint_lever_radius = joint_lever_radius
+        self.lever_cache: dict[tuple[str, ...], tuple[np.ndarray, bool]] = {}
+        self.moving_cache: dict[frozenset[str], tuple[_CollisionView, list[int]]] = {}
+        self.full_pair_ids = full_pair_ids
+        self.active_joint_mask = active_joint_mask
+        self.owner = owner
 
 
 class SelfCollisionPusher:
@@ -228,11 +344,23 @@ class SelfCollisionPusher:
         self.active_pair_joints, self.joint_lever_radius = self._compute_pair_metadata(
             self.geom_model, present_joints=static_active_set
         )
+        self._full_pair_keys: tuple[tuple[int, int], ...] = tuple(
+            (int(cp.first), int(cp.second)) for cp in self.geom_model.collisionPairs
+        )
+        full_pair_ids = np.arange(len(self.geom_model.collisionPairs), dtype=np.int32)
         self._full_view = _CollisionView(
-            self.geom_model, self.geom_data, self.active_pair_joints, self.joint_lever_radius
+            self.geom_model, self.geom_data, self.active_pair_joints, self.joint_lever_radius,
+            full_pair_ids=full_pair_ids,
+            active_joint_mask=self._make_active_joint_mask(self.active_pair_joints),
+            owner=self,
         )
         self._view_cache: dict[frozenset[str], _CollisionView] = {}
-        self._moving_view_cache: dict[tuple[int, frozenset[str]], tuple[_CollisionView, list[int]]] = {}
+
+        self._native_lib: ctypes.CDLL | None = None
+        self._native_handle: int | None = None
+        self._use_native: bool = True
+        self._q_items: list[tuple[str, int]] = list(self.joint_to_q.items())
+        self._init_native(kin_path, col_path)
 
         self._q_neutral = pin.neutral(self.model)
         # Warm-up & neutral-pose clearance assertion
@@ -245,6 +373,108 @@ class SelfCollisionPusher:
             raise ValueError(
                 f'模型零位自碰撞间隙不足（{min_d * 1000.0:.1f} mm <= {neutral_assert_margin_m * 1000.0:.1f} mm）'
             )
+
+    def _init_native(self, kin_path: Path, col_path: Path) -> None:
+        n_pairs = len(self.geom_model.collisionPairs)
+        if n_pairs <= 0:
+            return
+        lib = _load_follow_collision_native()
+        if lib is None:
+            return
+        nq = int(self.model.nq)
+        pair_first = np.fromiter(
+            (int(cp.first) for cp in self.geom_model.collisionPairs),
+            dtype=np.int32, count=n_pairs,
+        )
+        pair_second = np.fromiter(
+            (int(cp.second) for cp in self.geom_model.collisionPairs),
+            dtype=np.int32, count=n_pairs,
+        )
+        full_lever = np.zeros((n_pairs, nq), dtype=np.float64)
+        for k, cp in enumerate(self.geom_model.collisionPairs):
+            c1 = self._geom_lever_contrib[cp.first]
+            c2 = self._geom_lever_contrib[cp.second]
+            for jname, q_idx in self._q_items:
+                in1 = jname in c1
+                in2 = jname in c2
+                if in1 == in2:
+                    continue
+                r = c1[jname] if in1 else c2[jname]
+                full_lever[k, q_idx] = float(r)
+        handle = lib.fc_create(
+            str(kin_path).encode('utf-8'),
+            str(col_path).encode('utf-8'),
+            pair_first.ctypes.data_as(_C_I32_P),
+            pair_second.ctypes.data_as(_C_I32_P),
+            n_pairs,
+            full_lever.ctypes.data_as(_C_DBL_P),
+            nq,
+        )
+        if not handle:
+            return
+        if (
+            lib.fc_model_nq(handle) != nq
+            or lib.fc_model_ngeoms(handle) != len(self.geom_model.geometryObjects)
+        ):
+            lib.fc_destroy(handle)
+            return
+        self._native_lib = lib
+        self._native_handle = int(handle)
+
+    def _make_active_joint_mask(self, active_joints: Iterable[str]) -> np.ndarray:
+        mask = np.zeros(int(self.model.nq), dtype=np.uint8)
+        for name in active_joints:
+            q_idx = self.joint_to_q.get(name)
+            if q_idx is not None:
+                mask[q_idx] = 1
+        return mask
+
+    def _validate_view(self, view: _CollisionView) -> None:
+        if not isinstance(view, _CollisionView) or view.owner is not self:
+            raise ValueError('自碰撞视图归属不匹配')
+        n_pairs = len(view.geom_model.collisionPairs)
+        pids = view.full_pair_ids
+        if (
+            not isinstance(pids, np.ndarray)
+            or pids.ndim != 1
+            or pids.dtype != np.int32
+            or not pids.flags['C_CONTIGUOUS']
+            or len(pids) != n_pairs
+        ):
+            raise ValueError('自碰撞视图碰撞对编号数组无效')
+        mask = view.active_joint_mask
+        if (
+            not isinstance(mask, np.ndarray)
+            or mask.ndim != 1
+            or mask.dtype != np.uint8
+            or not mask.flags['C_CONTIGUOUS']
+            or len(mask) != int(self.model.nq)
+        ):
+            raise ValueError('自碰撞视图活动关节掩码无效')
+        n_full = len(self._full_pair_keys)
+        full_keys = self._full_pair_keys
+        for i, cp in enumerate(view.geom_model.collisionPairs):
+            pid = int(pids[i])
+            if pid < 0 or pid >= n_full or full_keys[pid] != (int(cp.first), int(cp.second)):
+                raise ValueError('自碰撞视图碰撞对映射与主模型不一致')
+
+    def _can_use_native_view(self, view: _CollisionView) -> bool:
+        self._validate_view(view)
+        return self.native_accelerated
+
+    @property
+    def native_accelerated(self) -> bool:
+        return bool(self._use_native and self._native_handle and self._native_lib is not None)
+
+    def __del__(self) -> None:
+        handle = getattr(self, '_native_handle', None)
+        lib = getattr(self, '_native_lib', None)
+        if handle and lib is not None:
+            self._native_handle = None
+            try:
+                lib.fc_destroy(handle)
+            except Exception:
+                pass
 
     def _compute_pair_metadata(
         self,
@@ -291,15 +521,22 @@ class SelfCollisionPusher:
         sub_gm = pin.GeometryModel()
         for go in self.geom_model.geometryObjects:
             sub_gm.addGeometryObject(go.copy())
-        for cp in self.geom_model.collisionPairs:
+        kept_ids: list[int] = []
+        for idx_cp, cp in enumerate(self.geom_model.collisionPairs):
             if (
                 self._geom_required_chains[cp.first] <= key
                 and self._geom_required_chains[cp.second] <= key
             ):
                 sub_gm.addCollisionPair(cp)
+                kept_ids.append(idx_cp)
         sub_gd = pin.GeometryData(sub_gm)
         active_joints, lever_radius = self._compute_pair_metadata(sub_gm, present_joints=key)
-        view = _CollisionView(sub_gm, sub_gd, active_joints, lever_radius)
+        view = _CollisionView(
+            sub_gm, sub_gd, active_joints, lever_radius,
+            full_pair_ids=np.ascontiguousarray(kept_ids, dtype=np.int32),
+            active_joint_mask=self._make_active_joint_mask(active_joints),
+            owner=self,
+        )
         if len(self._view_cache) >= 64:
             self._view_cache.clear()
         self._view_cache[key] = view
@@ -352,6 +589,7 @@ class SelfCollisionPusher:
 
     def min_distance_for_q(self, q: np.ndarray, *, view: _CollisionView | None = None) -> float:
         v = view if view is not None else self._full_view
+        self._validate_view(v)
         if not v.geom_model.collisionPairs:
             return math.inf
         pin.computeDistances(self.model, self.data, v.geom_model, v.geom_data, q)
@@ -376,6 +614,7 @@ class SelfCollisionPusher:
             self._present_joints(pose) if adaptive_subset else None,
             adaptive_subset=adaptive_subset,
         )
+        self._validate_view(resolved_view)
         return self.min_distance_for_q(
             self._dict_to_q(pose, require_full_state=require_full_state, view=resolved_view),
             view=resolved_view,
@@ -391,24 +630,98 @@ class SelfCollisionPusher:
         adaptive_subset: bool = False,
         check_axis_corners: bool = False,
         view: _CollisionView | None = None,
+        threshold_m: float | None = None,
     ) -> float:
         """Check minimum clearance along pose_a -> pose_b (and optionally independent-axis corners)."""
         if view is None:
             present = (self._present_joints(pose_a) & self._present_joints(pose_b)) if adaptive_subset else None
             view = self._resolve_view(present, adaptive_subset=adaptive_subset)
+        self._validate_view(view)
         if not view.geom_model.collisionPairs:
             return math.inf
-        qa = self._dict_to_q(pose_a, require_full_state=require_full_state, view=view)
-        qb = self._dict_to_q(pose_b, require_full_state=require_full_state, view=view)
-        min_d = math.inf
+        qa = np.ascontiguousarray(self._dict_to_q(pose_a, require_full_state=require_full_state, view=view), dtype=np.float64)
+        qb = np.ascontiguousarray(self._dict_to_q(pose_b, require_full_state=require_full_state, view=view), dtype=np.float64)
+        if self._can_use_native_view(view):
+            pids = view.full_pair_ids
+            assert pids is not None
+            out_min = ctypes.c_double(0.0)
+            rc = self._native_lib.fc_min_linear_segment_distance(  # type: ignore[union-attr]
+                self._native_handle,
+                qa.ctypes.data_as(_C_DBL_P),
+                qb.ctypes.data_as(_C_DBL_P),
+                pids.ctypes.data_as(_C_I32_P),
+                int(len(pids)),
+                max(1, int(samples)),
+                1 if check_axis_corners else 0,
+                1 if threshold_m is not None else 0,
+                float(threshold_m) if threshold_m is not None else 0.0,
+                ctypes.byref(out_min),
+            )
+            if rc == 0:
+                return float(out_min.value)
+            if rc == -1:
+                raise ValueError('自碰撞距离计算返回非有限值')
+            raise ValueError('原生自碰撞线性段校验参数无效')
+        # Fast exact Lipschitz certification: every point on the linear segment and every
+        # axis-aligned L-path corner lies inside [min(qa, qb), max(qa, qb)]. When the single
+        # midpoint lower bound already exceeds threshold_m, all sampled points & corners are
+        # mathematically proven >= threshold_m in 1 FCL evaluation instead of O(N) evaluations.
+        failing_cols: set[int] | None = None
+        eval_pids: np.ndarray | None = None
+        min_certified_ok = math.inf
+        if threshold_m is not None:
+            moved_names = [
+                name for name, q_idx in self.joint_to_q.items()
+                if abs(float(qb[q_idx] - qa[q_idx])) > 1e-9
+            ]
+            if not moved_names:
+                return self.min_distance_for_q(qb, view=view)
+            pair_lever, lip_ok = self._pair_lever_matrix(moved_names, view)
+            if lip_ok:
+                mid_q = 0.5 * (qa + qb)
+                half_dq = np.array(
+                    [0.5 * abs(float(qb[self.joint_to_q[n]] - qa[self.joint_to_q[n]])) for n in moved_names],
+                    dtype=np.float64,
+                )
+                pair_d_mid = self._pair_distances_for_q(mid_q, view=view)
+                pair_lb = pair_d_mid - (pair_lever @ half_dq)
+                d_lb = float(np.min(pair_lb))
+                if d_lb >= threshold_m:
+                    return d_lb
+                # Only pairs with pair_lb < threshold_m can violate threshold_m inside [min(qa,qb), max(qa,qb)];
+                # certified-safe pairs need not be re-evaluated along segment samples or L-path corners.
+                fail_mask = pair_lb < threshold_m
+                ok_mask = ~fail_mask
+                if np.any(ok_mask):
+                    min_certified_ok = float(np.min(pair_lb[ok_mask]))
+                eval_pids = np.flatnonzero(fail_mask)
+                active_j = np.any(pair_lever[fail_mask] > 0.0, axis=0)
+                failing_cols = {
+                    self.joint_to_q[moved_names[j]]
+                    for j in range(len(moved_names))
+                    if bool(active_j[j])
+                }
+
+        def _min_d_eval(q_vec: np.ndarray) -> float:
+            if eval_pids is None:
+                return self.min_distance_for_q(q_vec, view=view)
+            return float(np.min(self._pair_distances_for_q(q_vec, view=view, pair_indices=eval_pids)))
+
+        min_d = min_certified_ok
         steps = max(1, int(samples))
         for k in range(1, steps + 1):
             u = k / steps
-            d = self.min_distance_for_q(qa + u * (qb - qa), view=view)
+            d = _min_d_eval(qa + u * (qb - qa))
             if d < min_d:
                 min_d = d
+            if threshold_m is not None and min_d < threshold_m:
+                return min_d
         if check_axis_corners:
-            moved_cols = [idx for idx in range(len(qa)) if abs(float(qb[idx] - qa[idx])) > 1e-4]
+            moved_cols = [
+                idx for idx in range(len(qa))
+                if abs(float(qb[idx] - qa[idx])) > 1e-4
+                and (failing_cols is None or idx in failing_cols)
+            ]
             if len(moved_cols) >= 2:
                 # Independent per-axis PositionProfiles can finish one axis before others;
                 # sample both legs of each single-axis-ahead L-path (qa -> q_corner -> qb)
@@ -421,14 +734,18 @@ class SelfCollisionPusher:
                     for u in edge_us:
                         q_leg1 = qa.copy()
                         q_leg1[col] = qa[col] + u * (qb[col] - qa[col])
-                        d_c = self.min_distance_for_q(q_leg1, view=view)
+                        d_c = _min_d_eval(q_leg1)
                         if d_c < min_d:
                             min_d = d_c
+                        if threshold_m is not None and min_d < threshold_m:
+                            return min_d
                     for u in tail_us:
                         q_leg2 = q_corner + u * (qb - q_corner)
-                        d_c = self.min_distance_for_q(q_leg2, view=view)
+                        d_c = _min_d_eval(q_leg2)
                         if d_c < min_d:
                             min_d = d_c
+                        if threshold_m is not None and min_d < threshold_m:
+                            return min_d
         return min_d
 
     @staticmethod
@@ -479,6 +796,32 @@ class SelfCollisionPusher:
     ) -> float:
         return cls._position_profile_eval_pv(pos, vel, target, rem, acc, t)[0]
 
+    @staticmethod
+    def _position_profile_eval_batch(
+        p0: np.ndarray,
+        v0: np.ndarray,
+        tgt: np.ndarray,
+        r0: np.ndarray,
+        r1: np.ndarray,
+        r2: np.ndarray,
+        a0: np.ndarray,
+        a2: np.ndarray,
+        total_r: np.ndarray,
+        t: float,
+    ) -> np.ndarray:
+        """Vectorized exact mirror of PositionProfile::advance(t) for all planned joints."""
+        s = max(0.0, float(t))
+        dt0 = np.minimum(s, r0)
+        p = p0 + v0 * dt0 + 0.5 * a0 * (dt0 * dt0)
+        v = v0 + a0 * dt0
+        rem = s - dt0
+        dt1 = np.minimum(rem, r1)
+        p = p + v * dt1
+        rem = rem - dt1
+        dt2 = np.minimum(rem, r2)
+        p = p + v * dt2 + 0.5 * a2 * (dt2 * dt2)
+        return np.where(s >= total_r, tgt, p)
+
     def _min_profile_distance_certified_pair(
         self,
         start_pose: dict[str, float],
@@ -490,91 +833,373 @@ class SelfCollisionPusher:
         require_full_state: bool = False,
         adaptive_subset: bool = False,
         view: _CollisionView | None = None,
+        extra_margin_pairs: np.ndarray | None = None,
+        start_pose_hi: dict[str, float] | None = None,
+        start_vel_hi: dict[str, float] | None = None,
+        jerk_smoothing_s: float = 0.0,
         min_half_dt_s: float = 0.0005,
         max_evals: int = 256,
     ) -> tuple[float, float]:
         """Return (certified_lower_bound, min_sampled_distance) over continuous rollout [0, D].
 
-        Uses exact per-joint speed bound v_bound = max(|v0|, peak) and kinematic lever-arm R_j so
-        |d(q(t)) - d(q(t_mid))| <= L_local * |t - t_mid| across every sub-interval [t_a, t_b].
-        certified_lower_bound >= threshold_m ONLY when the ENTIRE continuous rollout [0, D]
-        is mathematically certified >= threshold_m; otherwise certified_lower_bound < threshold_m.
+        Uses exact per-joint speed bound v_bound = max(|v0|, peak), per-pair kinematic lever
+        matrix pair_lever, vectorized profile evaluation, per-interval active-pair pruning,
+        optional exact 2-corner (p_lo, v_lo)-(p_hi, v_hi) monotonic envelope bracketing for
+        uncertain initial RT state, and exact boxcar S-curve smoothing remainder amax * Ts^2 / 24.
+        certified_lower_bound >= threshold_m ONLY when the ENTIRE continuous smoothed rollout is
+        mathematically certified >= threshold_m; otherwise < threshold_m.
         """
         if view is None:
             present = (self._present_joints(start_pose) & self._present_joints(target_pose)) if adaptive_subset else None
             view = self._resolve_view(present, adaptive_subset=adaptive_subset)
-        if not view.geom_model.collisionPairs:
-            return math.inf, math.inf
-        qa = self._dict_to_q(start_pose, require_full_state=require_full_state, view=view)
-        qb = self._dict_to_q(target_pose, require_full_state=require_full_state, view=view)
+        self._validate_view(view)
+        n_pairs = len(view.geom_model.collisionPairs)
         vel_map = start_vel or {}
+        has_hi = (start_pose_hi is not None) or (start_vel_hi is not None)
+        vel_hi_map = start_vel_hi if start_vel_hi is not None else vel_map
+        for name in self.joint_to_q:
+            if name in vel_map and vel_map[name] is not None:
+                if not math.isfinite(float(vel_map[name])):
+                    raise ValueError(f'关节 {name} 速度包含非有限值')
+            if has_hi and name in vel_hi_map and vel_hi_map[name] is not None:
+                if not math.isfinite(float(vel_hi_map[name])):
+                    raise ValueError(f'关节 {name} 上界速度包含非有限值')
+        if n_pairs == 0:
+            if extra_margin_pairs is not None:
+                extra_arr0 = np.ascontiguousarray(extra_margin_pairs, dtype=np.float64)
+                if extra_arr0.ndim != 1 or len(extra_arr0) != 0:
+                    raise ValueError('自碰撞附加安全余量维度不匹配')
+            return math.inf, math.inf
+        qa = np.ascontiguousarray(self._dict_to_q(start_pose, require_full_state=require_full_state, view=view), dtype=np.float64)
+        qb = np.ascontiguousarray(self._dict_to_q(target_pose, require_full_state=require_full_state, view=view), dtype=np.float64)
         vmax_map = velocity_limits or {}
+        qa_hi = (
+            np.ascontiguousarray(self._dict_to_q(start_pose_hi, require_full_state=require_full_state, view=view), dtype=np.float64)
+            if start_pose_hi is not None else qa
+        )
+        ts_sm = max(0.0, float(jerk_smoothing_s)) if math.isfinite(jerk_smoothing_s) else 0.0
+
+        extra_arr: np.ndarray | None = None
+        if extra_margin_pairs is not None:
+            extra_arr = np.ascontiguousarray(extra_margin_pairs, dtype=np.float64)
+            if extra_arr.ndim != 1 or len(extra_arr) != n_pairs:
+                raise ValueError('自碰撞附加安全余量维度不匹配')
+            if not np.isfinite(extra_arr).all() or bool((extra_arr < 0.0).any()):
+                raise ValueError('自碰撞附加安全余量非有限或为负')
+
+        if self._can_use_native_view(view):
+            nq = int(self.model.nq)
+            va_arr = np.zeros(nq, dtype=np.float64)
+            va_hi_arr = np.zeros(nq, dtype=np.float64) if has_hi else va_arr
+            vmax_arr = np.ones(nq, dtype=np.float64)
+            for name, q_idx in self._q_items:
+                raw_v0 = vel_map.get(name, 0.0)
+                va_arr[q_idx] = 0.0 if raw_v0 is None else float(raw_v0)
+                if has_hi:
+                    raw_v0h = vel_hi_map.get(name, va_arr[q_idx])
+                    va_hi_arr[q_idx] = va_arr[q_idx] if raw_v0h is None else float(raw_v0h)
+                vm = float(vmax_map.get(name, 1.0))
+                vmax_arr[q_idx] = vm if (math.isfinite(vm) and vm > 0.0) else 1.0
+            pids = view.full_pair_ids
+            assert pids is not None
+            act_mask = view.active_joint_mask
+            assert act_mask is not None
+            out_lb = ctypes.c_double(0.0)
+            out_ms = ctypes.c_double(0.0)
+            rc = self._native_lib.fc_min_profile_distance_certified_pair(  # type: ignore[union-attr]
+                self._native_handle,
+                qa.ctypes.data_as(_C_DBL_P),
+                va_arr.ctypes.data_as(_C_DBL_P),
+                qa_hi.ctypes.data_as(_C_DBL_P) if has_hi else None,
+                va_hi_arr.ctypes.data_as(_C_DBL_P) if has_hi else None,
+                qb.ctypes.data_as(_C_DBL_P),
+                vmax_arr.ctypes.data_as(_C_DBL_P),
+                1 if has_hi else 0,
+                pids.ctypes.data_as(_C_I32_P),
+                int(len(pids)),
+                act_mask.ctypes.data_as(_C_U8_P),
+                int(len(act_mask)),
+                extra_arr.ctypes.data_as(_C_DBL_P) if extra_arr is not None else None,
+                float(ts_sm),
+                float(threshold_m),
+                float(min_half_dt_s),
+                int(max_evals),
+                ctypes.byref(out_lb),
+                ctypes.byref(out_ms),
+            )
+            if rc == 0:
+                return float(out_lb.value), float(out_ms.value)
+            if rc == -1:
+                raise ValueError('自碰撞距离计算返回非有限值')
+            raise ValueError('原生自碰撞轮廓校验参数无效')
+        extra_margin_pairs = extra_arr
 
         plans: list[
-            tuple[int, float, float, float, tuple[float, float, float], tuple[float, float, float], float, float]
+            tuple[
+                int,
+                float, float, float, tuple[float, float, float], tuple[float, float, float], float, float,
+                float, float, tuple[float, float, float], tuple[float, float, float], float, float,
+                bool, float,
+            ]
         ] = []
+        plan_names: list[str] = []
         total_dur = 0.0
         for name, q_idx in self.joint_to_q.items():
             p0 = float(qa[q_idx])
+            p0_hi = float(qa_hi[q_idx])
             p1 = float(qb[q_idx])
-            v0 = float(vel_map.get(name, 0.0))
-            if not math.isfinite(v0):
-                v0 = 0.0
-            if abs(p1 - p0) <= 1e-6 and abs(v0) <= 1e-6:
-                continue
+            raw_v0 = vel_map.get(name, 0.0)
+            v0 = 0.0 if raw_v0 is None else float(raw_v0)
+            raw_v0h = vel_hi_map.get(name, v0)
+            v0_hi = v0 if raw_v0h is None else float(raw_v0h)
+            if p0 > p0_hi:
+                p0, p0_hi = p0_hi, p0
+            if v0 > v0_hi:
+                v0, v0_hi = v0_hi, v0
+            is_env = (p0_hi - p0) > 1e-9 or (v0_hi - v0) > 1e-9
             vmax = float(vmax_map.get(name, 1.0))
             if not math.isfinite(vmax) or vmax <= 0.0:
                 vmax = 1.0
-            rem, acc, dur = self._position_profile_plan(p0, v0, p1, vmax)
-            v_peak = max(abs(v0), abs(acc[2]) * rem[2])
-            r_j = view.joint_lever_radius.get(name, 0.0)
-            lip_j = math.inf if (not math.isfinite(r_j) and v_peak > 0.0) else (r_j * v_peak)
-            plans.append((q_idx, p0, v0, p1, rem, acc, dur, lip_j))
-            if dur > total_dur:
-                total_dur = dur
+            # PositionProfile assumes |v0| <= vmax; overspeed causes a terminal snap discontinuity
+            # and invalidates the C^1 boxcar smoothing bound amax * Ts^2 / 24 -> fail closed.
+            if abs(v0) > vmax + 1e-9 or (is_env and abs(v0_hi) > vmax + 1e-9):
+                q_ov = 0.5 * (qa + qa_hi) if has_hi else qa
+                return -math.inf, float(self._pair_distances_for_q(q_ov, view=view).min())
+            if (
+                not is_env
+                and abs(p1 - p0) <= 1e-6
+                and abs(v0) <= 1e-6
+            ):
+                continue
+            rem_lo, acc_lo, dur_lo = self._position_profile_plan(p0, v0, p1, vmax)
+            v_peak_lo = max(abs(v0), abs(acc_lo[2]) * rem_lo[2])
+            if is_env:
+                rem_hi, acc_hi, dur_hi = self._position_profile_plan(p0_hi, v0_hi, p1, vmax)
+                v_peak_hi = max(abs(v0_hi), abs(acc_hi[2]) * rem_hi[2])
+            else:
+                rem_hi, acc_hi, dur_hi, v_peak_hi = rem_lo, acc_lo, dur_lo, v_peak_lo
+            dur_j = max(dur_lo, dur_hi)
+            # Exact boxcar FIR smoothing remainder: |q_smooth(t) - q_raw(t - Ts/2)| <= amax * Ts^2 / 24
+            smooth_j = (2.0 * vmax) * (ts_sm * ts_sm) / 24.0 if ts_sm > 0.0 else 0.0
+            plans.append((
+                q_idx,
+                p0, v0, p1, rem_lo, acc_lo, dur_lo, v_peak_lo,
+                p0_hi, v0_hi, rem_hi, acc_hi, dur_hi, v_peak_hi,
+                is_env, smooth_j,
+            ))
+            plan_names.append(name)
+            if dur_j > total_dur:
+                total_dur = dur_j
 
         if not plans or total_dur <= 1e-9:
-            d0 = self.min_distance_for_q(qb, view=view)
+            pair_d0 = self._pair_distances_for_q(qb, view=view)
+            m0 = extra_margin_pairs
+            if ts_sm > 0.0:
+                sm_names = plan_names if plan_names else list(view.active_pair_joints)
+                if sm_names:
+                    sm_lever, sm_ok = self._pair_lever_matrix(sm_names, view)
+                    if not sm_ok:
+                        return -math.inf, float(np.min(pair_d0))
+                    sm_vals = np.array(
+                        [
+                            (2.0 * (float(vmax_map.get(n, 1.0)) if math.isfinite(float(vmax_map.get(n, 1.0))) and float(vmax_map.get(n, 1.0)) > 0.0 else 1.0))
+                            * (ts_sm * ts_sm) / 24.0
+                            for n in sm_names
+                        ],
+                        dtype=np.float64,
+                    )
+                    sm_pairs0 = sm_lever @ sm_vals
+                    m0 = sm_pairs0 if m0 is None else (m0 + sm_pairs0)
+            if m0 is not None:
+                d0 = float(np.min(pair_d0 - m0))
+                return d0, float(np.min(pair_d0))
+            d0 = float(np.min(pair_d0))
             return d0, d0
 
-        q_buf = qa.copy()
+        pair_lever, lipschitz_ok = self._pair_lever_matrix(plan_names, view)
+        v_peaks = np.array([max(entry[7], entry[13]) for entry in plans], dtype=np.float64)
+        durs = np.array([max(entry[6], entry[12]) for entry in plans], dtype=np.float64)
+        smooth_vec = np.array([entry[15] for entry in plans], dtype=np.float64)
+        any_env = any(entry[14] for entry in plans)
+        base_margin: np.ndarray | None = extra_margin_pairs
+        if ts_sm > 0.0:
+            if not lipschitz_ok:
+                return -math.inf, float(np.min(self._pair_distances_for_q(qa, view=view)))
+            sm_pairs = pair_lever @ smooth_vec
+            base_margin = sm_pairs if base_margin is None else (base_margin + sm_pairs)
 
-        def _eval_at(t: float) -> float:
-            for q_idx, p0, v0, p1, rem, acc, _dur, _lip in plans:
-                q_buf[q_idx] = self._position_profile_eval(p0, v0, p1, rem, acc, t)
-            return self.min_distance_for_q(q_buf, view=view)
+        # Pack per-joint profile parameters into contiguous NumPy arrays for vectorized evaluation.
+        q_idx_arr = np.array([entry[0] for entry in plans], dtype=np.intp)
+        p0_lo_arr = np.array([entry[1] for entry in plans], dtype=np.float64)
+        v0_lo_arr = np.array([entry[2] for entry in plans], dtype=np.float64)
+        tgt_arr = np.array([entry[3] for entry in plans], dtype=np.float64)
+        r0_lo_arr = np.array([entry[4][0] for entry in plans], dtype=np.float64)
+        r1_lo_arr = np.array([entry[4][1] for entry in plans], dtype=np.float64)
+        r2_lo_arr = np.array([entry[4][2] for entry in plans], dtype=np.float64)
+        a0_lo_arr = np.array([entry[5][0] for entry in plans], dtype=np.float64)
+        a2_lo_arr = np.array([entry[5][2] for entry in plans], dtype=np.float64)
+        tot_lo_arr = r0_lo_arr + r1_lo_arr + r2_lo_arr
+        if any_env:
+            p0_hi_arr = np.array([entry[8] for entry in plans], dtype=np.float64)
+            v0_hi_arr = np.array([entry[9] for entry in plans], dtype=np.float64)
+            r0_hi_arr = np.array([entry[10][0] for entry in plans], dtype=np.float64)
+            r1_hi_arr = np.array([entry[10][1] for entry in plans], dtype=np.float64)
+            r2_hi_arr = np.array([entry[10][2] for entry in plans], dtype=np.float64)
+            a0_hi_arr = np.array([entry[11][0] for entry in plans], dtype=np.float64)
+            a2_hi_arr = np.array([entry[11][2] for entry in plans], dtype=np.float64)
+            tot_hi_arr = r0_hi_arr + r1_hi_arr + r2_hi_arr
+            env_mask = np.array([entry[14] for entry in plans], dtype=bool)
+        q_buf = 0.5 * (qa + qa_hi) if has_hi else qa.copy()
 
-        d_start = _eval_at(0.0)
-        d_end = _eval_at(total_dur)
-        min_sampled = min(d_start, d_end)
-        best_lb = min_sampled
-        if min_sampled < threshold_m:
-            return min_sampled, min_sampled
+        def _eval_at(
+            t: float,
+            act_pids: np.ndarray | None = None,
+        ) -> tuple[np.ndarray, np.ndarray | None]:
+            q_lo_vec = self._position_profile_eval_batch(
+                p0_lo_arr, v0_lo_arr, tgt_arr,
+                r0_lo_arr, r1_lo_arr, r2_lo_arr, a0_lo_arr, a2_lo_arr, tot_lo_arr, t,
+            )
+            if not any_env:
+                q_buf[q_idx_arr] = q_lo_vec
+                pd = self._pair_distances_for_q(q_buf, view=view, pair_indices=act_pids)
+                if base_margin is None:
+                    return pd, None
+                return pd, (base_margin if act_pids is None else base_margin[act_pids])
+            q_hi_vec = self._position_profile_eval_batch(
+                p0_hi_arr, v0_hi_arr, tgt_arr,
+                r0_hi_arr, r1_hi_arr, r2_hi_arr, a0_hi_arr, a2_hi_arr, tot_hi_arr, t,
+            )
+            q_mid_vec = np.where(env_mask, 0.5 * (q_lo_vec + q_hi_vec), q_lo_vec)
+            env_half_vec = np.where(env_mask, 0.5 * np.abs(q_hi_vec - q_lo_vec), 0.0)
+            q_buf[q_idx_arr] = q_mid_vec
+            pd = self._pair_distances_for_q(q_buf, view=view, pair_indices=act_pids)
+            lever_sub = pair_lever if act_pids is None else pair_lever[act_pids]
+            env_pairs = lever_sub @ env_half_vec
+            if base_margin is None:
+                tot_margin = env_pairs
+            else:
+                bm_sub = base_margin if act_pids is None else base_margin[act_pids]
+                tot_margin = bm_sub + env_pairs
+            return pd, tot_margin
+
+        if any_env and not lipschitz_ok:
+            return -math.inf, float(self._pair_distances_for_q(q_buf, view=view).min())
+
+        p_start, m_start = _eval_at(0.0)
+        d_start = float((p_start - m_start).min()) if m_start is not None else float(p_start.min())
+        min_sampled = float(p_start.min())
+        if d_start < threshold_m:
+            return d_start, min_sampled
+
+        if not lipschitz_ok:
+            p_end, m_end = _eval_at(total_dur)
+            min_sampled = min(min_sampled, float(p_end.min()))
+            return -math.inf, min_sampled
+
+        # Exact t=0 global excursion pruning using piecewise-quadratic segment extrema
+        # (evaluates segment left-limits directly before any terminal target snap).
+        q_mid0 = 0.5 * (p0_lo_arr + p0_hi_arr) if any_env else p0_lo_arr
+        max_disp0 = np.zeros(len(plans), dtype=np.float64)
+        for idx_p, entry in enumerate(plans):
+            p0_j, v0_j, p1_j, rem_l, acc_l, dur_l = entry[1], entry[2], entry[3], entry[4], entry[5], entry[6]
+            q_lo_j = min(p0_j, p1_j)
+            q_hi_j = max(p0_j, p1_j)
+            pc = p0_j
+            vc = v0_j
+            for r_s, a_s in zip(rem_l, acc_l):
+                if r_s > 0.0:
+                    if abs(a_s) > 1e-12:
+                        dtz = -vc / a_s
+                        if 0.0 < dtz < r_s:
+                            pz = pc + vc * dtz + 0.5 * a_s * dtz * dtz
+                            if pz < q_lo_j:
+                                q_lo_j = pz
+                            if pz > q_hi_j:
+                                q_hi_j = pz
+                    pc += vc * r_s + 0.5 * a_s * r_s * r_s
+                    vc += a_s * r_s
+                    if pc < q_lo_j:
+                        q_lo_j = pc
+                    if pc > q_hi_j:
+                        q_hi_j = pc
+            if entry[14]:
+                p0_h, v0_h, rem_h, acc_h = entry[8], entry[9], entry[10], entry[11]
+                q_lo_j = min(q_lo_j, p0_h)
+                q_hi_j = max(q_hi_j, p0_h)
+                pc = p0_h
+                vc = v0_h
+                for r_s, a_s in zip(rem_h, acc_h):
+                    if r_s > 0.0:
+                        if abs(a_s) > 1e-12:
+                            dtz = -vc / a_s
+                            if 0.0 < dtz < r_s:
+                                pz = pc + vc * dtz + 0.5 * a_s * dtz * dtz
+                                if pz < q_lo_j:
+                                    q_lo_j = pz
+                                if pz > q_hi_j:
+                                    q_hi_j = pz
+                        pc += vc * r_s + 0.5 * a_s * r_s * r_s
+                        vc += a_s * r_s
+                        if pc < q_lo_j:
+                            q_lo_j = pc
+                        if pc > q_hi_j:
+                            q_hi_j = pc
+            qm_j = float(q_mid0[idx_p])
+            max_disp0[idx_p] = max(abs(q_lo_j - qm_j), abs(q_hi_j - qm_j))
+        base_eff0 = (p_start - base_margin) if base_margin is not None else p_start
+        global_pair_lb = base_eff0 - (pair_lever @ max_disp0)
+        init_bad_mask = global_pair_lb < threshold_m
+        if not init_bad_mask.any():
+            return min(d_start, float(global_pair_lb.min())), min_sampled
+        best_lb = d_start
+        init_ok_mask = ~init_bad_mask
+        if init_ok_mask.any():
+            ok0 = float(global_pair_lb[init_ok_mask].min())
+            if ok0 < best_lb:
+                best_lb = ok0
+        init_pids = np.flatnonzero(init_bad_mask)
+
+        p_end, m_end = _eval_at(total_dur, init_pids)
+        d_end = float((p_end - m_end).min()) if m_end is not None else float(p_end.min())
+        min_sampled = min(min_sampled, float(p_end.min()))
+        if d_end < best_lb:
+            best_lb = d_end
+        if best_lb < threshold_m:
+            return best_lb, min_sampled
 
         evals = 2
-        stack: list[tuple[float, float]] = [(0.0, total_dur)]
+        stack: list[tuple[float, float, np.ndarray]] = [(0.0, total_dur, init_pids)]
         while stack:
-            ta, tb = stack.pop()
+            ta, tb, act_pids = stack.pop()
             tm = 0.5 * (ta + tb)
             h = 0.5 * (tb - ta)
-            d = _eval_at(tm)
+            pair_d, tot_margin = _eval_at(tm, act_pids)
             evals += 1
-            if d < min_sampled:
-                min_sampled = d
-            if d < threshold_m:
-                return d, min_sampled
-            l_local = sum(lip for *_rest, dur_j, lip in plans if dur_j > ta)
-            if not math.isfinite(l_local):
-                return -math.inf, min_sampled  # Unbounded kinematic lever-arm -> fail closed
-            lb = d - l_local * h
-            if lb >= threshold_m:
+            d_raw = float(pair_d.min())
+            if d_raw < min_sampled:
+                min_sampled = d_raw
+            pair_eff = (pair_d - tot_margin) if tot_margin is not None else pair_d
+            d_eff = float(pair_eff.min())
+            if d_eff < threshold_m:
+                return d_eff, min_sampled
+            active_v = np.where(durs > ta, v_peaks, 0.0)
+            pair_lb = pair_eff - (pair_lever[act_pids] @ active_v) * h
+            bad_mask = pair_lb < threshold_m
+            if not bad_mask.any():
+                lb = float(pair_lb.min())
                 if lb < best_lb:
                     best_lb = lb
                 continue
+            ok_mask = ~bad_mask
+            if ok_mask.any():
+                ok_lb = float(pair_lb[ok_mask].min())
+                if ok_lb < best_lb:
+                    best_lb = ok_lb
             if h <= min_half_dt_s or evals >= max_evals:
-                return min(best_lb, lb), min_sampled  # Fail closed (< threshold_m)
-            stack.append((tm, tb))
-            stack.append((ta, tm))
+                return min(best_lb, float(pair_lb.min())), min_sampled  # Fail closed (< threshold_m)
+            next_pids = act_pids[bad_mask]
+            stack.append((tm, tb, next_pids))
+            stack.append((ta, tm, next_pids))
         return best_lb, min_sampled
 
     def min_profile_distance_certified(
@@ -588,6 +1213,7 @@ class SelfCollisionPusher:
         require_full_state: bool = False,
         adaptive_subset: bool = False,
         view: _CollisionView | None = None,
+        jerk_smoothing_s: float = 0.0,
         min_half_dt_s: float = 0.0005,
         max_evals: int = 256,
     ) -> float:
@@ -596,6 +1222,7 @@ class SelfCollisionPusher:
             start_pose, start_vel, target_pose, velocity_limits,
             threshold_m=threshold_m, require_full_state=require_full_state,
             adaptive_subset=adaptive_subset, view=view,
+            jerk_smoothing_s=jerk_smoothing_s,
             min_half_dt_s=min_half_dt_s, max_evals=max_evals,
         )
         return lb
@@ -745,6 +1372,7 @@ class SelfCollisionPusher:
         max_step_rad: float = 0.06,
         adaptive_subset: bool = False,
         view: _CollisionView | None = None,
+        deadline_s: float | None = None,
     ) -> tuple[dict[str, float], bool, float]:
         """Push a pose out of the L2 inflation margin while respecting box & coupled limits.
 
@@ -783,7 +1411,9 @@ class SelfCollisionPusher:
 
         q = self._dict_to_q(cur_pose, view=view)
         min_d = math.inf
-        for _ in range(max_iters):
+        for it_idx in range(max_iters):
+            if it_idx > 0 and deadline_s is not None and time.perf_counter() >= deadline_s:
+                break
             min_d, step, any_active = self._active_set_step(
                 q, movable, lo_arr, hi_arr, margin_m, max_step_rad, view=view
             )
@@ -1162,10 +1792,34 @@ class SelfCollisionPusher:
             right[deg - r] = work[-1]
         return left, right
 
-    def _pair_distances_for_q(self, q: np.ndarray, *, view: _CollisionView) -> np.ndarray:
+    def _pair_distances_for_q(
+        self,
+        q: np.ndarray,
+        *,
+        view: _CollisionView,
+        pair_indices: np.ndarray | None = None,
+    ) -> np.ndarray:
+        self._validate_view(view)
         n_pairs = len(view.geom_model.collisionPairs)
         if n_pairs == 0:
             return np.empty(0, dtype=np.float64)
+        if pair_indices is not None:
+            n_sub = len(pair_indices)
+            if n_sub == 0:
+                return np.empty(0, dtype=np.float64)
+            if n_sub * 5 < n_pairs * 3:
+                gm = view.geom_model
+                gd = view.geom_data
+                pin.updateGeometryPlacements(self.model, self.data, gm, gd, q)
+                res_list = gd.distanceResults
+                dists = np.empty(n_sub, dtype=np.float64)
+                for idx_i, pid in enumerate(pair_indices):
+                    pid_int = int(pid)
+                    pin.computeDistance(gm, gd, pid_int)
+                    dists[idx_i] = res_list[pid_int].min_distance
+                if not np.isfinite(dists).all():
+                    raise ValueError('自碰撞距离计算返回非有限值')
+                return dists
         pin.computeDistances(self.model, self.data, view.geom_model, view.geom_data, q)
         dists = np.fromiter(
             (r.min_distance for r in view.geom_data.distanceResults),
@@ -1174,26 +1828,34 @@ class SelfCollisionPusher:
         )
         if not np.isfinite(dists).all():
             raise ValueError('自碰撞距离计算返回非有限值')
-        return dists
+        return dists if pair_indices is None else dists[pair_indices]
 
     def _resolve_moving_view(
         self,
         view: _CollisionView,
         moving_joints: frozenset[str],
     ) -> tuple[_CollisionView, list[int]]:
-        """Split `view` into pairs affected by `moving_joints` and indices of static pairs."""
-        key = (id(view), moving_joints)
-        cached = self._moving_view_cache.get(key)
+        """Split `view` into pairs affected by `moving_joints` and indices of static pairs.
+
+        Cached directly on the live `_CollisionView` instance (never keyed by `id(view)`),
+        eliminating stale cache hits after `_view_cache` eviction and memory address reuse.
+        """
+        cache = view.moving_cache
+        cached = cache.get(moving_joints)
         if cached is not None:
             return cached
         static_indices: list[int] = []
         moving_pairs: list[pin.CollisionPair] = []
+        moving_full_ids: list[int] = []
+        src_full_ids = view.full_pair_ids
         for idx, cp in enumerate(view.geom_model.collisionPairs):
             c1 = self._geom_chains[cp.first]
             c2 = self._geom_chains[cp.second]
             # Symmetric difference: common ancestors move both links rigidly together (zero relative motion).
             if (c1 ^ c2) & moving_joints:
                 moving_pairs.append(cp)
+                if src_full_ids is not None:
+                    moving_full_ids.append(int(src_full_ids[idx]))
             else:
                 static_indices.append(idx)
         if not static_indices:
@@ -1205,11 +1867,16 @@ class SelfCollisionPusher:
             for cp in moving_pairs:
                 sub_gm.addCollisionPair(cp)
             sub_gd = pin.GeometryData(sub_gm)
-            sub_view = _CollisionView(sub_gm, sub_gd, view.active_pair_joints, view.joint_lever_radius)
+            sub_view = _CollisionView(
+                sub_gm, sub_gd, view.active_pair_joints, view.joint_lever_radius,
+                full_pair_ids=(np.ascontiguousarray(moving_full_ids, dtype=np.int32) if src_full_ids is not None else None),
+                active_joint_mask=view.active_joint_mask,
+                owner=view.owner,
+            )
             res = (sub_view, static_indices)
-        if len(self._moving_view_cache) >= 64:
-            self._moving_view_cache.clear()
-        self._moving_view_cache[key] = res
+        if len(cache) >= 64:
+            cache.clear()
+        cache[moving_joints] = res
         return res
 
     def _pair_lever_matrix(
@@ -1220,7 +1887,13 @@ class SelfCollisionPusher:
         """Exact per-pair, per-joint Lipschitz lever-arm matrix (shape: n_pairs x n_joints).
 
         Common ancestors of both bodies in a pair apply an identical rigid transform and contribute 0.0.
+        Cached directly on the live _CollisionView instance (zero id() reuse hazard after GC).
         """
+        cache = view.lever_cache
+        key = tuple(joint_names)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         n_pairs = len(view.geom_model.collisionPairs)
         n_j = len(joint_names)
         mat = np.zeros((n_pairs, n_j), dtype=np.float64)
@@ -1234,9 +1907,17 @@ class SelfCollisionPusher:
                     continue
                 r = c1[name] if in1 else c2[name]
                 if not math.isfinite(r) or r < 0.0:
-                    return mat, False
+                    res = (mat, False)
+                    if len(cache) >= 32:
+                        cache.clear()
+                    cache[key] = res
+                    return res
                 mat[k, j] = float(r)
-        return mat, True
+        res = (mat, True)
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = res
+        return res
 
     def _eval_vec_pair_distances(
         self,
@@ -1759,6 +2440,9 @@ class FollowCollisionGuard:
         self._profile_ambiguous: bool = False
         self._reachable_box: dict[str, tuple[float, float, float, float, float, float | None, float]] = {}
         self._active_profile_floor: float = math.inf
+        self._rt_unconfirmed_drop_possible: bool = False
+        self.last_rt_publish_slack_ns: int = 0
+        self.last_rt_max_age_ns: int = 0
 
     def reset(self) -> None:
         self._active = False
@@ -1770,6 +2454,43 @@ class FollowCollisionGuard:
         self._profile_ambiguous = False
         self._reachable_box = {}
         self._active_profile_floor = math.inf
+        self._rt_unconfirmed_drop_possible = False
+        self.last_rt_publish_slack_ns = 0
+        self.last_rt_max_age_ns = 0
+
+    def snapshot(self) -> dict[str, Any]:
+        """Capture mutable guard state so a rejected follow publish can roll back atomically."""
+        return {
+            'active': self._active,
+            'last_safe': None if self._last_safe is None else dict(self._last_safe),
+            'last_delta': None if self._last_delta is None else dict(self._last_delta),
+            'active_profile': None if self._active_profile is None else dict(self._active_profile),
+            'active_profile_dur': self._active_profile_dur,
+            'active_profile_t_s': self._active_profile_t_s,
+            'profile_ambiguous': self._profile_ambiguous,
+            'reachable_box': dict(self._reachable_box),
+            'active_profile_floor': self._active_profile_floor,
+            'rt_unconfirmed_drop_possible': self._rt_unconfirmed_drop_possible,
+            'last_rt_publish_slack_ns': self.last_rt_publish_slack_ns,
+            'last_rt_max_age_ns': self.last_rt_max_age_ns,
+        }
+
+    def restore(self, snap: dict[str, Any] | None) -> None:
+        """Restore guard state previously captured by `snapshot()`."""
+        if not snap:
+            return
+        self._active = bool(snap['active'])
+        self._last_safe = None if snap['last_safe'] is None else dict(snap['last_safe'])
+        self._last_delta = None if snap['last_delta'] is None else dict(snap['last_delta'])
+        self._active_profile = None if snap['active_profile'] is None else dict(snap['active_profile'])
+        self._active_profile_dur = float(snap['active_profile_dur'])
+        self._active_profile_t_s = snap['active_profile_t_s']
+        self._profile_ambiguous = bool(snap['profile_ambiguous'])
+        self._reachable_box = dict(snap['reachable_box'])
+        self._active_profile_floor = float(snap['active_profile_floor'])
+        self._rt_unconfirmed_drop_possible = bool(snap.get('rt_unconfirmed_drop_possible', False))
+        self.last_rt_publish_slack_ns = int(snap['last_rt_publish_slack_ns'])
+        self.last_rt_max_age_ns = int(snap.get('last_rt_max_age_ns', 0))
 
     @staticmethod
     def _profile_box_after_target(
@@ -1862,7 +2583,13 @@ class FollowCollisionGuard:
         ambig = self._profile_ambiguous
         box = dict(self._reachable_box)
         floor = self._active_profile_floor
-        if now_s is not None:
+        if (
+            now_s is not None
+            and not isinstance(now_s, bool)
+            and isinstance(now_s, (int, float))
+            and math.isfinite(float(now_s))
+            and not self._rt_unconfirmed_drop_possible
+        ):
             t_now = float(now_s)
             box = {
                 name: entry
@@ -1888,20 +2615,30 @@ class FollowCollisionGuard:
             self._active_profile_floor,
         ) = self._pruned_state(now_s)
 
-    def _eval_active_profile_state(
+    def _eval_profile_state(
         self,
+        profile: dict[
+            str, tuple[float, float, float, tuple[float, float, float], tuple[float, float, float], float, float]
+        ] | None,
         t_elapsed: float,
         base_pose: dict[str, float],
     ) -> tuple[dict[str, float], dict[str, float]]:
         pos = dict(base_pose)
         vel: dict[str, float] = {}
-        if not self._active_profile:
+        if not profile:
             return pos, vel
-        for name, (p0, v0, tgt, rem, acc, _dur_j, _vmax_j) in self._active_profile.items():
+        for name, (p0, v0, tgt, rem, acc, _dur_j, _vmax_j) in profile.items():
             p_t, v_t = SelfCollisionPusher._position_profile_eval_pv(p0, v0, tgt, rem, acc, t_elapsed)
             pos[name] = p_t
             vel[name] = v_t
         return pos, vel
+
+    def _eval_active_profile_state(
+        self,
+        t_elapsed: float,
+        base_pose: dict[str, float],
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        return self._eval_profile_state(self._active_profile, t_elapsed, base_pose)
 
     def _build_active_profile(
         self,
@@ -1936,6 +2673,336 @@ class FollowCollisionGuard:
                 total_dur = dur
         return prof, total_dur
 
+    @staticmethod
+    def _reachable_pv_on_interval(
+        p0: float,
+        v0: float,
+        t_min: float,
+        t_max: float,
+        vmax: float,
+        ta: float,
+        tb: float,
+        rem_lo: tuple[float, float, float],
+        acc_lo: tuple[float, float, float],
+        rem_hi: tuple[float, float, float],
+        acc_hi: tuple[float, float, float],
+        seq_order: int = 0,
+    ) -> tuple[float, float, float, float]:
+        """Exact sound (p_lo, p_hi, v_lo, v_hi) over ALL t in [ta, tb] and ALL ordered FIFO target
+        switches in [t_min, t_max] (seq_order: +1 non-decreasing, -1 non-increasing, 0 mixed)."""
+        amax = 2.0 * vmax
+
+        def _seg_range(
+            tgt: float,
+            rem: tuple[float, float, float],
+            acc: tuple[float, float, float],
+            t_start: float = ta,
+            t_stop: float = tb,
+        ) -> tuple[float, float, float, float]:
+            pts = [t_start]
+            if t_stop > t_start + 1e-12:
+                pts.append(t_stop)
+            t_cur = 0.0
+            p_cur = p0
+            v_cur = v0
+            for r, a in zip(rem, acc):
+                t_end = t_cur + r
+                if t_start < t_end < t_stop:
+                    pts.append(t_end)
+                if abs(a) > 1e-12:
+                    tz = t_cur - v_cur / a
+                    if max(t_start, t_cur) < tz < min(t_stop, t_end):
+                        pts.append(tz)
+                p_cur += v_cur * r + 0.5 * a * r * r
+                v_cur += a * r
+                t_cur = t_end
+            p_lo_s = math.inf
+            p_hi_s = -math.inf
+            v_lo_s = math.inf
+            v_hi_s = -math.inf
+            for tt in pts:
+                pe, ve = SelfCollisionPusher._position_profile_eval_pv(p0, v0, tgt, rem, acc, tt)
+                if pe < p_lo_s:
+                    p_lo_s = pe
+                if pe > p_hi_s:
+                    p_hi_s = pe
+                if ve < v_lo_s:
+                    v_lo_s = ve
+                if ve > v_hi_s:
+                    v_hi_s = ve
+            return p_lo_s, p_hi_s, v_lo_s, v_hi_s
+
+        pl1, ph1, vl1, vh1 = _seg_range(t_min, rem_lo, acc_lo)
+        if abs(t_max - t_min) <= 1e-12:
+            return pl1, ph1, vl1, vh1
+        pl2, ph2, vl2, vh2 = _seg_range(t_max, rem_hi, acc_hi)
+        p_lo = min(pl1, pl2)
+        p_hi = max(ph1, ph2)
+
+        # If t_min and t_max have identical acceleration schedule across [0, tb], every
+        # intermediate target in [t_min, t_max] follows the exact same trajectory on [0, tb].
+        t_left = tb
+        same_sched = True
+        for i in range(3):
+            if t_left <= 1e-12:
+                break
+            d_lo = min(t_left, rem_lo[i])
+            d_hi = min(t_left, rem_hi[i])
+            if abs(d_lo - d_hi) > 1e-12 or (d_lo > 0.0 and abs(acc_lo[i] - acc_hi[i]) > 1e-12):
+                same_sched = False
+                break
+            t_left -= d_lo
+        if same_sched:
+            return p_lo, p_hi, min(vl1, vl2), max(vh1, vh2)
+
+        # Velocity energy bounds MUST use full [0, tb] position extrema (p_lo_0, p_hi_0), not just
+        # [ta, tb], so an overshoot before ta cannot underbound a late target-switch return speed.
+        if ta > 1e-12:
+            pl1_0, ph1_0, _, _ = _seg_range(t_min, rem_lo, acc_lo, 0.0, tb)
+            pl2_0, ph2_0, _, _ = _seg_range(t_max, rem_hi, acc_hi, 0.0, tb)
+            p_lo_0 = min(pl1_0, pl2_0)
+            p_hi_0 = max(ph1_0, ph2_0)
+        else:
+            p_lo_0, p_hi_0 = p_lo, p_hi
+
+        # Sound velocity envelope across [ta, tb] under ordered FIFO switches during [0, tb].
+        v_kin_lo = max(-vmax, v0 - amax * tb)
+        v_kin_hi = min(vmax, v0 + amax * tb)
+        if seq_order > 0:
+            # Non-decreasing FIFO sequence (T_0 <= T_1 <= ... <= T_k): RT can never switch back to a
+            # smaller target after advancing, so velocity cannot drop below min(vl1, vl2).
+            v_lo = max(v_kin_lo, min(vl1, vl2))
+            v_peak_hi = max(
+                math.sqrt(max(0.0, amax * max(0.0, t_max - p_lo_0))),
+                math.sqrt(max(0.0, amax * max(0.0, t_max - p0) + 0.5 * (max(0.0, v0) ** 2))),
+            )
+            v_hi = min(v_kin_hi, max(vh1, vh2, v_peak_hi, v0))
+            return p_lo, p_hi, v_lo, v_hi
+        if seq_order < 0:
+            # Non-increasing FIFO sequence (T_0 >= T_1 >= ... >= T_k): RT can never switch back to a
+            # larger target after advancing, so velocity cannot exceed max(vh1, vh2).
+            v_hi = min(v_kin_hi, max(vh1, vh2))
+            v_peak_lo = -max(
+                math.sqrt(max(0.0, amax * max(0.0, p_hi_0 - t_min))),
+                math.sqrt(max(0.0, amax * max(0.0, p0 - t_min) + 0.5 * (min(0.0, v0) ** 2))),
+            )
+            v_lo = max(v_kin_lo, min(vl1, vl2, v_peak_lo, v0))
+            return p_lo, p_hi, v_lo, v_hi
+        # Mixed (non-monotone) sequence: allow switching in either direction within [t_min, t_max].
+        v_peak_hi = max(
+            math.sqrt(max(0.0, amax * max(0.0, t_max - p_lo_0))),
+            math.sqrt(max(0.0, amax * max(0.0, t_max - p0) + 0.5 * (max(0.0, v0) ** 2))),
+        )
+        v_peak_lo = -max(
+            math.sqrt(max(0.0, amax * max(0.0, p_hi_0 - t_min))),
+            math.sqrt(max(0.0, amax * max(0.0, p0 - t_min) + 0.5 * (min(0.0, v0) ** 2))),
+        )
+        v_hi = min(v_kin_hi, max(vh1, vh2, v_peak_hi, v0))
+        v_lo = max(v_kin_lo, min(vl1, vl2, v_peak_lo, v0))
+        return p_lo, p_hi, v_lo, v_hi
+
+    def _verify_rt_envelope_certified(
+        self,
+        cmd_age_s: float,
+        cmd_pos: dict[str, float],
+        cmd_vel: dict[str, float],
+        target_min: dict[str, float],
+        target_max: dict[str, float],
+        live_base: dict[str, float],
+        candidate: dict[str, float],
+        velocity_limits: dict[str, float] | None,
+        threshold_m: float,
+        require_full_state: bool,
+        *,
+        adaptive_subset: bool = False,
+        view: _CollisionView,
+        required_rt_joints: frozenset[str] = frozenset(),
+        target_order: dict[str, int] | None = None,
+        jerk_smoothing_s: float = 0.05,
+        min_outer_dt_s: float = 0.001,
+        max_outer_evals: int = 256,
+    ) -> float:
+        """Velocity-sensitive 2-corner certified verification over [0, cmd_age_s] and all target switches.
+
+        On each outer interval [sa, sb] subset [0, cmd_age_s], computes the exact multi-switch
+        reachable box (p_lo, p_hi, v_lo, v_hi) for every joint, then certifies the entire continuous
+        smoothed rollout to `candidate` via the exact 2-corner monotonicity bracket
+        Q(p_lo, v_lo -> cand)(t') <= Q(p, v -> cand)(t') <= Q(p_hi, v_hi -> cand)(t').
+        """
+        self.pusher._validate_view(view)
+        if not view.geom_model.collisionPairs:
+            return math.inf
+        vmax_map = velocity_limits or {}
+        order_map = target_order or {}
+
+        if self.pusher._can_use_native_view(view):
+            q_base = np.ascontiguousarray(self.pusher._dict_to_q(live_base, require_full_state=require_full_state, view=view), dtype=np.float64)
+            q_cand = np.ascontiguousarray(self.pusher._dict_to_q(candidate, require_full_state=require_full_state, view=view), dtype=np.float64)
+            nq = int(self.pusher.model.nq)
+            cpos_arr = np.zeros(nq, dtype=np.float64)
+            cvel_arr = np.zeros(nq, dtype=np.float64)
+            has_cmd_arr = np.zeros(nq, dtype=np.uint8)
+            tmin_arr = np.zeros(nq, dtype=np.float64)
+            tmax_arr = np.zeros(nq, dtype=np.float64)
+            tord_arr = np.zeros(nq, dtype=np.int8)
+            vmax_arr = np.ones(nq, dtype=np.float64)
+            for name, q_idx in self.pusher._q_items:
+                vm = float(vmax_map.get(name, 1.0))
+                vmax_arr[q_idx] = vm if (math.isfinite(vm) and vm > 0.0) else 1.0
+                if name not in cmd_pos or name not in cmd_vel:
+                    if name in required_rt_joints:
+                        return -math.inf
+                    continue
+                p0 = float(cmd_pos[name])
+                v0 = float(cmd_vel[name])
+                if not math.isfinite(p0) or not math.isfinite(v0) or abs(v0) > vmax_arr[q_idx] + 1e-9:
+                    return -math.inf
+                has_cmd_arr[q_idx] = 1
+                cpos_arr[q_idx] = p0
+                cvel_arr[q_idx] = v0
+                tmin_arr[q_idx] = float(target_min.get(name, p0))
+                tmax_arr[q_idx] = float(target_max.get(name, p0))
+                tord_arr[q_idx] = int(order_map.get(name, 0))
+            pids = view.full_pair_ids
+            assert pids is not None
+            act_mask = view.active_joint_mask
+            assert act_mask is not None
+            out_lb = ctypes.c_double(0.0)
+            rc = self.pusher._native_lib.fc_verify_rt_envelope_certified(  # type: ignore[union-attr]
+                self.pusher._native_handle,
+                float(cmd_age_s),
+                q_base.ctypes.data_as(_C_DBL_P),
+                cpos_arr.ctypes.data_as(_C_DBL_P),
+                cvel_arr.ctypes.data_as(_C_DBL_P),
+                has_cmd_arr.ctypes.data_as(_C_U8_P),
+                tmin_arr.ctypes.data_as(_C_DBL_P),
+                tmax_arr.ctypes.data_as(_C_DBL_P),
+                tord_arr.ctypes.data_as(_C_I8_P),
+                q_cand.ctypes.data_as(_C_DBL_P),
+                vmax_arr.ctypes.data_as(_C_DBL_P),
+                pids.ctypes.data_as(_C_I32_P),
+                int(len(pids)),
+                act_mask.ctypes.data_as(_C_U8_P),
+                int(len(act_mask)),
+                float(jerk_smoothing_s),
+                float(threshold_m),
+                float(min_outer_dt_s),
+                int(max_outer_evals),
+                0.0005,
+                256,
+                ctypes.byref(out_lb),
+            )
+            if rc == 0:
+                return float(out_lb.value)
+            if rc == -1:
+                raise ValueError('自碰撞距离计算返回非有限值')
+            raise ValueError('原生自碰撞实时包络校验参数无效')
+
+        plans_outer: list[
+            tuple[
+                str, float, float, float, float, float,
+                tuple[float, float, float], tuple[float, float, float],
+                tuple[float, float, float], tuple[float, float, float],
+                int,
+            ]
+        ] = []
+        max_dur = 0.0
+        all_single_target = True
+        for name in self.pusher.joint_to_q:
+            if name not in cmd_pos or name not in cmd_vel:
+                if name in required_rt_joints:
+                    return -math.inf  # Fail closed on partial RT state for moving/commanded joints
+                continue
+            p0 = float(cmd_pos[name])
+            v0 = float(cmd_vel[name])
+            if not math.isfinite(p0) or not math.isfinite(v0):
+                return -math.inf
+            t_lo = float(target_min.get(name, p0))
+            t_hi = float(target_max.get(name, p0))
+            if t_lo > t_hi:
+                t_lo, t_hi = t_hi, t_lo
+            vmax = float(vmax_map.get(name, 1.0))
+            if not math.isfinite(vmax) or vmax <= 0.0:
+                vmax = 1.0
+            if abs(v0) > vmax + 1e-9:
+                return -math.inf
+            rem_lo, acc_lo, dur_lo = SelfCollisionPusher._position_profile_plan(p0, v0, t_lo, vmax)
+            if abs(t_hi - t_lo) <= 1e-12:
+                rem_hi, acc_hi, dur_hi = rem_lo, acc_lo, dur_lo
+            else:
+                all_single_target = False
+                rem_hi, acc_hi, dur_hi = SelfCollisionPusher._position_profile_plan(p0, v0, t_hi, vmax)
+            seq_ord = int(order_map.get(name, 0))
+            plans_outer.append((name, p0, v0, t_lo, t_hi, vmax, rem_lo, acc_lo, rem_hi, acc_hi, seq_ord))
+            d_j = max(dur_lo, dur_hi)
+            if d_j > max_dur:
+                max_dur = d_j
+
+        # Only cap by max_dur when every joint has a single fixed target (no unconfirmed switches);
+        # with multiple targets in flight, a late switch before cmd_age_s can keep moving past max_dur.
+        t_end = min(cmd_age_s, max_dur) if all_single_target else cmd_age_s
+        outer_names = [entry[0] for entry in plans_outer]
+        outer_lever, outer_lip_ok = self.pusher._pair_lever_matrix(outer_names, view)
+        best_lb = math.inf
+        evals = 0
+        stack: list[tuple[float, float]] = [(0.0, t_end)]
+        while stack:
+            sa, sb = stack.pop()
+            p_lo_map = dict(live_base)
+            p_hi_map = dict(live_base)
+            p_mid_map = dict(live_base)
+            v_lo_map: dict[str, float] = {}
+            v_hi_map: dict[str, float] = {}
+            half_vec = np.zeros(len(plans_outer), dtype=np.float64)
+            for idx_o, (name, p0, v0, t_lo, t_hi, vmax, rem_lo, acc_lo, rem_hi, acc_hi, seq_ord) in enumerate(plans_outer):
+                pl, ph, vl, vh = self._reachable_pv_on_interval(
+                    p0, v0, t_lo, t_hi, vmax, sa, sb, rem_lo, acc_lo, rem_hi, acc_hi, seq_ord,
+                )
+                p_lo_map[name] = pl
+                p_hi_map[name] = ph
+                p_mid_map[name] = 0.5 * (pl + ph)
+                v_lo_map[name] = vl
+                v_hi_map[name] = vh
+                half_vec[idx_o] = 0.5 * (ph - pl)
+
+            # Cheap 1-eval pre-check at t'=0: if outer interval width [sa, sb] alone prevents
+            # certification, bisect [sa, sb] immediately without paying full inner rollout cost.
+            if outer_lip_ok and (sb - sa) > min_outer_dt_s:
+                q_mid0 = self.pusher._dict_to_q(p_mid_map, require_full_state=require_full_state, view=view)
+                pd0 = self.pusher._pair_distances_for_q(q_mid0, view=view)
+                if float(np.min(pd0)) < threshold_m:
+                    return float(np.min(pd0))
+                pre_lb = float(np.min(pd0 - (outer_lever @ half_vec)))
+                if pre_lb < threshold_m:
+                    evals += 1
+                    if evals >= max_outer_evals:
+                        return min(best_lb, pre_lb)
+                    sm = 0.5 * (sa + sb)
+                    stack.append((sm, sb))
+                    stack.append((sa, sm))
+                    continue
+
+            lb_val, min_sampled = self.pusher._min_profile_distance_certified_pair(
+                p_lo_map, v_lo_map, candidate, velocity_limits,
+                threshold_m=threshold_m, require_full_state=require_full_state,
+                adaptive_subset=adaptive_subset, view=view,
+                start_pose_hi=p_hi_map, start_vel_hi=v_hi_map,
+                jerk_smoothing_s=jerk_smoothing_s,
+            )
+            evals += 1
+            if min_sampled < threshold_m:
+                return min_sampled
+            if lb_val >= threshold_m:
+                if lb_val < best_lb:
+                    best_lb = lb_val
+                continue
+            if (sb - sa) <= min_outer_dt_s or evals >= max_outer_evals:
+                return min(best_lb, lb_val)  # Fail closed (< threshold_m)
+            sm = 0.5 * (sa + sb)
+            stack.append((sm, sb))
+            stack.append((sa, sm))
+        return best_lb
+
     def _verify_inflight_window_certified(
         self,
         t_lo: float,
@@ -1949,42 +3016,54 @@ class FollowCollisionGuard:
         *,
         adaptive_subset: bool = False,
         view: _CollisionView | None = None,
+        profile: dict[
+            str, tuple[float, float, float, tuple[float, float, float], tuple[float, float, float], float, float]
+        ] | None = None,
+        extra_margin_pairs: np.ndarray | None = None,
+        jerk_smoothing_s: float = 0.0,
         min_half_ds_s: float = 0.0005,
         max_evals: int = 192,
     ) -> float:
-        """Lipschitz-certified branch-and-bound over the entire reachable retarget interval [t_lo, t_hi].
+        """Lipschitz-certified 1D branch-and-bound over the reachable retarget interval [t_lo, t_hi].
 
-        For PositionProfile(vmax, 2*vmax), shifting the retarget instant by ds shifts any joint's
-        subsequent wall-clock trajectory by at most 4 * vmax * |ds| (exact analytical worst case
-        during full -amax -> +amax reversal). Multiplying by kinematic lever-arm R_j yields a provable
-        Lipschitz bound L_s on rollout clearance across [s_a, s_b]. Every continuous sub-interval must
-        either be certified (d_roll(s_mid) - L_s * h >= threshold_m) or subdivide; if resolution/budget
-        exhausts without certification, returns the conservative lower bound (< threshold_m, fail-closed).
+        Uses per-pair kinematic lever matrices so 18-37 DOF synchronized motion stays O(log N)
+        in 1D time without cross-limb Lipschitz inflation or N-dimensional box blowup.
         """
-        if self._active_profile is None:
+        prof = self._active_profile if profile is None else profile
+        if prof is None:
             return math.inf
-        lever_radius = view.joint_lever_radius if view is not None else self.pusher.joint_lever_radius
-        if view is not None and not view.geom_model.collisionPairs:
+        resolved_view = view
+        if resolved_view is None:
+            present = (
+                self.pusher._present_joints(live_base) & self.pusher._present_joints(candidate)
+                if adaptive_subset else None
+            )
+            resolved_view = self.pusher._resolve_view(present, adaptive_subset=adaptive_subset)
+        if not resolved_view.geom_model.collisionPairs:
             return math.inf
 
-        def _eval_retarget_at(s_val: float) -> tuple[float, dict[str, float]]:
-            cmd_p, cmd_v = self._eval_active_profile_state(s_val, live_base)
-            d_val = self.pusher.min_profile_distance_certified(
+        prof_names = list(prof.keys())
+        pair_lever, lipschitz_ok = self.pusher._pair_lever_matrix(prof_names, resolved_view)
+
+        def _eval_retarget_at(s_val: float) -> float:
+            cmd_p, cmd_v = self._eval_profile_state(prof, s_val, live_base)
+            lb_val, _ = self.pusher._min_profile_distance_certified_pair(
                 cmd_p, cmd_v, candidate, velocity_limits,
                 threshold_m=threshold_m, require_full_state=require_full_state,
-                adaptive_subset=adaptive_subset, view=view,
+                adaptive_subset=adaptive_subset, view=resolved_view,
+                extra_margin_pairs=extra_margin_pairs,
+                jerk_smoothing_s=jerk_smoothing_s,
             )
-            return d_val, cmd_v
+            return lb_val
 
         best_lb = math.inf
-        # Fast-reject at key points (t_nom, t_lo, t_hi) before adaptive subdivision
         key_pts = [t_lo]
         if t_hi - t_lo > 1e-9:
             key_pts.append(t_hi)
         if t_nom is not None and t_lo < t_nom < t_hi:
             key_pts.insert(0, t_nom)
         for kp in key_pts:
-            dk, _ = _eval_retarget_at(kp)
+            dk = _eval_retarget_at(kp)
             if dk < threshold_m:
                 return dk
             if dk < best_lb:
@@ -1992,6 +3071,8 @@ class FollowCollisionGuard:
 
         if t_hi - t_lo <= 1e-9:
             return best_lb
+        if not lipschitz_ok:
+            return -math.inf
 
         evals = len(key_pts)
         vmax_map = velocity_limits or {}
@@ -2000,19 +3081,12 @@ class FollowCollisionGuard:
             sa, sb = stack.pop()
             sm = 0.5 * (sa + sb)
             h = 0.5 * (sb - sa)
-            cmd_p_m, cmd_v_m = self._eval_active_profile_state(sm, live_base)
-            # Exact retarget Lipschitz constant across [sa, sb]:
-            # Only joints with dur_j > sa move in [sa, sb], with effective speed bounded by
-            # v_eff = min(vmax_j, max(v_peak_prev, v_peak_retarget_mid) + amax_j * h).
-            l_s = 0.0
-            for name, (_p0, v0_prev, _tgt, rem_prev, acc_prev, dur_j, vmax_j) in self._active_profile.items():
+            cmd_p_m, cmd_v_m = self._eval_profile_state(prof, sm, live_base)
+            v_shift = np.zeros(len(prof_names), dtype=np.float64)
+            for idx_j, name in enumerate(prof_names):
+                _p0, v0_prev, _tgt, rem_prev, acc_prev, dur_j, vmax_j = prof[name]
                 if dur_j <= sa:
                     continue
-                r_j = lever_radius.get(name, 0.0)
-                if r_j <= 0.0:
-                    continue
-                if not math.isfinite(r_j):
-                    return -math.inf  # Unbounded kinematic lever-arm -> fail closed
                 v_peak1 = max(abs(v0_prev), abs(acc_prev[2]) * rem_prev[2])
                 p_m = float(cmd_p_m.get(name, 0.0))
                 v_m = float(cmd_v_m.get(name, 0.0))
@@ -2023,19 +3097,35 @@ class FollowCollisionGuard:
                 rem_r, acc_r, _ = SelfCollisionPusher._position_profile_plan(p_m, v_m, p_tgt, vmax_r)
                 v_peak2 = max(abs(v_m), abs(acc_r[2]) * rem_r[2])
                 v_eff = min(max(vmax_j, vmax_r), max(v_peak1, v_peak2) + 2.0 * max(vmax_j, vmax_r) * h)
-                l_s += r_j * 4.0 * v_eff
-            # Certify inner rollout directly against threshold_m + l_s * h so outer Lipschitz subtraction
-            # never double-counts inner slack.
-            inner_thresh = threshold_m + l_s * h
-            lb_inner, min_sampled = self.pusher._min_profile_distance_certified_pair(
+                v_shift[idx_j] = 4.0 * v_eff
+            shift_pairs = (pair_lever @ v_shift) * h
+            combined_margin = (
+                shift_pairs if extra_margin_pairs is None else (extra_margin_pairs + shift_pairs)
+            )
+            # Cheap 1-eval precheck at cmd_p_m: if outer shift margin alone prevents certification
+            # at this interval width h, subdivide immediately instead of spending dozens of inner evals.
+            q_m = self.pusher._dict_to_q(cmd_p_m, require_full_state=require_full_state, view=resolved_view)
+            pair_d_m = self.pusher._pair_distances_for_q(q_m, view=resolved_view)
+            if float(np.min(pair_d_m)) < threshold_m:
+                return float(np.min(pair_d_m))
+            pre_lb = float(np.min(pair_d_m - combined_margin))
+            if pre_lb < threshold_m:
+                evals += 1
+                if h <= min_half_ds_s or evals >= max_evals:
+                    return min(best_lb, pre_lb)
+                stack.append((sm, sb))
+                stack.append((sa, sm))
+                continue
+            lb_outer, min_sampled = self.pusher._min_profile_distance_certified_pair(
                 cmd_p_m, cmd_v_m, candidate, velocity_limits,
-                threshold_m=inner_thresh, require_full_state=require_full_state,
-                adaptive_subset=adaptive_subset, view=view,
+                threshold_m=threshold_m, require_full_state=require_full_state,
+                adaptive_subset=adaptive_subset, view=resolved_view,
+                extra_margin_pairs=combined_margin,
+                jerk_smoothing_s=jerk_smoothing_s,
             )
             evals += 1
             if min_sampled < threshold_m:
                 return min_sampled
-            lb_outer = lb_inner - l_s * h
             if lb_outer >= threshold_m:
                 if lb_outer < best_lb:
                     best_lb = lb_outer
@@ -2062,6 +3152,7 @@ class FollowCollisionGuard:
         min_cart_half_m: float = 0.0005,
     ) -> float:
         """Lipschitz branch-and-bound over the exact multi-retarget reachable joint box."""
+        self.pusher._validate_view(view)
         if not view.geom_model.collisionPairs:
             return math.inf
         vmax_map = velocity_limits or {}
@@ -2183,25 +3274,97 @@ class FollowCollisionGuard:
         1D time branch-and-bound / per-joint reachable-box branch-and-bound, and scopes collision views
         strictly to actively moving joints so static encoder sag never pulls in unrelated body pairs.
         """
+        if now_s is not None:
+            if isinstance(now_s, bool) or not isinstance(now_s, (int, float)) or not math.isfinite(float(now_s)):
+                raise ValueError('自碰撞校验时间戳 now_s 非有限或类型无效')
+            now_s = float(now_s)
         movable_list = list(movable_joints)
         movable_set = frozenset(movable_list)
+        vmax_guard = velocity_limits or {}
+        if measured_vel is not None:
+            for jname, jvel in measured_vel.items():
+                if jname in self.pusher.joint_to_q and jvel is not None:
+                    if not math.isfinite(float(jvel)):
+                        raise ValueError(f'关节 {jname} 实测速度包含非有限值')
         refs = [p for p in (measured_pose, self._last_safe) if p is not None]
         live_base = measured_pose if measured_pose is not None else requested
         cmd_pos: dict[str, float] | None = None
         cmd_vel: dict[str, float] | None = None
         cmd_synced = False
-        cmd_age_s = 0.05
+        cmd_age_s = 0.10
+        rt_publish_slack_s = 0.06
+        rt_delivery_slack_s = 0.02
+        cmd_applied_target: dict[str, float] | None = None
+        cmd_unconfirmed: list[dict[str, float]] = []
+        cmd_jerk_smoothing_s = 0.05
+        cmd_stamp_fresh = False
         if controller_state:
-            raw_cp = controller_state.get('position')
-            raw_cv = controller_state.get('velocity')
-            if isinstance(raw_cp, dict) and raw_cp:
-                cmd_pos = raw_cp
-            if isinstance(raw_cv, dict) and raw_cv:
-                cmd_vel = raw_cv
-            cmd_synced = bool(controller_state.get('synced', False)) and cmd_pos is not None and cmd_vel is not None
+            raw_jsm = controller_state.get('jerk_smoothing_s')
+            if isinstance(raw_jsm, (int, float)) and not isinstance(raw_jsm, bool) and math.isfinite(raw_jsm) and 0.0 <= float(raw_jsm) <= 0.5:
+                cmd_jerk_smoothing_s = float(raw_jsm)
             raw_stamp = controller_state.get('stamp_s')
-            if now_s is not None and isinstance(raw_stamp, (int, float)) and math.isfinite(raw_stamp):
-                cmd_age_s = max(0.02, min(0.15, float(now_s) - float(raw_stamp) + 0.03))
+            stamp_valid = (
+                now_s is not None
+                and not isinstance(now_s, bool)
+                and math.isfinite(float(now_s))
+                and isinstance(raw_stamp, (int, float))
+                and not isinstance(raw_stamp, bool)
+                and math.isfinite(float(raw_stamp))
+            )
+            if stamp_valid:
+                raw_age_s = float(now_s) - float(raw_stamp)
+                # Never trust missing, non-finite, stale (>150ms), or future (>20ms) command_state snapshots.
+                if -0.02 <= raw_age_s <= 0.15:
+                    cmd_stamp_fresh = True
+                    cmd_age_s = max(0.015, max(0.0, raw_age_s) + rt_publish_slack_s + rt_delivery_slack_s)
+            if cmd_stamp_fresh:
+                raw_cp = controller_state.get('position')
+                raw_cv = controller_state.get('velocity')
+                if isinstance(raw_cp, dict) and raw_cp:
+                    cmd_pos = raw_cp
+                if isinstance(raw_cv, dict) and raw_cv:
+                    cmd_vel = raw_cv
+                cmd_synced = bool(controller_state.get('synced', False)) and cmd_pos is not None and cmd_vel is not None
+                raw_applied = controller_state.get('applied_target')
+                if isinstance(raw_applied, dict) and raw_applied:
+                    cmd_applied_target = raw_applied
+                raw_unconf = controller_state.get('unconfirmed_targets')
+                if isinstance(raw_unconf, (list, tuple)):
+                    cmd_unconfirmed = [t for t in raw_unconf if isinstance(t, dict) and t]
+
+        # Fresh RT anchor: exact raw (cmd_pos, cmd_vel) snapshot from ~/command_state with either
+        # 0 unconfirmed targets (cmd_synced) or all recent in-flight targets accounted for in history.
+        cmd_target_stamp_ns = (
+            int(controller_state.get('target_stamp_ns') or 0)
+            if isinstance(controller_state, dict) else 0
+        )
+        # Only synthesize activation hold (applied_target = cmd_pos) when RT is truly stationary
+        # on its activation pose at stamp_s (target_stamp_ns == 0 and zero velocity); any
+        # unconfirmed targets sent since activation are still explicitly bounded via cmd_unconfirmed.
+        if (
+            cmd_stamp_fresh
+            and cmd_applied_target is None
+            and cmd_pos is not None
+            and cmd_vel is not None
+            and cmd_target_stamp_ns == 0
+            and len(cmd_unconfirmed) <= 16
+            and all(math.isfinite(float(v)) and abs(float(v)) <= 1e-4 for v in cmd_vel.values())
+        ):
+            cmd_applied_target = dict(cmd_pos)
+        base_rt_tgt = cmd_applied_target or self._last_safe
+        has_rt_anchor = (
+            cmd_stamp_fresh
+            and cmd_pos is not None
+            and cmd_vel is not None
+            and base_rt_tgt is not None
+            and (cmd_synced or (cmd_applied_target is not None and 0 < len(cmd_unconfirmed) <= 16))
+        )
+        if not dry_run:
+            self.last_rt_publish_slack_ns = int(round(rt_publish_slack_s * 1e9)) if has_rt_anchor else 0
+            self.last_rt_max_age_ns = (
+                int(round((rt_publish_slack_s + rt_delivery_slack_s) * 1e9))
+                if has_rt_anchor else 0
+            )
 
         if dry_run:
             (
@@ -2221,50 +3384,58 @@ class FollowCollisionGuard:
             active_reachable_box = self._reachable_box
             active_profile_floor = self._active_profile_floor
 
-        # When JointFollowController's live ~/command_state confirms it has already applied our
-        # last published target, re-anchor the in-flight reachable box to exact RT (cmd_pos, cmd_vel)
-        # instead of carrying stale multi-retarget ambiguity or blind 0.55s uncertainty windows.
-        if cmd_synced and active_reachable_box:
-            vmax_sync = velocity_limits or {}
-            tightened: dict[str, tuple[float, float, float, float, float, float | None, float]] = {}
-            for jname, entry in active_reachable_box.items():
-                if jname in cmd_pos and jname in cmd_vel:
-                    cp = float(cmd_pos[jname])
-                    cv = float(cmd_vel[jname])
-                    prev_tgt = entry[4]
-                    if abs(cv) <= 1e-4 and abs(cp - prev_tgt) <= 1e-4:
-                        continue
-                    vmax_j = float(vmax_sync.get(jname, 1.0))
-                    if not math.isfinite(vmax_j) or vmax_j <= 0.0:
-                        vmax_j = 1.0
-                    amax_j = 2.0 * vmax_j
-                    p_slack = min(vmax_j * cmd_age_s, abs(prev_tgt - cp) + 0.5 * amax_j * cmd_age_s * cmd_age_s)
-                    v_slack = min(vmax_j, amax_j * cmd_age_s)
-                    w_plo = cp - p_slack
-                    w_phi = cp + p_slack
-                    w_vlo = max(-vmax_j, cv - v_slack)
-                    w_vhi = min(vmax_j, cv + v_slack)
-                    q_lo, q_hi, vn_lo, vn_hi, sd = self._profile_box_after_target(
-                        w_plo, w_phi, w_vlo, w_vhi, prev_tgt, vmax_j
-                    )
-                    tightened[jname] = (q_lo, q_hi, vn_lo, vn_hi, prev_tgt, entry[5], min(entry[6], sd))
+        # Build sound 2-corner RT envelope target bounds [target_min, target_max] and FIFO monotonicity
+        # when ~/command_state is fresh so multi-joint continuous follow stays fast AND mathematically sound.
+        rt_target_bounds: tuple[dict[str, float], dict[str, float], dict[str, int]] | None = None
+        if has_rt_anchor:
+            assert cmd_pos is not None and cmd_vel is not None and base_rt_tgt is not None
+            all_tgts = [base_rt_tgt, *cmd_unconfirmed]
+            t_min_map: dict[str, float] = {}
+            t_max_map: dict[str, float] = {}
+            t_ord_map: dict[str, int] = {}
+            for jname in self.pusher.joint_to_q:
+                if jname not in cmd_pos:
+                    continue
+                cp_j = float(cmd_pos[jname])
+                vals = [float(t.get(jname, cp_j)) for t in all_tgts]
+                t_min_map[jname] = min(vals)
+                t_max_map[jname] = max(vals)
+                if len(vals) <= 1 or (t_max_map[jname] - t_min_map[jname]) <= 1e-12:
+                    t_ord_map[jname] = 0
+                elif all(vals[k] <= vals[k + 1] + 1e-12 for k in range(len(vals) - 1)):
+                    t_ord_map[jname] = 1
+                elif all(vals[k] >= vals[k + 1] - 1e-12 for k in range(len(vals) - 1)):
+                    t_ord_map[jname] = -1
                 else:
-                    tightened[jname] = entry
-            active_reachable_box = tightened
-            if not active_reachable_box:
-                active_profile = None
-                active_profile_dur = 0.0
-                active_profile_t_s = None
-                profile_ambiguous = False
-                active_profile_floor = math.inf
-            if not dry_run:
-                self._reachable_box = active_reachable_box
+                    t_ord_map[jname] = 0
+            rt_target_bounds = (t_min_map, t_max_map, t_ord_map)
+
+            # Prune settled joints from active_reachable_box using fresh RT state
+            if active_reachable_box:
+                still_moving: dict[str, tuple[float, float, float, float, float, float | None, float]] = {}
+                for jname, entry in active_reachable_box.items():
+                    if jname in cmd_pos and jname in cmd_vel:
+                        cp = float(cmd_pos[jname])
+                        cv = float(cmd_vel[jname])
+                        if abs(cv) <= 1e-4 and all(abs(cp - float(t.get(jname, cp))) <= 1e-4 for t in all_tgts):
+                            continue
+                    still_moving[jname] = entry
+                active_reachable_box = still_moving
                 if not active_reachable_box:
-                    self._active_profile = None
-                    self._active_profile_dur = 0.0
-                    self._active_profile_t_s = None
-                    self._profile_ambiguous = False
-                    self._active_profile_floor = math.inf
+                    active_profile = None
+                    active_profile_dur = 0.0
+                    active_profile_t_s = None
+                    profile_ambiguous = False
+                    active_profile_floor = math.inf
+                if not dry_run:
+                    self._reachable_box = active_reachable_box
+                    if not active_reachable_box:
+                        self._active_profile = None
+                        self._active_profile_dur = 0.0
+                        self._active_profile_t_s = None
+                        self._profile_ambiguous = False
+                        self._active_profile_floor = math.inf
+                        self._rt_unconfirmed_drop_possible = False
 
         if adaptive_subset:
             present = self.pusher._present_joints(live_base) & self.pusher._present_joints(requested)
@@ -2310,8 +3481,8 @@ class FollowCollisionGuard:
                         moving.add(j)
                         continue
                 else:
-                    ref_v = float(cmd_pos[j]) if (cmd_pos is not None and j in cmd_pos) else float(live_base.get(j, 0.0))
-                    tol_v = 1e-5 if (cmd_pos is not None and j in cmd_pos) else 0.02
+                    ref_v = float(cmd_pos[j]) if (cmd_stamp_fresh and cmd_pos is not None and j in cmd_pos) else float(live_base.get(j, 0.0))
+                    tol_v = 1e-5 if (cmd_stamp_fresh and cmd_pos is not None and j in cmd_pos) else 0.02
                     if abs(cand.get(j, ref_v) - ref_v) > tol_v:
                         moving.add(j)
                         continue
@@ -2332,10 +3503,13 @@ class FollowCollisionGuard:
                 if (
                     measured_vel is not None
                     and j in measured_vel
-                    and math.isfinite(measured_vel[j])
-                    and abs(float(measured_vel[j])) > 0.05
+                    and measured_vel[j] is not None
                 ):
-                    moving.add(j)
+                    mv_j = abs(float(measured_vel[j]))
+                    vm_raw = float(vmax_guard.get(j, 1.0))
+                    vm_j = vm_raw if (math.isfinite(vm_raw) and vm_raw > 0.0) else 1.0
+                    if mv_j > min(0.05, 0.5 * vm_j) or mv_j > vm_j + 1e-9:
+                        moving.add(j)
             if not moving:
                 moving = {n for n in movable_list if n in self.pusher.joint_to_q}
             if not moving:
@@ -2378,13 +3552,82 @@ class FollowCollisionGuard:
             t_now = float(now_s) if now_s is not None else None
             vmax_map = velocity_limits or {}
 
-            # Case A: Starting from settled state (or RT command_state is synced & settled/known)
+            # Case A-RT: Fresh RT anchor publishes a new unconfirmed target with bounded max_age_ns.
+            # Because the new target may EITHER be applied within max_age_ns OR expire and be dropped
+            # (leaving RT executing base_rt_tgt / cmd_unconfirmed), retain the FULL union reachable box
+            # covering both branches until a later fresh command_state confirms settling.
+            if has_rt_anchor:
+                assert cmd_pos is not None and cmd_vel is not None and base_rt_tgt is not None
+                all_rt_tgts = [base_rt_tgt, *cmd_unconfirmed]
+                rt_box: dict[str, tuple[float, float, float, float, float, float | None, float]] = {}
+                for name in self.pusher.joint_to_q:
+                    vmax_j = float(vmax_map.get(name, 1.0))
+                    if not math.isfinite(vmax_j) or vmax_j <= 0.0:
+                        vmax_j = 1.0
+                    if name in cmd_pos and name in cmd_vel:
+                        cp = float(cmd_pos[name])
+                        cv = float(cmd_vel[name])
+                        tgt_new = float(safe_pose[name]) if name in safe_pose else cp
+                        moving_or_pending = (
+                            abs(cv) > 1e-4
+                            or abs(tgt_new - cp) > 1e-6
+                            or any(abs(float(t.get(name, cp)) - cp) > 1e-6 for t in all_rt_tgts)
+                        )
+                        if not moving_or_pending:
+                            continue
+                        hist_dev = (
+                            min(
+                                vmax_j * cmd_jerk_smoothing_s,
+                                abs(cv) * cmd_jerk_smoothing_s + vmax_j * cmd_jerk_smoothing_s * cmd_jerk_smoothing_s,
+                            )
+                            if cmd_jerk_smoothing_s > 0.0 else 0.0
+                        )
+                        p_lo = cp - hist_dev
+                        p_hi = cp + hist_dev
+                        v_lo = cv
+                        v_hi = cv
+                        max_sd = 0.0
+                        # Branch 1 (dropped new target): RT executes base_rt_tgt and any prior unconfirmed targets.
+                        for t_map in all_rt_tgts:
+                            t_k = float(t_map.get(name, cp))
+                            ql, qh, vl, vh, sd_k = self._profile_box_after_target(
+                                p_lo, p_hi, v_lo, v_hi, t_k, vmax_j
+                            )
+                            p_lo = min(p_lo, ql)
+                            p_hi = max(p_hi, qh)
+                            v_lo = min(v_lo, vl)
+                            v_hi = max(v_hi, vh)
+                            max_sd += sd_k
+                        # Branch 2 (applied new target): RT switches from any state in Branch 1 to safe_pose.
+                        ql, qh, vl, vh, sd_n = self._profile_box_after_target(
+                            p_lo, p_hi, v_lo, v_hi, tgt_new, vmax_j
+                        )
+                        p_lo = min(p_lo, ql)
+                        p_hi = max(p_hi, qh)
+                        v_lo = min(v_lo, vl)
+                        v_hi = max(v_hi, vh)
+                        max_sd += sd_n
+                        rt_box[name] = (
+                            p_lo, p_hi, v_lo, v_hi, tgt_new, t_now, max_sd + cmd_jerk_smoothing_s
+                        )
+                    elif name in self._reachable_box:
+                        rt_box[name] = self._reachable_box[name]
+                self._active_profile = None
+                self._active_profile_dur = 0.0
+                self._active_profile_t_s = t_now
+                self._profile_ambiguous = bool(rt_box)
+                self._reachable_box = rt_box
+                self._active_profile_floor = min(self._active_profile_floor, commit_floor)
+                self._rt_unconfirmed_drop_possible = bool(rt_box)
+                return
+
+            # Case A: Starting from settled state without RT anchor -> keep clean 1D profile!
             if not self._profile_ambiguous and self._active_profile is None and not self._reachable_box:
                 start_p: dict[str, float] = {}
                 for name in self.pusher.joint_to_q:
                     if name not in safe_pose:
                         continue
-                    if cmd_pos is not None and name in cmd_pos:
+                    if cmd_stamp_fresh and cmd_pos is not None and name in cmd_pos:
                         start_p[name] = float(cmd_pos[name])
                     elif self._last_safe is not None and name in self._last_safe:
                         start_p[name] = float(self._last_safe[name])
@@ -2394,11 +3637,12 @@ class FollowCollisionGuard:
                         # Uncommanded joint without command_state: only launch profile if requested delta exceeds static encoder sag.
                         lv = float(live_base.get(name, safe_pose[name]))
                         start_p[name] = lv if abs(float(safe_pose[name]) - lv) > 0.02 else float(safe_pose[name])
-                start_v = cmd_vel if cmd_synced else None
-                prof, dur = self._build_active_profile(start_p, start_v, safe_pose, velocity_limits)
+                prof, dur = self._build_active_profile(start_p, None, safe_pose, velocity_limits)
                 init_box: dict[str, tuple[float, float, float, float, float, float | None, float]] = {}
                 for name, (p0, v0, tgt, _rem, _acc, dur_j, vmax_j) in prof.items():
                     if dur_j <= 1e-9:
+                        continue
+                    if abs(tgt - p0) <= 1e-6 and abs(v0) <= 1e-4:
                         continue
                     q_lo, q_hi, vn_lo, vn_hi, _ = self._profile_box_after_target(
                         p0, p0, v0, v0, tgt, vmax_j
@@ -2424,21 +3668,7 @@ class FollowCollisionGuard:
                 if not math.isfinite(vmax_j) or vmax_j <= 0.0:
                     vmax_j = 1.0
 
-                if cmd_synced and name in cmd_pos and name in cmd_vel:
-                    cp = float(cmd_pos[name])
-                    cv = float(cmd_vel[name])
-                    if abs(tgt_new - cp) <= 1e-6 and abs(cv) <= 1e-4:
-                        continue
-                    amax_j = 2.0 * vmax_j
-                    p_slack = min(vmax_j * cmd_age_s, abs(tgt_new - cp) + 0.5 * amax_j * cmd_age_s * cmd_age_s)
-                    v_slack = min(vmax_j, amax_j * cmd_age_s)
-                    q_lo, q_hi, vn_lo, vn_hi, sd = self._profile_box_after_target(
-                        cp - p_slack, cp + p_slack,
-                        max(-vmax_j, cv - v_slack), min(vmax_j, cv + v_slack),
-                        tgt_new, vmax_j,
-                    )
-                    new_box[name] = (q_lo, q_hi, vn_lo, vn_hi, tgt_new, t_now, sd)
-                elif not self._profile_ambiguous and self._active_profile is not None and name in self._active_profile:
+                if not self._profile_ambiguous and self._active_profile is not None and name in self._active_profile:
                     p0, v0, prev_tgt, rem, acc, dur_j, prof_vmax = self._active_profile[name]
                     if dur_j <= 1e-9 or (inflight_window is not None and t_lo_w >= dur_j):
                         if abs(tgt_new - prev_tgt) > 1e-9:
@@ -2505,12 +3735,33 @@ class FollowCollisionGuard:
         recovery_floor = _escape_recovery_floor(d_meas) if in_recovery else accept_thresh
         commit_floor = recovery_floor if in_recovery else math.inf
 
+        eff_jerk_smoothing_s = cmd_jerk_smoothing_s if controller_state is not None else 0.0
+
         def _check_inflight(
             cand: dict[str, float],
             win_thresh: float,
             cand_view: _CollisionView,
+            cand_moving: frozenset[str] = frozenset(),
         ) -> bool:
             eff_win_thresh = min(win_thresh, active_profile_floor)
+            if has_rt_anchor:
+                if rt_target_bounds is None or cmd_pos is None or cmd_vel is None:
+                    return False  # Fail closed
+                t_min_map, t_max_map, t_ord_map = rt_target_bounds
+                # Only controller-managed joints (present in `limits` or `movable_set`) appear in
+                # ~/command_state; external subsystem joints (e.g. independent neck_*) are anchored
+                # at live_base and must not fail-closed the RT envelope when they move.
+                controller_managed = frozenset(limits.keys()) | movable_set
+                d_rt = self._verify_rt_envelope_certified(
+                    cmd_age_s, cmd_pos, cmd_vel, t_min_map, t_max_map,
+                    live_base, cand, velocity_limits,
+                    eff_win_thresh, require_full_state,
+                    adaptive_subset=adaptive_subset, view=cand_view,
+                    required_rt_joints=cand_moving & controller_managed,
+                    target_order=t_ord_map,
+                    jerk_smoothing_s=cmd_jerk_smoothing_s,
+                )
+                return d_rt >= eff_win_thresh
             if active_profile is not None and not profile_ambiguous and inflight_window is not None:
                 t_lo_w, t_hi_w, t_nom_w = inflight_window
                 d_win = self._verify_inflight_window_certified(
@@ -2519,6 +3770,7 @@ class FollowCollisionGuard:
                     t_nom_w, live_base, cand, velocity_limits,
                     eff_win_thresh, require_full_state,
                     adaptive_subset=adaptive_subset, view=cand_view,
+                    jerk_smoothing_s=eff_jerk_smoothing_s,
                 )
                 return d_win >= eff_win_thresh
             if active_reachable_box:
@@ -2526,7 +3778,7 @@ class FollowCollisionGuard:
                     active_reachable_box, live_base, cand, velocity_limits,
                     eff_win_thresh, require_full_state, view=cand_view,
                     movable_set=movable_set if movable_list else None,
-                    cmd_pos=cmd_pos,
+                    cmd_pos=(cmd_pos if cmd_stamp_fresh else None),
                 )
                 return d_box >= eff_win_thresh
             return True
@@ -2552,6 +3804,7 @@ class FollowCollisionGuard:
                         adaptive_subset=adaptive_subset,
                         check_axis_corners=True,
                         view=cand_view,
+                        threshold_m=seg_thresh,
                     )
                     < seg_thresh
                 ):
@@ -2561,6 +3814,7 @@ class FollowCollisionGuard:
                         ref_sw, None, cand_sw, velocity_limits,
                         threshold_m=seg_thresh, require_full_state=require_full_state,
                         adaptive_subset=adaptive_subset, view=cand_view,
+                        jerk_smoothing_s=eff_jerk_smoothing_s,
                     )
                     < seg_thresh
                 ):
@@ -2577,12 +3831,13 @@ class FollowCollisionGuard:
                         meas_sw, vel_sw, cand_sw, velocity_limits,
                         threshold_m=vel_thresh, require_full_state=require_full_state,
                         adaptive_subset=adaptive_subset, view=cand_view,
+                        jerk_smoothing_s=eff_jerk_smoothing_s,
                     )
                     < vel_thresh
                 ):
                     return False
             win_thresh = recovery_floor if in_recovery else endpoint_thresh
-            if not _check_inflight(cand_sw, win_thresh, cand_view):
+            if not _check_inflight(cand_sw, win_thresh, cand_view, cand_moving):
                 return False
             return True
 
@@ -2614,6 +3869,7 @@ class FollowCollisionGuard:
                     self._last_delta = None
                 return dict(safe_req), False, False
 
+        slow_deadline_s = time.perf_counter() + 0.020
         pushed, ok, _ = self.pusher.push_pose(
             requested,
             movable_list,
@@ -2624,6 +3880,7 @@ class FollowCollisionGuard:
             warm_delta=self._last_delta,
             adaptive_subset=adaptive_subset,
             view=req_view,
+            deadline_s=slow_deadline_s - 0.008,
         )
         # Verify BOTH measured_pose -> pushed, last_safe -> pushed, and full reachable in-flight state!
         if ok and (refs or active_profile is not None or active_reachable_box):
@@ -2690,7 +3947,7 @@ class FollowCollisionGuard:
                     for k, v in measured_pose.items():
                         if k not in movable_set:
                             hold_pose[k] = v
-                hold_view = _view_for_candidate(hold_pose)
+                hold_view, hold_moving = _view_and_moving(hold_pose)
                 hold_seg_thresh = recovery_floor if in_recovery else accept_thresh
                 hold_ok = (
                     self.pusher.min_distance(
@@ -2707,20 +3964,23 @@ class FollowCollisionGuard:
                             adaptive_subset=adaptive_subset,
                             check_axis_corners=True,
                             view=hold_view,
+                            threshold_m=hold_seg_thresh,
                         ) >= hold_seg_thresh
                         and self.pusher.min_profile_distance_certified(
                             measured_pose, measured_vel, hold_pose, velocity_limits,
                             threshold_m=hold_seg_thresh, require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset, view=hold_view,
+                            jerk_smoothing_s=eff_jerk_smoothing_s,
                         ) >= hold_seg_thresh
                         and self.pusher.min_profile_distance_certified(
                             measured_pose, None, hold_pose, velocity_limits,
                             threshold_m=hold_seg_thresh, require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset, view=hold_view,
+                            jerk_smoothing_s=eff_jerk_smoothing_s,
                         ) >= hold_seg_thresh
                     )
                 if hold_ok:
-                    hold_ok = _check_inflight(hold_pose, hold_seg_thresh, hold_view)
+                    hold_ok = _check_inflight(hold_pose, hold_seg_thresh, hold_view, hold_moving)
 
                 if hold_ok:
                     return hold_pose, True, True
@@ -2762,6 +4022,7 @@ class FollowCollisionGuard:
                             measured_pose, measured_vel, hm, velocity_limits,
                             threshold_m=hm_thresh, require_full_state=require_full_state,
                             adaptive_subset=adaptive_subset, view=hm_view,
+                            jerk_smoothing_s=eff_jerk_smoothing_s,
                         ) >= hm_thresh
                     )
                 if hm_ok:
@@ -2787,6 +4048,8 @@ class FollowCollisionGuard:
                 box_limits = {n: (limits[n][0], limits[n][1]) for n in limits}
                 inf_step = dict.fromkeys(hold_meas, math.inf)
                 for _ in range(6):
+                    if time.perf_counter() >= slow_deadline_s:
+                        break
                     mid_a = 0.5 * (lo_a + hi_a)
                     cand_b = dict(hold_meas)
                     for name in movable_list:

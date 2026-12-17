@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -399,6 +400,13 @@ async def publish_neck_stop(
 ) -> NeckPublishResponse:
     ctx.require_bench_owner(x_client_id, x_lease_token)
     published = ctx.gateway.publish_neck_stop()
+    ctx.hub.schedule_broadcast(
+        'lease:state',
+        json.dumps({
+            'op': 'neck:stop_epoch',
+            'neck_stop_epoch': getattr(ctx.gateway, 'neck_stop_epoch', 0),
+        }),
+    )
     return NeckPublishResponse(ok=published, published=published)
 
 

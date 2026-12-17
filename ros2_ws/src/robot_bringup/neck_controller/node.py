@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import signal
 import sys
 import threading
@@ -134,8 +135,28 @@ class NeckControllerNode(Node):
         targets = {str(n): float(p) for n, p in zip(msg.name, msg.position)}
         now_mono = time.monotonic()
         input_stamp_ns = _stamp_to_ns(msg.header.stamp)
+        expected_stop_epoch: int | None = None
+        expected_boot_id: str | None = None
+        raw_fid = (msg.header.frame_id or '').strip()
+        if raw_fid.startswith('neck_epoch:'):
+            match = re.fullmatch(r'neck_epoch:([0-9]{1,12}):([0-9a-f]{1,32})', raw_fid)
+            if match is None:
+                self.get_logger().warning(f'拒绝非法或缺少启动标识的颈部代次: {raw_fid}')
+                return
+            try:
+                expected_stop_epoch = int(match.group(1))
+            except ValueError:
+                self.get_logger().warning(f'拒绝非法颈部代次数值: {raw_fid}')
+                return
+            expected_boot_id = match.group(2)
         with self._lock:
-            ok, err = self._core.set_joint_target(targets, now_mono, input_stamp_ns=input_stamp_ns)
+            ok, err = self._core.set_joint_target(
+                targets,
+                now_mono,
+                input_stamp_ns=input_stamp_ns,
+                expected_stop_epoch=expected_stop_epoch,
+                expected_boot_id=expected_boot_id,
+            )
             if not ok and err:
                 self.get_logger().warning(f'拒绝颈部点位目标: {err}')
             self._publish_status(now_mono=now_mono, force=True)

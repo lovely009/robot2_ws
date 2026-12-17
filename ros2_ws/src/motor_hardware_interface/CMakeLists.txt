@@ -16,6 +16,7 @@ find_package(std_msgs REQUIRED)
 find_package(robot_transmission REQUIRED)
 find_package(robot_description REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
+find_package(pinocchio REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/micro_ros_system.cpp
@@ -29,10 +30,17 @@ ament_target_dependencies(${PROJECT_NAME}
   firmware_msgs diagnostic_msgs hardware_interface controller_interface realtime_tools sensor_msgs pluginlib rclcpp rclcpp_lifecycle robot_transmission std_msgs)
 target_link_libraries(${PROJECT_NAME} yaml-cpp)
 
+add_library(follow_collision_native SHARED
+  src/follow_collision_native.cpp)
+target_compile_features(follow_collision_native PUBLIC cxx_std_17)
+target_compile_options(follow_collision_native PRIVATE
+  -Wall -Wextra -Wpedantic $<$<NOT:$<CONFIG:Debug>>:-O3>)
+target_link_libraries(follow_collision_native PRIVATE pinocchio::pinocchio)
+
 pluginlib_export_plugin_description_file(hardware_interface hardware_plugins.xml)
 pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
-install(TARGETS ${PROJECT_NAME}
+install(TARGETS ${PROJECT_NAME} follow_collision_native
   EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib

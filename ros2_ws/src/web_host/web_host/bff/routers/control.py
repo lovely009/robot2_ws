@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -118,6 +119,13 @@ async def trigger_stop(
 ) -> StopResponse:
     ctx.metrics['last_stop_mono'] = time.monotonic()
     published = ctx.gateway.publish_stop()
+    ctx.hub.schedule_broadcast(
+        'lease:state',
+        json.dumps({
+            'op': 'neck:stop_epoch',
+            'neck_stop_epoch': getattr(ctx.gateway, 'neck_stop_epoch', 0),
+        }),
+    )
     return StopResponse(
         accepted=True,
         published=published,

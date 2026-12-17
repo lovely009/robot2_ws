@@ -3050,6 +3050,190 @@ def test_execute_refreshes_run_total_ms_and_first_point_ms_after_stretch(files):
     assert run.state.total_ms == 6000
 
 
+def test_on_joint_target_rolls_back_follow_guard_when_publish_rejected(files):
+    """If _publish_follow rejects a certified target (e.g. RT slack exceeded), FollowCollisionGuard must roll back."""
+    model = wc.WorkbenchModel(*files)
+    measured = {name: wc.Axis(0.0) for name in model.joint_names}
+    guard_state = {'last_safe': {'yaw': 0.1}, 'restored': 0}
+
+    class _FakeGuard:
+        last_rt_publish_slack_ns = 80_000_000
+
+        def snapshot(self):
+            return {'last_safe': dict(guard_state['last_safe'])}
+
+        def restore(self, snap):
+            guard_state['last_safe'] = dict(snap['last_safe'])
+            guard_state['restored'] += 1
+
+        def guard(self, requested, *_args, dry_run=False, **_kwargs):
+            if not dry_run:
+                guard_state['last_safe'] = {k: float(v) for k, v in requested.items()}
+            return dict(requested), False, False
+
+    model.follow_collision_guard = _FakeGuard()
+    clock_ticks = iter([NOW, NOW + 120_000_000])  # 120ms > 80ms RT publish slack
+    rejected = []
+    published = []
+
+    gateway = SimpleNamespace(
+        mapping=model,
+        _connected_clients=1,
+        _stopping=False,
+        _busy=False,
+        _mode='follow',
+        _active=['follow_controller'],
+        _pending_follow=None,
+        _follow_targets={'yaw': wc.Axis(0.1)},
+        _follow_commanded={'yaw'},
+        _follow_stamp=NOW - 50_000_000,
+        _input_floor_ns=0,
+        _last_published_follow_ns=NOW - 50_000_000,
+        _follow_target_history=wc.deque(maxlen=16),
+        _follow_pub=SimpleNamespace(
+            get_subscription_count=lambda: 1,
+            publish=lambda msg: published.append(msg),
+        ),
+        _measured=lambda: measured,
+        _follow_controller_state=lambda _now: None,
+        _reject_input=lambda err, state=None: rejected.append(str(err)),
+        _fail=lambda err: (_ for _ in ()).throw(AssertionError(f'unexpected _fail: {err}')),
+        _publish_status=lambda **kw: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=next(clock_ticks))),
+    )
+    gateway._publish_follow = lambda out: wc.WorkbenchControl._publish_follow(gateway, out)
+
+    msg = joint_target(stamp=NOW, name='yaw', position=0.35)
+    wc.WorkbenchControl._on_joint_target(gateway, msg)
+
+    assert not published
+    assert len(rejected) == 1 and '实时推演时间窗' in rejected[0]
+    assert guard_state['restored'] == 1
+    assert guard_state['last_safe'] == {'yaw': 0.1}
+    assert gateway._follow_targets['yaw'].position == pytest.approx(0.1)
+
+
+def test_follow_history_eviction_and_malformed_frame_id_disable_rt_anchor():
+    """P0 regression: evicted unconfirmed history or malformed frame_id must disable RT anchor."""
+    import threading
+    from types import SimpleNamespace
+    from builtin_interfaces.msg import Time
+    from sensor_msgs.msg import JointState
+
+    now_ns = 10_000_000_000
+    ctrl = wc.WorkbenchControl.__new__(wc.WorkbenchControl)
+    ctrl._feedback_lock = threading.Lock()
+    ctrl._input_floor_ns = 0
+    ctrl._last_published_follow_ns = 0
+    ctrl._follow_target_history = wc.deque(maxlen=16)
+    ctrl._follow_history_evicted_max_ns = 0
+    ctrl._follow_pub = SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda _m: None)
+    ctrl._pending_follow = None
+    ctrl.mapping = SimpleNamespace(follow_collision_guard=None)
+    pub_t = [now_ns]
+    ctrl.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=pub_t[0]))
+
+    # Publish 17 targets so the oldest unconfirmed target is evicted from maxlen=16 deque.
+    for i in range(17):
+        t_i = now_ns + (i + 1) * 8_000_000
+        pub_t[0] = t_i
+        msg = JointState(name=['j1', 'j2'], position=[-0.12 if i == 0 else 0.0, 0.14])
+        msg.header.stamp = Time(sec=t_i // 10**9, nanosec=t_i % 10**9)
+        ctrl._publish_follow(msg)
+
+    assert ctrl._follow_history_evicted_max_ns == now_ns + 8_000_000
+
+    # Feedback with frame_id='0' (still on pre-eviction target) MUST return None!
+    sample = JointState(name=['j1', 'j2'], position=[0.0, 0.14], velocity=[0.0, 0.0])
+    sample.header.stamp = Time(sec=pub_t[0] // 10**9, nanosec=pub_t[0] % 10**9)
+    sample.header.frame_id = '0'
+    ctrl._follow_cmd_state_sample = sample
+    ctrl._follow_cmd_state_received = time.monotonic()
+    assert ctrl._follow_controller_state(pub_t[0] + 5_000_000) is None
+
+    # Feedback with malformed frame_id MUST also return None (even without eviction).
+    ctrl._follow_history_evicted_max_ns = 0
+    sample.header.frame_id = 'corrupt'
+    assert ctrl._follow_controller_state(pub_t[0] + 5_000_000) is None
+
+
+def test_return_to_follow_rejected_publish_does_not_leak_pending_target(files):
+    """P1 regression: rejected non-direct follow publish from return mode must not leak pending joint."""
+    from types import SimpleNamespace
+
+    model = wc.WorkbenchModel(*files)
+    measured = {n: wc.Axis(0.0) for n in model.joint_names}
+    guard_state = {'restored': 0}
+
+    class _FakeGuard:
+        last_rt_publish_slack_ns = 80_000_000
+
+        def snapshot(self):
+            return {'ok': True}
+
+        def restore(self, _snap):
+            guard_state['restored'] += 1
+
+        def guard(self, requested, *_a, **_kw):
+            return dict(requested), False, False
+
+    model.follow_collision_guard = _FakeGuard()
+    rejected = []
+    submitted = []
+    ctrl = SimpleNamespace(
+        mapping=model,
+        _connected_clients=1,
+        _stopping=False,
+        _busy=False,
+        _mode='return',
+        _active=['follow_controller'],
+        _pending_follow=None,
+        _pending_follow_targets=None,
+        _pending_follow_commanded=None,
+        _pending_follow_stamp=0,
+        _follow_targets={},
+        _follow_commanded=set(),
+        _follow_stamp=0,
+        _input_floor_ns=0,
+        _last_published_follow_ns=NOW - 100_000_000,  # non-zero from prior return mode
+        _follow_target_history=wc.deque(maxlen=16),
+        _follow_history_evicted_max_ns=0,
+        _enable_hold=False,
+        _pending_enable_hold=False,
+        _clamp_notice='',
+        _follow_pub=SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda _m: None),
+        _measured=lambda: measured,
+        _follow_controller_state=lambda _now: None,
+        _reject_input=lambda err, state=None: rejected.append(str(err)),
+        _clear_return_mode_state=lambda: None,
+        _clear_follow=lambda: None,
+        _submit=lambda mode, build: (submitted.append((mode, build)), True)[1],
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=NOW)),
+        get_logger=lambda: SimpleNamespace(info=lambda _s: None),
+    )
+    ctrl._publish_follow = lambda out: wc.WorkbenchControl._publish_follow(ctrl, out)
+    ctrl._build_follow = lambda meas, now, dry_run=False: wc.WorkbenchControl._build_follow(ctrl, meas, now, dry_run=dry_run)
+
+    # 1) Incoming yaw target while in return mode stages pending target without polluting _follow_targets.
+    wc.WorkbenchControl._on_joint_target(ctrl, joint_target(stamp=NOW, name='yaw', position=0.3))
+    assert ctrl._follow_targets == {}
+    assert ctrl._follow_commanded == set()
+    assert ctrl._pending_follow_commanded == {'yaw'}
+
+    # 2) Simulate _execute rejecting publish (120ms > 80ms RT slack): pending state cleared, _follow_* stays empty!
+    ctrl.motion_names = ['follow_controller']
+    ctrl._controllers = lambda _r, _m: ({'follow_controller': SimpleNamespace(state='active')}, ['follow_controller'])
+    exec_ticks = iter([NOW, NOW + 120_000_000])
+    ctrl.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=next(exec_ticks)))
+    wc.WorkbenchControl._execute(ctrl, None, 'follow', ctrl._build_follow, None, 1)
+    assert len(rejected) == 1
+    assert guard_state['restored'] == 1
+    assert ctrl._follow_targets == {}
+    assert ctrl._follow_commanded == set()
+    assert ctrl._pending_follow_targets is None
+
+
+
 
 
 

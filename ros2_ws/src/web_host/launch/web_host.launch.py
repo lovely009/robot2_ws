@@ -24,6 +24,15 @@ def web_nodes(context):
     pin = LaunchConfiguration('pin').perform(context)
     if pin:
         args.extend(['--pin', pin])
+    vdmocap_sdk_dir = str(context.launch_configurations.get('vdmocap_sdk_dir', '') or '').strip()
+    if vdmocap_sdk_dir:
+        args.extend(['--vdmocap-sdk-dir', vdmocap_sdk_dir])
+    vdmocap_ip = str(context.launch_configurations.get('vdmocap_ip', '') or '').strip()
+    if vdmocap_ip:
+        args.extend(['--vdmocap-ip', vdmocap_ip])
+    vdmocap_port = str(context.launch_configurations.get('vdmocap_port', '') or '').strip()
+    if vdmocap_port:
+        args.extend(['--vdmocap-port', vdmocap_port])
     return [
         Node(
             package='web_host', executable='bff_server',
@@ -56,6 +65,12 @@ def generate_launch_description():
                               description='模型包根目录（含 models/）：臂视图几何'
                                           '（URDF/STL）的挂载源与 /api/models 的枚举根；'
                                           '可指向源码目录，空 = 不挂载不枚举。'),
+        DeclareLaunchArgument('vdmocap_sdk_dir', default_value='',
+                              description='可选自定义 VDMocap SDK 目录或动态库路径；留空时自动使用内置多平台 SDK（支持 Linux x86_64/arm64 与 Windows x64）。'),
+        DeclareLaunchArgument('vdmocap_ip', default_value='',
+                              description='可选动捕广播默认 IP；留空时使用环境变量 VDMOCAP_IP 或 192.168.1.9。'),
+        DeclareLaunchArgument('vdmocap_port', default_value='',
+                              description='可选动捕广播默认 UDP 端口；留空时使用环境变量 VDMOCAP_PORT 或 7000。'),
 
         OpaqueFunction(function=web_nodes),
     ])

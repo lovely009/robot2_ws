@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import threading
-from typing import Any
+from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 
 from ...actions import save_bvh_action
@@ -249,10 +250,12 @@ async def import_vdmocap(
 
 @router.post(
     '/api/motion/live/vdmocap',
-    dependencies=[json_object_guard(max_bytes=4096, require_owner=True)],
+    dependencies=[json_object_guard(max_bytes=4096)],
 )
 async def live_vdmocap(
     body: VdmocapLiveRequest,
+    x_client_id: str | None = Header(default=None),
+    x_lease_token: str | None = Header(default=None),
     ctx: BffContext = Depends(get_ctx),
 ):
     payload = body.model_dump(exclude_none=True)
@@ -270,31 +273,81 @@ async def live_vdmocap(
         target_ip, target_port = parse_live_endpoint(payload, ctx.live_stream.ip, ctx.live_stream.port)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={'error': str(exc)}) from exc
-    stop_ev = await asyncio.to_thread(ctx.live_stream.acquire, viewer)
+    is_owner = ctx.control_mode == 'bench' and ctx.lease.is_owner(x_client_id, x_lease_token)
+    if not is_owner and (target_ip != ctx.live_stream.ip or target_port != ctx.live_stream.port):
+        raise HTTPException(
+            status_code=403,
+            detail={'error': '未持有控制权时仅允许使用服务端默认动捕地址预览', 'code': 'lease_required'},
+        )
+    acquire_lock = threading.Lock()
+    acquire_cancelled = False
+    acquired_ev: list[threading.Event | None] = [None]
+
+    def _acquire_guarded() -> threading.Event | None:
+        ev = ctx.live_stream.acquire(viewer, preempt=is_owner)
+        if ev is None:
+            return None
+        with acquire_lock:
+            if acquire_cancelled:
+                ev.set()
+                ctx.live_stream.release(ev)
+                return None
+            acquired_ev[0] = ev
+            return ev
+
+    try:
+        stop_ev = await asyncio.to_thread(_acquire_guarded)
+    except BaseException:
+        with acquire_lock:
+            acquire_cancelled = True
+            ev_done = acquired_ev[0]
+            acquired_ev[0] = None
+        if ev_done is not None:
+            ev_done.set()
+            ctx.live_stream.release(ev_done)
+        raise
     if stop_ev is None:
         raise HTTPException(status_code=409, detail={'error': '实时接收端正在使用，请先停止原预览再重试'})
 
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+    max_droppable = 64
+    # Buffer entries: (droppable, is_frame, has_restart, payload_bytes_or_none)
+    # Control items (scene, error, EOF None) are never dropped on slow consumers;
+    # if a dropped frame carried restart=True, latch pending_restart and apply it
+    # on DEQUEUE to the very first surviving frame delivered to the client.
+    buf: deque[tuple[bool, bool, bool, bytes | None]] = deque()
+    droppable_count = 0
+    pending_restart = False
+    ready_ev = asyncio.Event()
 
-    def _put_dropping_oldest(item: bytes | None) -> None:
-        while True:
-            try:
-                queue.put_nowait(item)
-                return
-            except asyncio.QueueFull:
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
+    def _enqueue(droppable: bool, is_frame: bool, has_restart: bool, item: bytes | None) -> None:
+        nonlocal droppable_count, pending_restart
+        if droppable:
+            while droppable_count >= max_droppable:
+                for idx, entry in enumerate(buf):
+                    if entry[0]:
+                        if entry[1] and entry[2]:
+                            pending_restart = True
+                        del buf[idx]
+                        droppable_count -= 1
+                        break
+                else:
+                    break
+            droppable_count += 1
+        buf.append((droppable, is_frame, has_restart, item))
+        ready_ev.set()
 
     def _emit(message: dict[str, Any]) -> None:
+        msg_type = message.get('type') if isinstance(message, dict) else None
+        droppable = msg_type in ('frame', 'state')
+        is_frame = msg_type == 'frame'
+        has_restart = bool(message.get('restart')) if is_frame else False
         line = (
             json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
             + '\n'
         ).encode('utf-8')
         try:
-            loop.call_soon_threadsafe(_put_dropping_oldest, line)
+            loop.call_soon_threadsafe(_enqueue, droppable, is_frame, has_restart, line)
         except RuntimeError:
             pass
 
@@ -304,26 +357,62 @@ async def live_vdmocap(
         except Exception as exc:
             _emit({'type': 'error', 'message': str(exc) or '实时预览已中断'})
         finally:
-            ctx.live_stream.release()
+            ctx.live_stream.release(stop_ev)
             try:
-                loop.call_soon_threadsafe(_put_dropping_oldest, None)
+                loop.call_soon_threadsafe(_enqueue, False, False, False, None)
             except RuntimeError:
                 pass
 
-    threading.Thread(target=_worker, name='vdmocap_live_bff', daemon=True).start()
+    try:
+        worker_thread = threading.Thread(target=_worker, name='vdmocap_live_bff', daemon=True)
+        worker_thread.start()
+    except BaseException:
+        stop_ev.set()
+        ctx.live_stream.release(stop_ev)
+        raise
 
     async def _gen():
+        nonlocal droppable_count, pending_restart
         try:
             while True:
-                chunk = await queue.get()
+                while not buf:
+                    ready_ev.clear()
+                    await ready_ev.wait()
+                droppable, is_frame, has_restart, chunk = buf.popleft()
+                if droppable:
+                    droppable_count -= 1
                 if chunk is None:
                     break
+                if is_frame and pending_restart:
+                    if not has_restart:
+                        try:
+                            patched = json.loads(chunk.decode('utf-8'))
+                            patched['restart'] = True
+                            chunk = (
+                                json.dumps(patched, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                                + '\n'
+                            ).encode('utf-8')
+                        except Exception:
+                            pass
+                    pending_restart = False
                 yield chunk
         finally:
             stop_ev.set()
 
-    return StreamingResponse(
+    class _ManagedStreamResponse(StreamingResponse):
+        def __init__(self, *args: Any, on_finish: Callable[[], None], **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._on_finish = on_finish
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                self._on_finish()
+
+    return _ManagedStreamResponse(
         _gen(),
+        on_finish=stop_ev.set,
         media_type='application/x-ndjson; charset=utf-8',
         headers={
             'Cache-Control': 'no-store',

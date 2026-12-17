@@ -26,7 +26,9 @@ private:
   std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> measured_;
   struct TargetSample {
     static constexpr std::size_t kMaxJoints = 64;
+    static constexpr int64_t kDefaultMaxAgeNs = 500000000;
     int64_t stamp_ns{0};
+    int64_t max_age_ns{kDefaultMaxAgeNs};
     std::size_t count{0};
     std::array<double, kMaxJoints> position{};
   };
@@ -35,6 +37,7 @@ private:
     int64_t target_stamp_ns{0};
     std::size_t count{0};
     bool active{false};
+    double jerk_smoothing_s{0.05};
     std::array<double, TargetSample::kMaxJoints> position{};
     std::array<double, TargetSample::kMaxJoints> velocity{};
   };

@@ -79,7 +79,24 @@ const player = {
   progress: 0,
 };
 
-function announce() { markDirty(DIRTY.TRAJ); }
+const playbackListeners = new Set<(snap: ReturnType<typeof playbackSnapshot>) => void>();
+
+export function subscribePlayback(
+  listener: (snap: ReturnType<typeof playbackSnapshot>) => void,
+): () => void {
+  playbackListeners.add(listener);
+  return () => { playbackListeners.delete(listener); };
+}
+
+function announce() {
+  markDirty(DIRTY.TRAJ);
+  if (playbackListeners.size) {
+    const snap = playbackSnapshot();
+    for (const listener of [...playbackListeners]) {
+      try { listener(snap); } catch {}
+    }
+  }
+}
 
 function applyBackendStatus(data: Record<string, any> | null | undefined): void {
   if (!data || typeof data !== 'object') return;

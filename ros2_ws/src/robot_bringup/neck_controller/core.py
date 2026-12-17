@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any
+import uuid
 
 from robot_transmission.neck_config import NeckConfig
 
@@ -160,6 +161,9 @@ class NeckControllerCore:
         self._awaiting_post_enable_pose = False
         self._min_accept_mono = 0.0
         self._min_accept_stamp_ns = 0
+        self._stop_epoch = 0
+        self._boot_id = uuid.uuid4().hex[:12]
+        self._was_healthy = False
 
         # Motion state
         self._mode = 'idle'  # 'idle' | 'target' | 'trajectory' | 'raw_center'
@@ -247,8 +251,16 @@ class NeckControllerCore:
 
         session_changed = session_id != self._session_id
         if session_changed:
+            prev_session_id = self._session_id
             if self._mode != 'idle':
-                self._abort_motion('颈部 MCU 会话切换，已停止当前运动')
+                self._abort_motion('颈部 MCU 会话切换，已停止当前运动', now_mono=now_mono, stamp_ns=stamp_ns)
+            elif prev_session_id > 0:
+                self._stop_epoch += 1
+                if now_mono > 0.0:
+                    self._min_accept_mono = max(self._min_accept_mono, float(now_mono))
+                if self._min_accept_stamp_ns > 0 and stamp_ns > 0:
+                    self._min_accept_stamp_ns = max(self._min_accept_stamp_ns, int(stamp_ns))
+            self._was_healthy = False
             self._session_id = int(session_id)
             self._last_seq = 0
             self._measured_pos.clear()
@@ -301,20 +313,30 @@ class NeckControllerCore:
             self._estop_unload_stamp_ns = max(int(stamp_ns), self._estop_stamp_ns)
             self._estop_unload_session_id = self._session_id
 
-        # Abort active motion if neck became disabled or faulted
-        if self._mode != 'idle' and (
+        # Abort active motion if neck became disabled/faulted/offline, and advance stop_epoch on ANY
+        # healthy -> unhealthy transition (even while idle) so pre-fault queued frames cannot start motion.
+        unhealthy = (
             self._startup_state != STARTUP_READY
             or self._fault_latched
             or self._enabled_mask != ALL_SERVOS_MASK
             or self._online_mask != ALL_SERVOS_MASK
-        ):
+        )
+        was_healthy = self._was_healthy
+        self._was_healthy = not unhealthy
+        if unhealthy and self._mode != 'idle':
             if self._fault_latched:
                 reason = f'颈部锁存故障（axis={self._fault_axis}, code={self._fault_code}）'
             elif self._enabled_mask != ALL_SERVOS_MASK:
                 reason = '颈部舵机已卸力/失能'
             else:
                 reason = '颈部舵机离线或未就绪'
-            self._abort_motion(reason)
+            self._abort_motion(reason, now_mono=now_mono, stamp_ns=stamp_ns)
+        elif was_healthy and unhealthy:
+            self._stop_epoch += 1
+            if now_mono > 0.0:
+                self._min_accept_mono = max(self._min_accept_mono, float(now_mono))
+            if self._min_accept_stamp_ns > 0 and stamp_ns > 0:
+                self._min_accept_stamp_ns = max(self._min_accept_stamp_ns, int(stamp_ns))
 
         newly_all_enabled = (
             self._enabled_mask == ALL_SERVOS_MASK
@@ -471,9 +493,22 @@ class NeckControllerCore:
         now_mono: float,
         *,
         input_stamp_ns: int = 0,
+        expected_stop_epoch: int | None = None,
+        expected_boot_id: str | None = None,
     ) -> tuple[bool, str]:
         if self.config is None:
             return False, '当前模型未配置颈部'
+        if expected_stop_epoch is not None and (
+            isinstance(expected_stop_epoch, bool)
+            or int(expected_stop_epoch) != self._stop_epoch
+            or not isinstance(expected_boot_id, str)
+            or expected_boot_id != self._boot_id
+        ):
+            self._reject = '忽略早于或跨会话的旧停止代次目标'
+            return False, self._reject
+        if expected_boot_id is not None and expected_boot_id != self._boot_id:
+            self._reject = '忽略跨重启会话的旧颈部目标'
+            return False, self._reject
         if now_mono < self._min_accept_mono or (
             self._min_accept_stamp_ns > 0
             and (input_stamp_ns <= 0 or input_stamp_ns < self._min_accept_stamp_ns)
@@ -688,6 +723,7 @@ class NeckControllerCore:
             ):
                 return None
 
+        self._stop_epoch += 1
         if now_mono > 0.0:
             self._min_accept_mono = max(self._min_accept_mono, float(now_mono))
         if stop_stamp_ns > 0:
@@ -719,7 +755,11 @@ class NeckControllerCore:
             self._reject = reason
 
         check_mono = now_mono if now_mono > 0.0 else self._state_mono
-        if self.config is not None and self.is_ready(check_mono):
+        if (
+            self.config is not None
+            and self.is_ready(check_mono)
+            and self._is_pose_in_workspace(self._measured_pos)
+        ):
             try:
                 hold_pose = self.config.clamp_targets(dict(self._measured_pos), previous=self._measured_pos)
             except ValueError:
@@ -801,7 +841,12 @@ class NeckControllerCore:
         self._reject = ''
         return True, ''
 
-    def _abort_motion(self, reason: str) -> None:
+    def _abort_motion(self, reason: str, *, now_mono: float = 0.0, stamp_ns: int = 0) -> None:
+        self._stop_epoch += 1
+        if now_mono > 0.0:
+            self._min_accept_mono = max(self._min_accept_mono, float(now_mono))
+        if self._min_accept_stamp_ns > 0 and stamp_ns > 0:
+            self._min_accept_stamp_ns = max(self._min_accept_stamp_ns, int(stamp_ns))
         if self._trajectory is not None:
             self._traj_state.active = False
             self._traj_state.completed = False
@@ -895,7 +940,15 @@ class NeckControllerCore:
         max_vel = max(0.05, float(self.config.motion_limits.get('max_velocity_rad_s', 1.5)))
         max_acc = self._max_acceleration()
         a_dt = max_acc * safe_dt
-        eff_bounds = self._coupled_braking_bounds(prev, safe_dt, max_acc)
+        in_ws_recovery = not self._is_pose_in_workspace(prev)
+        # When starting outside the coupled CAD workspace (e.g. gravity droop onto +30 deg stop),
+        # _coupled_braking_bounds would pin eff_bounds to the invalid prev pose and stall recovery.
+        # Bypass coupled braking bounds only while recovering monotonically back into workspace.
+        eff_bounds = (
+            dict(self.config.joint_limits)
+            if in_ws_recovery
+            else self._coupled_braking_bounds(prev, safe_dt, max_acc)
+        )
 
         step_capped: dict[str, float] = {}
         step_lim: dict[str, float] = {}
@@ -938,6 +991,43 @@ class NeckControllerCore:
                 nxt_j = min(hi, max(lo, nxt_j))
             step_capped[j] = nxt_j
             step_lim[j] = max_vel * safe_dt + 1e-6
+
+        if in_ws_recovery:
+            # When the measured/starting pose drifted outside the 2D CAD coupled boundary
+            # (e.g. gravity droop onto the +30 deg pitch stop), allow monotonic recovery steps
+            # strictly toward a valid in-workspace target without letting coupled axes drift
+            # further away from neutral before re-entering the workspace.
+            req_clamped = {
+                j: min(self.config.joint_limits[j][1], max(self.config.joint_limits[j][0], float(requested[j])))
+                for j in self.joints
+            }
+            if not self._is_pose_in_workspace(req_clamped):
+                self._abort_motion('颈部当前姿态超出可动区域且目标无效，请先向零位方向恢复')
+                return None
+            nxt = dict(step_capped)
+            if not self._is_pose_in_workspace(nxt):
+                for _gname, (gjoints, _glo, _gstep, _gmask) in self.config.coupled_limits.groups.items():
+                    for j in gjoints:
+                        # Before re-entering workspace, do not move a coupled axis further from 0 than prev,
+                        # while still respecting per-tick acceleration bounds v_bounds[j].
+                        if abs(nxt[j]) > abs(prev[j]) + 1e-6:
+                            v_lo, v_hi = v_bounds[j]
+                            v_hold = max(v_lo, min(v_hi, 0.0))
+                            lo_j, hi_j = self.config.joint_limits[j]
+                            nxt[j] = min(hi_j, max(lo_j, prev[j] + v_hold * safe_dt))
+                    d_prev = sum((prev[j] - req_clamped[j]) ** 2 for j in gjoints)
+                    d_next = sum((nxt[j] - req_clamped[j]) ** 2 for j in gjoints)
+                    if d_prev > 1e-8 and d_next >= d_prev - 1e-9:
+                        self._abort_motion('颈部边界恢复步未向可行域内收敛，已中止运动')
+                        return None
+            for j in self.joints:
+                v_new = (nxt[j] - prev[j]) / safe_dt
+                v_lo, v_hi = v_bounds[j]
+                if v_new < v_lo - 1e-5 or v_new > v_hi + 1e-5:
+                    self._abort_motion(f'颈部边界恢复步超出加速度限制 ({j})，已中止运动')
+                    return None
+                self._cmd_vel[j] = v_new
+            return nxt
 
         try:
             nxt = self.config.coupled_limits.project_step(
@@ -1067,6 +1157,7 @@ class NeckControllerCore:
         prev = dict(self._cmd_pos) if self._cmd_pos else dict(self._measured_pos)
 
         if self._mode == 'target':
+            in_ws_recovery = not self._is_pose_in_workspace(prev)
             nxt = self._advance_pose(prev, self._target_goal, dt, use_braking=True)
             if nxt is None:
                 return None
@@ -1077,7 +1168,7 @@ class NeckControllerCore:
                 and abs(self._cmd_vel.get(j, 0.0)) <= max_stop_vel
                 for j in self.joints
             )
-            out = self._encode_command(nxt)
+            out = self._encode_command(nxt, allow_ws_recovery=in_ws_recovery)
             if self._mode == 'idle':
                 return None
             if done:
@@ -1094,11 +1185,12 @@ class NeckControllerCore:
 
             desired = self._sample_trajectory(traj, elapsed_s)
             at_end = elapsed_s >= traj.total_s
+            in_ws_recovery = not self._is_pose_in_workspace(prev)
             nxt = self._advance_pose(prev, desired, dt, use_braking=at_end)
             if nxt is None:
                 return None
             self._cmd_pos = nxt
-            out = self._encode_command(nxt, force_emit=at_end)
+            out = self._encode_command(nxt, force_emit=at_end, allow_ws_recovery=in_ws_recovery)
             if self._mode == 'idle':
                 return None
             max_stop_vel = self._max_acceleration() * dt + 1e-6
@@ -1140,11 +1232,24 @@ class NeckControllerCore:
             torque_limit=[trq] * 8,
         )
 
-    def _encode_command(self, pose: dict[str, float], *, force_emit: bool = False) -> NeckCommandOutput | None:
+    def _encode_command(
+        self,
+        pose: dict[str, float],
+        *,
+        force_emit: bool = False,
+        allow_ws_recovery: bool = False,
+    ) -> NeckCommandOutput | None:
         if self.config is None:
             return None
         try:
-            self._validate_full_pose(pose)
+            if allow_ws_recovery:
+                for j in self.joints:
+                    val = float(pose[j])
+                    lo, hi = self.config.joint_limits[j]
+                    if not math.isfinite(val) or val < lo - 1e-9 or val > hi + 1e-9:
+                        raise ValueError(f'颈部关节 {j}={val:.4f} 超出标量限位 [{lo:.4f}, {hi:.4f}]')
+            else:
+                self._validate_full_pose(pose)
             raw = list(self.config.model.joint_positions_to_raw(pose))
         except Exception as exc:
             self._abort_motion(f'颈部逆解/编码失败，已中止运动：{exc}')
@@ -1172,6 +1277,8 @@ class NeckControllerCore:
             'pose_fresh': pose_fresh,
             'pose_in_workspace': pose_fresh and self._is_pose_in_workspace(self._measured_pos),
             'estop_latched': self._estop_latched,
+            'stop_epoch': self._stop_epoch,
+            'boot_id': self._boot_id,
             'seq_persist_error': self._seq_persist_error,
             'reject': self._reject,
             'trajectory_state': self._traj_state.to_dict(),

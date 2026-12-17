@@ -79,7 +79,7 @@ export function detectLiveFollowTarget(
   activeModel: string,
   liveModel: string,
   controlJointNames: string[],
-  options: { isOwner: boolean; now?: number },
+  options: { isOwner: boolean; now?: number; playbackActive?: boolean },
 ): LiveFollowTargetStatus {
   const now = options.now ?? Date.now();
   if (!activeModel || liveModel !== activeModel) {
@@ -138,6 +138,10 @@ export function detectLiveFollowTarget(
       readyJoints,
       boundsByJoint,
     };
+  }
+
+  if (options.playbackActive) {
+    return emptyTargetStatus('动作轨迹正在播放中，请先停止播放再开启实时跟随');
   }
 
   const sessionErr = controlSessionError(state, activeModel, now);
@@ -671,5 +675,77 @@ export class LiveFollowController {
       shouldReleaseHold: false,
       disarmReason: '',
     };
+  }
+}
+
+export const UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES = new Set(['preflight', 'converting']);
+
+export interface PlaybackPhaseLike {
+  phase: string;
+  rawPhase: string;
+}
+
+export interface DeferredReleaseAction {
+  releaseBody: boolean;
+  releaseNeck: boolean;
+}
+
+/**
+ * Coordinates releasing body hold / stopping neck when live-follow disarms alongside
+ * playback takeover. While playback is still in unconfirmed phases (`preflight` or
+ * `converting`), suppresses retroactive stops so takeover is not disturbed, while
+ * retaining release responsibility so any preflight/conversion failure compensates.
+ */
+export class PlaybackTakeoverReleaseTracker {
+  private deferredBody = false;
+  private deferredNeck = false;
+
+  get hasDeferred(): boolean {
+    return this.deferredBody || this.deferredNeck;
+  }
+
+  onDisarm(
+    shouldReleaseHold: boolean,
+    hasBody: boolean,
+    hasNeck: boolean,
+    pb: PlaybackPhaseLike,
+  ): DeferredReleaseAction {
+    if (pb.phase === 'running') {
+      if (shouldReleaseHold && UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES.has(pb.rawPhase)) {
+        this.deferredBody = this.deferredBody || hasBody;
+        this.deferredNeck = this.deferredNeck || hasNeck;
+      } else if (!UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES.has(pb.rawPhase)) {
+        this.deferredBody = false;
+        this.deferredNeck = false;
+      }
+      return { releaseBody: false, releaseNeck: false };
+    }
+    this.deferredBody = false;
+    this.deferredNeck = false;
+    if (!shouldReleaseHold) {
+      return { releaseBody: false, releaseNeck: false };
+    }
+    return { releaseBody: hasBody, releaseNeck: hasNeck };
+  }
+
+  onPlaybackTransition(pb: PlaybackPhaseLike): DeferredReleaseAction {
+    if (pb.phase === 'running') {
+      if (!UNCONFIRMED_PLAYBACK_TAKEOVER_PHASES.has(pb.rawPhase)) {
+        this.deferredBody = false;
+        this.deferredNeck = false;
+      }
+      return { releaseBody: false, releaseNeck: false };
+    }
+    const action = { releaseBody: this.deferredBody, releaseNeck: this.deferredNeck };
+    this.deferredBody = false;
+    this.deferredNeck = false;
+    return action;
+  }
+
+  takeDeferred(): DeferredReleaseAction {
+    const action = { releaseBody: this.deferredBody, releaseNeck: this.deferredNeck };
+    this.deferredBody = false;
+    this.deferredNeck = false;
+    return action;
   }
 }

@@ -106,6 +106,8 @@ function resolveFrameId(payload: {
 export class BffClient {
   clientId: string;
   private token: string | null = null;
+  private neckStopEpoch = 0;
+  private neckBootId = "";
   private ws: WebSocket | null = null;
   private manualClose = false;
   private backoffMs = 1000;
@@ -845,6 +847,18 @@ export class BffClient {
     if (toRemove.length) this.sendRaw({ op: "unsubscribe", channels: toRemove });
   }
 
+  sendNeckStop(): boolean {
+    if (this.isConnected()) {
+      this.sendRaw({
+        op: "neck:stop",
+        token: this.token,
+      });
+      return true;
+    }
+    void this.publishNeckStop().catch(() => {});
+    return true;
+  }
+
   sendJointTarget(
     op: "control:joint_target" | "sim:joint_target" | "neck:joint_target",
     payload: {
@@ -857,25 +871,26 @@ export class BffClient {
     },
   ): boolean {
     if (this.isConnected()) {
-      this.sendRaw({
+      const msg: Record<string, unknown> = {
         op,
         token: this.token,
         names: payload.names,
         positions: payload.positions,
         velocities: payload.velocities || [],
         efforts: payload.efforts || [],
-        stamp_ns: payload.stamp_ns ?? null,
+        stamp_ns: op === "neck:joint_target" ? null : (payload.stamp_ns ?? null),
         frame_id: payload.frame_id || "",
-      });
+      };
+      if (op === "neck:joint_target") {
+        msg.neck_epoch = this.neckStopEpoch;
+        if (this.neckBootId) msg.neck_boot_id = this.neckBootId;
+      }
+      this.sendRaw(msg);
       return true;
     }
     if (op === "neck:joint_target") {
-      void this.publishNeckJointTarget({
-        names: payload.names,
-        positions: payload.positions,
-        frame_id: payload.frame_id || "",
-      }).catch(() => {});
-      return true;
+      // Never fall back to unstamped out-of-order HTTP POST for neck targets when WS is disconnected.
+      return false;
     }
     const topic = op === "sim:joint_target"
       ? "/robot_sim/joint_position_target"
@@ -920,8 +935,24 @@ export class BffClient {
         if (typeof msg.client_id === "string" && msg.client_id) {
           this.clientId = msg.client_id;
         }
+        const helloBoot = typeof msg.neck_boot_id === "string" ? msg.neck_boot_id : "";
+        if (helloBoot) this.neckBootId = helloBoot;
+        if (typeof msg.neck_stop_epoch === "number" && Number.isInteger(msg.neck_stop_epoch) && msg.neck_stop_epoch >= 0) {
+          this.neckStopEpoch = msg.neck_stop_epoch;
+        }
         if (msg.lease) this.callbacks.onLease?.(msg.lease as LeaseState);
         this.callbacks.onConnect?.(msg);
+      } else if (msg.op === "neck:stop_epoch") {
+        const nextBoot = typeof msg.neck_boot_id === "string" ? msg.neck_boot_id : "";
+        const nextEp = (typeof msg.neck_stop_epoch === "number" && Number.isInteger(msg.neck_stop_epoch) && msg.neck_stop_epoch >= 0)
+          ? msg.neck_stop_epoch
+          : null;
+        if (nextBoot && nextBoot !== this.neckBootId) {
+          this.neckBootId = nextBoot;
+          if (nextEp !== null) this.neckStopEpoch = nextEp;
+        } else if (nextEp !== null) {
+          this.neckStopEpoch = Math.max(this.neckStopEpoch, nextEp);
+        }
       } else if (msg.op === "lease:state" && msg.lease) {
         this.callbacks.onLease?.(msg.lease as LeaseState);
       } else if (msg.op === "subscribed" && Array.isArray(msg.channels)) {
@@ -948,6 +979,18 @@ export class BffClient {
           message: String(msg.detail || msg.error || "WebSocket 错误"),
         });
       } else if (typeof msg.channel === "string") {
+        if (msg.channel === "telemetry:neck_status" && msg.data) {
+          const nextBoot = typeof msg.data.boot_id === "string" ? msg.data.boot_id : "";
+          const nextEp = (typeof msg.data.stop_epoch === "number" && Number.isInteger(msg.data.stop_epoch) && msg.data.stop_epoch >= 0)
+            ? msg.data.stop_epoch
+            : null;
+          if (nextBoot && nextBoot !== this.neckBootId) {
+            this.neckBootId = nextBoot;
+            if (nextEp !== null) this.neckStopEpoch = nextEp;
+          } else if (nextEp !== null) {
+            this.neckStopEpoch = Math.max(this.neckStopEpoch, nextEp);
+          }
+        }
         this.callbacks.onTelemetry?.(msg.channel, msg.data, msg);
       }
     });

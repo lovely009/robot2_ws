@@ -15,9 +15,12 @@ void JointFollowController::publish_command_state_rt(int64_t stamp_ns, bool acti
   command_state_slot_.target_stamp_ns = target_stamp_;
   command_state_slot_.count = profiles_.size();
   command_state_slot_.active = active;
+  command_state_slot_.jerk_smoothing_s = jerk_smoothing_s_;
   for (std::size_t i = 0; i < profiles_.size(); ++i) {
-    command_state_slot_.position[i] = profiles_[i].position();
-    command_state_slot_.velocity[i] = profiles_[i].velocity();
+    // Export the exact internal trapezoid state that PositionProfile::target() plans from
+    // (alongside jerk_smoothing_s) so upstream guards certify the exact S-curve output.
+    command_state_slot_.position[i] = profiles_[i].raw_position();
+    command_state_slot_.velocity[i] = profiles_[i].raw_velocity();
   }
   command_state_seq_.store(seq + 2, std::memory_order_release);
 }
@@ -80,6 +83,21 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
             message->header.stamp.sec < 0 || message->header.stamp.nanosec >= 1000000000) return;
         TargetSample sample;
         sample.stamp_ns = rclcpp::Time(message->header.stamp).nanoseconds();
+        sample.max_age_ns = TargetSample::kDefaultMaxAgeNs;
+        const auto & fid = message->header.frame_id;
+        static constexpr const char kMaxAgePrefix[] = "max_age_ns:";
+        if (!fid.empty()) {
+          if (fid.rfind(kMaxAgePrefix, 0) != 0) return;
+          try {
+            const std::string num = fid.substr(sizeof(kMaxAgePrefix) - 1);
+            std::size_t consumed = 0;
+            const int64_t parsed = std::stoll(num, &consumed);
+            if (consumed != num.size() || parsed <= 0 || parsed > TargetSample::kDefaultMaxAgeNs) return;
+            sample.max_age_ns = parsed;
+          } catch (...) {
+            return;
+          }
+        }
         sample.count = joints_.size();
         for (std::size_t i = 0; i < joints_.size(); ++i) {
           if (!std::isfinite(message->position[i])) return;
@@ -89,9 +107,9 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
       });
     command_state_pub_ = rclcpp::create_publisher<sensor_msgs::msg::JointState>(
       get_node(), "~/command_state", rclcpp::SensorDataQoS());
-    // Publish real-time commanded (position, velocity) outside the RT update loop at 50 Hz
-    // so upstream collision guards observe exact profile state instead of blind time-window guessing.
-    command_state_timer_ = get_node()->create_wall_timer(std::chrono::milliseconds(20), [this]() {
+    // Publish real-time commanded (position, velocity) outside the RT update loop at 100 Hz
+    // so upstream collision guards observe exact profile state even under 40 Hz continuous follow.
+    command_state_timer_ = get_node()->create_wall_timer(std::chrono::milliseconds(10), [this]() {
       CommandStateSample snap;
       if (!read_command_state_nonrt(snap) || !snap.active || snap.count != joints_.size() ||
           snap.stamp_ns <= 0) {
@@ -103,6 +121,7 @@ Callback JointFollowController::on_configure(const rclcpp_lifecycle::State &) {
       msg.name = joints_;
       msg.position.assign(snap.position.begin(), snap.position.begin() + snap.count);
       msg.velocity.assign(snap.velocity.begin(), snap.velocity.begin() + snap.count);
+      msg.effort.assign(snap.count, snap.jerk_smoothing_s);
       command_state_pub_->publish(msg);
     });
     diagnostics_pub_ = rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
@@ -193,7 +212,8 @@ Return JointFollowController::update(const rclcpp::Time &time, const rclcpp::Dur
   if (sample && sample->count == joints_.size()) {
     const auto stamp = sample->stamp_ns;
     const auto age = time.nanoseconds() - stamp;
-    if (stamp >= activation_stamp_ && stamp > target_stamp_ && age >= -50000000 && age <= 500000000) {
+    if (stamp >= activation_stamp_ && stamp > target_stamp_ &&
+        age >= -50000000 && age <= sample->max_age_ns) {
       for (std::size_t i = 0; i < joints_.size(); ++i) profiles_[i].target(sample->position[i]);
       target_stamp_ = stamp;
     }

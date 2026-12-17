@@ -77,12 +77,12 @@ class LiveStream:
         self.owner = self.stop = None
         self.shutdown = threading.Event()
 
-    def acquire(self, viewer):
+    def acquire(self, viewer, *, preempt: bool = False):
         with self.access:
             if self.stop is not None:
-                if not viewer or viewer != self.owner:
+                if not preempt and (not viewer or viewer != self.owner):
                     return None
-                # Same tab restarted before TCP reported the previous abort.
+                # Same tab restarted or lease owner preempted an unauthenticated preview.
                 self.stop.set()
                 self.access.wait_for(lambda: self.stop is None or self.shutdown.is_set(), timeout=5)
             if self.stop is not None or self.shutdown.is_set():
@@ -90,8 +90,10 @@ class LiveStream:
             self.owner, self.stop = viewer, threading.Event()
             return self.stop
 
-    def release(self):
+    def release(self, expected_stop: threading.Event | None = None):
         with self.access:
+            if expected_stop is not None and self.stop is not expected_stop:
+                return
             self.owner = self.stop = None
             self.access.notify_all()
 

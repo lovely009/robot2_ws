@@ -95,6 +95,8 @@ public:
 
   double position() const { return position_; }
   double velocity() const { return velocity_; }
+  double raw_position() const { return raw_position_; }
+  double raw_velocity() const { return raw_velocity_; }
   double acceleration() const { return acceleration_out_; }
   double smoothing_time() const { return smoothing_time_; }
 

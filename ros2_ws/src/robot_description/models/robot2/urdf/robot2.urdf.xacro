@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- robot2 Gazebo / ros2_control 仿真封装（由 tools/sync_robot2_assets.py 自动生成）。
-     fixed_base=true 时挂载 world -> waist_roll 固定关节；fixed_base=false 时移除 world 供自由基座仿真。
+     fixed_base=true 时挂载 world -> Base_link 固定关节；fixed_base=false 时移除 world 供自由基座仿真。
      声明顺序严格对齐 urdf/robot2.urdf 全部 40 个可控关节。 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="robot2">
   <xacro:arg name="controllers_file"
@@ -10,10 +10,10 @@
 
   <xacro:if value="$(arg fixed_base)">
     <link name="world" />
-    <joint name="world_to_waist_roll" type="fixed">
+    <joint name="world_to_Base_link" type="fixed">
       <parent link="world" />
-      <child link="waist_roll" />
-      <origin xyz="0.0858307572718 1.59823150819e-13 1.11029848506" rpy="1.5707963268 1.4768572365e-08 1.57079632878" />
+      <child link="Base_link" />
+      <origin xyz="-5.10480547e-13 -5.03709838e-13 1.00605462" rpy="-1.01868973e-11 4.89963625e-12 -4.41629373e-12" />
     </joint>
   </xacro:if>
 
@@ -98,17 +98,17 @@
     </collision>
   </link>
   <joint name="waist_yaw" type="revolute">
-    <origin xyz="0 0 0" rpy="-3.14159265359 0.33597588101 -1.57079632679" />
-    <parent link="waist_yaw" />
-    <child link="waist_yaw_axis_frame" />
-    <axis xyz="-0.329690645264 -1.61437530011e-12 -0.944089020392" />
+    <origin xyz="0 0 0" rpy="2.80561677 1.82120985e-12 -1.57079633" />
+    <parent link="waist_yaw_axis_frame" />
+    <child link="waist_yaw" />
+    <axis xyz="-1.80962268e-12 -3.11917159e-13 -1" />
     <limit lower="-0.78539816339744828" upper="0.78539816339744828" effort="45" velocity="3.1416" />
     <dynamics damping="1.42" friction="1.84" />
   </joint>
   <joint name="waist_yaw_axis_to_link" type="fixed">
-    <parent link="waist_yaw_axis_frame" />
-    <child link="Base_link" />
-    <origin xyz="-0.0531913841855 -0 -0.0107790498909" rpy="0 0 0" />
+    <parent link="Base_link" />
+    <child link="waist_yaw_axis_frame" />
+    <origin xyz="0.0531913842 0 0.0107790499" rpy="0 0 0" />
   </joint>
   <link name="waist_pitch">
     <inertial>
@@ -133,17 +133,17 @@
     </collision>
   </link>
   <joint name="waist_pitch" type="revolute">
-    <origin xyz="0 0 0" rpy="2.80561677258 1.57079632679 0" />
-    <parent link="waist_pitch" />
-    <child link="waist_pitch_axis_frame" />
-    <axis xyz="1 -3.30291349826e-15 1.26114396704e-15" />
+    <origin xyz="0 0 0" rpy="-1.57079633 1.23482045 1.57079633" />
+    <parent link="waist_pitch_axis_frame" />
+    <child link="waist_pitch" />
+    <axis xyz="-4.89441285e-12 0 1" />
     <limit lower="-0.10471975511965978" upper="0.78539816339744828" effort="52.69" velocity="3.1416" />
     <dynamics damping="1.42" friction="1.84" />
   </joint>
   <joint name="waist_pitch_axis_to_link" type="fixed">
-    <parent link="waist_pitch_axis_frame" />
-    <child link="waist_yaw" />
-    <origin xyz="-0 -0 0.0989999975892" rpy="0 0 0" />
+    <parent link="waist_yaw" />
+    <child link="waist_pitch_axis_frame" />
+    <origin xyz="0 0 -0.0989999976" rpy="0 0 0" />
   </joint>
   <link name="waist_roll">
     <inertial>
@@ -168,10 +168,10 @@
     </collision>
   </link>
   <joint name="waist_roll" type="revolute">
-    <origin xyz="-0 -0 -0" rpy="1.57079632481 -3.10862446895e-15 1.57079634156" />
-    <parent link="waist_roll" />
-    <child link="waist_pitch" />
-    <axis xyz="-3.21964677141e-15 -1 -1.98335003976e-09" />
+    <origin xyz="0 0 0" rpy="-1.57079633 -1.57079633 0" />
+    <parent link="waist_pitch" />
+    <child link="waist_roll" />
+    <axis xyz="-1.54642965e-12 0 1" />
     <limit lower="-0.27925268031909273" upper="0.27925268031909273" effort="66.7" velocity="2.9975" />
     <dynamics damping="1.42" friction="1.84" />
   </joint>
@@ -417,9 +417,9 @@
   </joint>
   <link name="left_wrist_roll">
     <inertial>
-      <origin xyz="-0.00383450394456578 -0.00747134383070349 1.24780352915299E-05" rpy="0 0 0" />
-      <mass value="0.02169805796" />
-      <inertia ixx="3.246105062e-06" ixy="1.387374e-08" ixz="-1.03139059e-09" iyy="2.486844658e-06" iyz="-2.365632778e-09" izz="1.392091092e-06" />
+      <origin xyz="-0.017101 -0.051960 0.003916" rpy="0 0 0" />
+      <mass value="0.173084" />
+      <inertia ixx="0.000223883" ixy="-0.000062058" ixz="0.000016903" iyy="0.000124103" iyz="0.000011657" izz="0.000182651" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -687,9 +687,9 @@
   </joint>
   <link name="right_wrist_roll">
     <inertial>
-      <origin xyz="0.00816398514090957 0.00196817209293812 -1.24750049694117E-05" rpy="0 0 0" />
-      <mass value="0.02169805796" />
-      <inertia ixx="2.535258382e-06" ixy="1.860290597e-07" ixz="-2.542336772e-09" iyy="3.197692507e-06" iyz="-4.453016483e-10" izz="1.392091132e-06" />
+      <origin xyz="0.054524 0.004390 0.003911" rpy="0 0 0" />
+      <mass value="0.173084" />
+      <inertia ixx="0.000101234" ixy="-0.000032353" ixz="-0.000015310" iyy="0.000246735" iyz="-0.000013685" izz="0.000182641" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -966,9 +966,9 @@
   </joint>
   <link name="left_ankle_roll">
     <inertial>
-      <origin xyz="0.00143648963082608 -0.0171888777786136 0.0268403380139295" rpy="0 0 0" />
-      <mass value="0.0420524793" />
-      <inertia ixx="7.441021697e-05" ixy="-2.160905191e-07" ixz="-6.268093409e-07" iyy="7.900715608e-05" iyz="-1.980807194e-08" izz="5.635748516e-06" />
+      <origin xyz="0.010359 -0.013260 0.041803" rpy="0 0 0" />
+      <mass value="0.405363" />
+      <inertia ixx="0.001175756" ixy="0.000005049" ixz="-0.000014932" iyy="0.001275716" iyz="0.000048190" izz="0.000202350" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1176,9 +1176,9 @@
   </joint>
   <link name="right_ankle_roll">
     <inertial>
-      <origin xyz="0.000439511369447171 -0.0172431973140872 -0.0608403350165461" rpy="0 0 0" />
-      <mass value="0.04205247676" />
-      <inertia ixx="7.441779534e-05" ixy="-2.854920962e-07" ixz="-6.252504039e-07" iyy="7.899956429e-05" iyz="-4.840926269e-08" izz="5.635748417e-06" />
+      <origin xyz="0.010552 -0.013107 -0.075803" rpy="0 0 0" />
+      <mass value="0.405336" />
+      <inertia ixx="0.001175611" ixy="0.000003572" ixz="0.000015608" iyy="0.001275804" iyz="-0.000047966" izz="0.000202332" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1328,13 +1328,13 @@
   </joint>
   <link name="left_foot_sole" />
   <joint name="left_foot_sole_joint" type="fixed">
-    <origin xyz="0.001389 -0.020527 0.037662" rpy="-0.905866 -1.51071 -0.654803" />
+    <origin xyz="0.010156 -0.030915 0.047841" rpy="-0.905866 -1.51071 -0.654803" />
     <parent link="left_ankle_roll" />
     <child link="left_foot_sole" />
   </joint>
   <link name="right_foot_sole" />
   <joint name="right_foot_sole_joint" type="fixed">
-    <origin xyz="0.001238 -0.018289 -0.071877" rpy="-1.5708 1.5708 0" />
+    <origin xyz="0.012861 -0.028461 -0.083806" rpy="-1.5708 1.5708 0" />
     <parent link="right_ankle_roll" />
     <child link="right_foot_sole" />
   </joint>
@@ -1352,13 +1352,13 @@
   </joint>
   <link name="left_hand_tcp" />
   <joint name="left_hand_tcp_joint" type="fixed">
-    <origin xyz="-8.84077e-10 -0.06 -1.29573e-10" rpy="-1.55117 1.5708 0.0196291" />
+    <origin xyz="-0.0234 -0.0723 0.0027" rpy="-1.5708 1.5708 0" />
     <parent link="left_wrist_roll" />
     <child link="left_hand_tcp" />
   </joint>
   <link name="right_hand_tcp" />
   <joint name="right_hand_tcp_joint" type="fixed">
-    <origin xyz="0.0583142 -0.0141227 2.47952e-13" rpy="-2.90398 1.5708 0" />
+    <origin xyz="0.0757765 0.00572464 0.0027" rpy="-2.90398 1.5708 0" />
     <parent link="right_wrist_roll" />
     <child link="right_hand_tcp" />
   </joint>

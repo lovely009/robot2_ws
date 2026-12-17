@@ -1932,3 +1932,799 @@ def test_workbench_transient_stale_cert_rejects_without_dropping_control(tmp_pat
     assert len(failed) == 1 and '订阅不可达' in failed[0]
 
 
+def test_follow_guard_18dof_40hz_rt_anchored_and_1frame_lag_no_false_lockup():
+    """18-DOF dual-arm 40 Hz realtime follow with fresh RT command_state (lag=0 and lag=1)
+    must stay in 1D timeline verification with zero false clamps and fast execution."""
+    import time
+    from motor_hardware_interface.trajectory_planner import WorkbenchModel
+    from robot_transmission import Axis
+    from builtin_interfaces.msg import Time as RosTime
+    from sensor_msgs.msg import JointState
+
+    models_dir = Path(__file__).resolve().parents[2] / 'robot_description/models/robot2'
+    cfg = models_dir / 'config/motor_driver.yaml'
+    urdf = models_dir / 'urdf/robot2.urdf'
+    if not cfg.is_file() or not urdf.is_file():
+        pytest.skip('robot2 assets not present')
+
+    wm0 = WorkbenchModel(str(cfg), str(urdf))
+    arm18 = [
+        j for j in wm0.joint_names
+        if j.startswith((
+            'left_scapula', 'left_shoulder', 'left_elbow', 'left_forearm', 'left_wrist',
+            'right_scapula', 'right_shoulder', 'right_elbow', 'right_forearm', 'right_wrist',
+        ))
+    ]
+    assert len(arm18) == 18
+
+    for lag in (0, 1):
+        wm = WorkbenchModel(str(cfg), str(urdf))
+        pose40 = {n: 0.0 for n in list(wm.joint_names) + ['neck_yaw', 'neck_pitch', 'neck_roll']}
+        now_ns = 1_750_000_000_000_000_000
+
+        def _meas(pdict, ts_ns):
+            m = JointState(
+                name=list(wm.joint_names),
+                position=[pdict[n] for n in wm.joint_names],
+                velocity=[0.0] * len(wm.joint_names),
+                effort=[0.0] * len(wm.joint_names),
+            )
+            m.header.stamp = RosTime(sec=ts_ns // 10**9, nanosec=ts_ns % 10**9)
+            return wm.feedback(m, ts_ns, external_positions={'neck_yaw': 0.0, 'neck_pitch': 0.0, 'neck_roll': 0.0})
+
+        hold = JointState(name=list(wm.joint_names), position=[0.0] * len(wm.joint_names))
+        hold.header.stamp = RosTime(sec=now_ns // 10**9, nanosec=now_ns % 10**9)
+        out0 = wm.joint_target(hold, _meas(pose40, now_ns), now_ns, commanded=set(), reset_guard=True, dry_run=False)
+        history = [{n: v for n, v in zip(out0.name, out0.position)}]
+        cur = dict(pose40)
+        dts_ms = []
+
+        for idx in range(1, 21):
+            now_ns += 25_000_000  # 40 Hz
+            frac = idx / 20.0
+            # Outward dual-arm motion (away from torso) across all 18 arm DOFs
+            goal_map = {
+                'left_shoulder_pitch': -0.35 * frac,
+                'left_shoulder_roll': 0.25 * frac,
+                'left_shoulder_yaw': 0.15 * frac,
+                'left_elbow_pitch': -0.30 * frac,
+                'left_forearm_yaw': 0.15 * frac,
+                'left_wrist_pitch': 0.10 * frac,
+                'left_wrist_roll': 0.10 * frac,
+                'right_shoulder_pitch': -0.35 * frac,
+                'right_shoulder_roll': -0.25 * frac,
+                'right_shoulder_yaw': -0.15 * frac,
+                'right_elbow_pitch': -0.30 * frac,
+                'right_forearm_yaw': -0.15 * frac,
+                'right_wrist_pitch': 0.10 * frac,
+                'right_wrist_roll': -0.10 * frac,
+            }
+            pos = [goal_map.get(j, 0.0) for j in arm18]
+            msg = JointState(name=arm18, position=pos)
+            msg.header.stamp = RosTime(sec=now_ns // 10**9, nanosec=now_ns % 10**9)
+            applied_idx = max(0, len(history) - 1 - lag)
+            unconf = history[applied_idx + 1:]
+            ctrl_state = {
+                'position': dict(cur),
+                'velocity': {n: 0.0 for n in wm.joint_names},
+                'stamp_s': (now_ns - 10_000_000) * 1e-9,
+                'target_stamp_ns': now_ns - (lag + 1) * 25_000_000,
+                'synced': len(unconf) == 0,
+                'applied_target': history[applied_idx],
+                'unconfirmed_targets': unconf,
+            }
+            t0 = time.perf_counter()
+            out = wm.joint_target(
+                msg, _meas(cur, now_ns), now_ns,
+                {n: Axis(v) for n, v in history[-1].items()},
+                commanded=set(arm18), reset_guard=False, dry_run=False,
+                controller_state=ctrl_state,
+            )
+            dts_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert wm.last_clamp_notice == '', f'lag={lag} f{idx}: unexpected clamp {wm.last_clamp_notice}'
+            om = dict(zip(out.name, out.position))
+            history.append(om)
+            for j in arm18:
+                cur[j] = cur[j] + 0.5 * (om[j] - cur[j])
+
+        assert abs(cur['right_shoulder_pitch'] - (-0.35)) < 0.03
+        assert abs(cur['left_shoulder_pitch'] - (-0.35)) < 0.03
+        if lag == 0:
+            assert (sum(dts_ms) / len(dts_ms)) < 35.0
+
+
+def test_rt_envelope_encloses_velocity_different_unconfirmed_switch_and_scurve_smoothing():
+    """Verify P0-1/P0-2/P1-2/P1-3 fixes:
+    1) _reachable_pv_on_interval + 2-corner rollout strictly encloses DeepSeek's velocity-different reversal counterexample.
+    2) jerk_smoothing_s boxcar bound encloses C++ S-curve smoothing error amax*Ts^2/24.
+    3) _CollisionView.lever_cache lives on the view instance (no id() reuse hazard).
+    """
+    vmax = 2.6787
+    p0, v0 = 0.05380, 0.91136
+    base_tgt, unconf_u, cand = 0.48828, -0.49399, -0.48139
+    t_sw = 0.005
+    t_tot = 0.13693
+
+    # True RT trajectory: execute base_tgt for 5ms, switch to unconf_u until t_tot, then switch to cand.
+    r_b, a_b, _ = SelfCollisionPusher._position_profile_plan(p0, v0, base_tgt, vmax)
+    p5, v5 = SelfCollisionPusher._position_profile_eval_pv(p0, v0, base_tgt, r_b, a_b, t_sw)
+    r_u, a_u, _ = SelfCollisionPusher._position_profile_plan(p5, v5, unconf_u, vmax)
+    p_true, v_true = SelfCollisionPusher._position_profile_eval_pv(p5, v5, unconf_u, r_u, a_u, t_tot - t_sw)
+    r_tr_c, a_tr_c, d_tr = SelfCollisionPusher._position_profile_plan(p_true, v_true, cand, vmax)
+
+    t_lo, t_hi = min(base_tgt, unconf_u), max(base_tgt, unconf_u)
+    rem_lo, acc_lo, _ = SelfCollisionPusher._position_profile_plan(p0, v0, t_lo, vmax)
+    rem_hi, acc_hi, _ = SelfCollisionPusher._position_profile_plan(p0, v0, t_hi, vmax)
+    p_lo, p_hi, v_lo, v_hi = FollowCollisionGuard._reachable_pv_on_interval(
+        p0, v0, t_lo, t_hi, vmax, t_tot, t_tot, rem_lo, acc_lo, rem_hi, acc_hi,
+    )
+    assert p_lo - 1e-9 <= p_true <= p_hi + 1e-9
+    assert v_lo - 1e-9 <= v_true <= v_hi + 1e-9
+
+    # 2-corner rollout bracket Q(p_lo, v_lo -> cand) .. Q(p_hi, v_hi -> cand) MUST enclose Q(p_true, v_true -> cand) for all t'.
+    r_lo, a_lo, d_lo = SelfCollisionPusher._position_profile_plan(p_lo, v_lo, cand, vmax)
+    r_hi, a_hi, d_hi = SelfCollisionPusher._position_profile_plan(p_hi, v_hi, cand, vmax)
+    for k in range(201):
+        tp = max(d_lo, d_hi, d_tr) * k / 200.0
+        qt = SelfCollisionPusher._position_profile_eval(p_true, v_true, cand, r_tr_c, a_tr_c, tp)
+        qlo = SelfCollisionPusher._position_profile_eval(p_lo, v_lo, cand, r_lo, a_lo, tp)
+        qhi = SelfCollisionPusher._position_profile_eval(p_hi, v_hi, cand, r_hi, a_hi, tp)
+        assert qlo - 1e-9 <= qt <= qhi + 1e-9
+
+    # Exact boxcar S-curve remainder: |q_smooth(t) - q_raw(max(0, t - Ts/2))| <= amax * Ts^2 / 24
+    vmax2 = 2.5621
+    amax2 = 2.0 * vmax2
+    ts = 0.05
+    p0_2, tgt_2 = -0.78466, 1.93970
+    r2, a2, d2 = SelfCollisionPusher._position_profile_plan(p0_2, 0.0, tgt_2, vmax2)
+    bound2 = amax2 * ts * ts / 24.0
+    for k in range(101):
+        t = (d2 + ts) * k / 100.0
+        us = np.linspace(t - ts, t, 101)
+        qs = [
+            p0_2 if u <= 0.0 else SelfCollisionPusher._position_profile_eval(p0_2, 0.0, tgt_2, r2, a2, float(u))
+            for u in us
+        ]
+        q_sm = float(np.trapz(qs, us) / ts)
+        t_mid = max(0.0, t - 0.5 * ts)
+        q_ref = p0_2 if t_mid <= 0.0 else SelfCollisionPusher._position_profile_eval(p0_2, 0.0, tgt_2, r2, a2, t_mid)
+        assert abs(q_sm - q_ref) <= bound2 + 1e-5
+
+
+def test_follow_guard_external_moving_neck_does_not_fail_rt_anchor():
+    """External subsystem joints (neck_*) moving via /joint_states are absent from follow_controller
+    command_state; moving neck must stay in collision view without triggering partial-RT fail-closed."""
+    driver_yaml, urdf, srdf = _robot2_paths()
+    if not urdf.is_file() or not srdf.is_file():
+        pytest.skip('robot2 assets not available')
+    col_urdf, col_srdf = resolve_collision_assets(urdf)
+    pusher = SelfCollisionPusher(urdf, col_urdf, col_srdf)
+    model = WorkbenchModel(str(driver_yaml), str(urdf))
+    body_joints = list(model.joint_names)
+    limits = {n: (model.limits[n][0], model.limits[n][1]) for n in body_joints}
+    vlims = {n: model.follow_velocity_limits.get(n, float(model.limits[n][2])) for n in body_joints}
+    assert 'neck_pitch' in pusher.joint_to_q and 'neck_pitch' not in limits
+
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010)
+    base_body = {n: 0.0 for n in body_joints}
+    base_body['left_shoulder_roll'] = 0.25
+    base_body['right_shoulder_roll'] = -0.25
+    ext_pose = {'neck_yaw': 0.0, 'neck_pitch': 0.40, 'neck_roll': 0.0}
+
+    # Frame 1: establish _last_safe with initial neck pose
+    meas1 = {**base_body, **ext_pose}
+    req1 = dict(meas1)
+    req1['left_shoulder_roll'] = 0.28
+    cs1 = {
+        'position': dict(base_body),
+        'velocity': {n: 0.0 for n in body_joints},
+        'stamp_s': 10.0,
+        'target_stamp_ns': 0,
+        'synced': True,
+        'applied_target': dict(base_body),
+        'unconfirmed_targets': [],
+        'jerk_smoothing_s': 0.05,
+    }
+    safe1, mod1, held1 = guard.guard(
+        req1, ['left_shoulder_roll'], limits,
+        measured_pose=meas1, velocity_limits=vlims, now_s=10.01,
+        require_full_state=True, adaptive_subset=True, controller_state=cs1,
+    )
+    assert not mod1 and not held1
+
+    # Frame 2: independent neck_controller moves neck_pitch by 0.05 rad while arm streams forward
+    ext_pose2 = {'neck_yaw': 0.02, 'neck_pitch': 0.35, 'neck_roll': 0.0}
+    meas2 = {**base_body, **ext_pose2}
+    meas2['left_shoulder_roll'] = 0.26
+    req2 = dict(meas2)
+    req2['left_shoulder_roll'] = 0.31
+    cs2 = {
+        'position': {**base_body, 'left_shoulder_roll': 0.26},
+        'velocity': {**{n: 0.0 for n in body_joints}, 'left_shoulder_roll': 0.20},
+        'stamp_s': 10.025,
+        'target_stamp_ns': 1,
+        'synced': True,
+        'applied_target': {k: safe1[k] for k in body_joints},
+        'unconfirmed_targets': [],
+        'jerk_smoothing_s': 0.05,
+    }
+    safe2, mod2, held2 = guard.guard(
+        req2, ['left_shoulder_roll'], limits,
+        measured_pose=meas2, velocity_limits=vlims, now_s=10.035,
+        require_full_state=True, adaptive_subset=True, controller_state=cs2,
+    )
+    assert not mod2 and not held2
+    assert safe2['left_shoulder_roll'] == pytest.approx(0.31)
+
+
+def test_rt_envelope_overshoot_subinterval_and_late_switch_horizon(tmp_path: Path):
+    """Regression tests for P0-1(a) [0, tb] velocity-energy bound and New P1 multi-target horizon."""
+    # 1) P0-1(a): halving leaf [0.219140625, 0.22] after pre-ta overshoot with seq_order=-1
+    vmax = 3.0
+    p0, v0 = -0.05224088, 0.59953829
+    t_max, t_min = -0.05061629415953234, -0.06374179850729274
+    r_lo, a_lo, _ = SelfCollisionPusher._position_profile_plan(p0, v0, t_min, vmax)
+    r_hi, a_hi, _ = SelfCollisionPusher._position_profile_plan(p0, v0, t_max, vmax)
+    pl, ph, vl, vh = FollowCollisionGuard._reachable_pv_on_interval(
+        p0, v0, t_min, t_max, vmax, 0.219140625, 0.22, r_lo, a_lo, r_hi, a_hi, -1,
+    )
+    p1, v1 = SelfCollisionPusher._position_profile_eval_pv(p0, v0, t_max, r_hi, a_hi, 0.18784741)
+    r2, a2, _ = SelfCollisionPusher._position_profile_plan(p1, v1, t_min, vmax)
+    pt, vt = SelfCollisionPusher._position_profile_eval_pv(p1, v1, t_min, r2, a2, 0.21974743 - 0.18784741)
+    assert pl - 1e-9 <= pt <= ph + 1e-9
+    assert vl - 1e-9 <= vt <= vh + 1e-9
+
+    # 2) New P1: late switch inside cmd_age_s=0.22 when max_dur=0.1414 < cmd_age_s
+    # True state at t=0.206 (switch at 0.121 to 0.01) is (p=0.00682, v=0.11284).
+    # Verify _verify_rt_envelope_certified actually inspects past max_dur=0.1414 up to cmd_age_s=0.22!
+    urdf = tmp_path / 'two_sphere_horizon.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.015, l1_margin_m=0.010)
+    # Place j1 at -0.036 (d = 14mm < 15mm) ONLY reachable if late switch to -0.036 happens after max_dur
+    # Start at p0=-0.030 (d=20mm), base=-0.030, unconf=-0.036 (max_dur = sqrt(2*0.006/1.0)=0.1095s < 0.22s),
+    # cand=-0.020: envelope MUST catch the late switch to -0.036 reaching d=14mm < 15mm!
+    d_env = guard._verify_rt_envelope_certified(
+        0.22,
+        {'j1': -0.030, 'j2': 0.0},
+        {'j1': 0.0, 'j2': 0.0},
+        {'j1': -0.036, 'j2': 0.0},
+        {'j1': -0.030, 'j2': 0.0},
+        {'j1': -0.030, 'j2': 0.0},
+        {'j1': -0.020, 'j2': 0.0},
+        {'j1': 1.0, 'j2': 1.0},
+        0.015,
+        True,
+        view=pusher._full_view,
+        required_rt_joints=frozenset({'j1'}),
+        target_order={'j1': -1, 'j2': 0},
+    )
+    assert d_env < 0.015
+
+
+def test_follow_guard_snapshot_restore_and_smoothing_parity(tmp_path: Path):
+    """Guard snapshot/restore rolls back rejected publishes cleanly, and jerk smoothing applies to certified profiles."""
+    urdf = tmp_path / 'two_sphere_snap.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020)
+    limits = {'j1': (-0.5, 0.5), 'j2': (-0.5, 0.5)}
+    vlims = {'j1': 2.0, 'j2': 2.0}
+
+    p0 = {'j1': 0.02, 'j2': 0.0}
+    safe1, mod1, held1 = guard.guard(
+        {'j1': 0.05, 'j2': 0.0}, ['j1'], limits,
+        measured_pose=p0, velocity_limits=vlims, now_s=1.0,
+    )
+    assert not mod1 and not held1
+    assert safe1['j1'] == pytest.approx(0.05)
+
+    snap = guard.snapshot()
+    safe2, mod2, held2 = guard.guard(
+        {'j1': 0.12, 'j2': 0.0}, ['j1'], limits,
+        measured_pose={'j1': 0.05, 'j2': 0.0}, velocity_limits=vlims, now_s=1.025,
+    )
+    assert not mod2 and not held2
+    assert guard._last_safe is not None and guard._last_safe['j1'] == pytest.approx(0.12)
+
+    guard.restore(snap)
+    assert guard._last_safe is not None and guard._last_safe['j1'] == pytest.approx(0.05)
+
+    # Smoothing remainder amax * Ts^2 / 24 strictly lowers the certified lower bound when jerk_smoothing_s > 0.
+    lb_raw = pusher.min_profile_distance_certified(
+        {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0}, {'j1': 0.05, 'j2': 0.0},
+        vlims, threshold_m=0.020, jerk_smoothing_s=0.0,
+    )
+    lb_smooth = pusher.min_profile_distance_certified(
+        {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0}, {'j1': 0.05, 'j2': 0.0},
+        vlims, threshold_m=0.020, jerk_smoothing_s=0.10,
+    )
+    assert lb_smooth < lb_raw - 1e-3
+
+
+def test_vectorized_profile_and_active_pair_pruning_match_exact_eval(tmp_path: Path):
+    """Vectorized PositionProfile batch eval and active-pair pruning must match scalar/full evaluation exactly."""
+    urdf = tmp_path / 'two_sphere_vec.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+
+    # 1) Vectorized batch evaluator matches scalar _position_profile_eval across all 3 segments + settled tail.
+    cases = [
+        (0.0, 0.0, 0.4, 2.0),
+        (0.2, 1.5, -0.3, 1.8),
+        (-0.1, -0.8, -0.05, 1.2),
+        (0.05, 0.0, 0.05, 2.0),
+    ]
+    plans = [SelfCollisionPusher._position_profile_plan(*c) for c in cases]
+    p0 = np.array([c[0] for c in cases], dtype=np.float64)
+    v0 = np.array([c[1] for c in cases], dtype=np.float64)
+    tgt = np.array([c[2] for c in cases], dtype=np.float64)
+    r0 = np.array([pl[0][0] for pl in plans], dtype=np.float64)
+    r1 = np.array([pl[0][1] for pl in plans], dtype=np.float64)
+    r2 = np.array([pl[0][2] for pl in plans], dtype=np.float64)
+    a0 = np.array([pl[1][0] for pl in plans], dtype=np.float64)
+    a2 = np.array([pl[1][2] for pl in plans], dtype=np.float64)
+    tot = r0 + r1 + r2
+    for t in (0.0, 0.01, 0.05, 0.15, 0.35, 1.0, 5.0):
+        vec = SelfCollisionPusher._position_profile_eval_batch(p0, v0, tgt, r0, r1, r2, a0, a2, tot, t)
+        for i, (cp0, cv0, ctgt, _vmax) in enumerate(cases):
+            rem_i, acc_i, _dur_i = plans[i]
+            scalar = SelfCollisionPusher._position_profile_eval(cp0, cv0, ctgt, rem_i, acc_i, t)
+            assert vec[i] == pytest.approx(scalar, abs=1e-12)
+
+    # 2) Pair-subset FCL evaluation matches full _pair_distances_for_q on robot2 if assets exist.
+    driver, urdf_r2, srdf_r2 = _robot2_paths()
+    if driver.is_file() and urdf_r2.is_file() and srdf_r2.is_file():
+        wm_r2 = WorkbenchModel(str(driver), str(urdf_r2))
+        p_r2 = wm_r2.collision_pusher
+        assert p_r2 is not None
+        q_test = p_r2._q_neutral.copy()
+        full_d = p_r2._pair_distances_for_q(q_test, view=p_r2._full_view)
+        sub_idx = np.array([0, 3, 7, 15, len(full_d) - 1], dtype=np.intp)
+        sub_d = p_r2._pair_distances_for_q(q_test, view=p_r2._full_view, pair_indices=sub_idx)
+        assert np.allclose(sub_d, full_d[sub_idx], atol=1e-6)
+
+
+def test_native_cpp_accelerator_matches_python_reference_exactly(tmp_path: Path):
+    """C++ libfollow_collision_native must load and match Python certification on safe, boundary & envelope cases."""
+    urdf = tmp_path / 'two_sphere_native.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    assert pusher.native_accelerated, 'libfollow_collision_native.so should be active in ROS build'
+
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020)
+    vlims = {'j1': 2.0, 'j2': 2.0}
+
+    # 1) Compare linear segment (with axis corners), certified profile pair, and RT envelope (safe + colliding)
+    for cand_j1 in (0.05, -0.025, -0.036):
+        pa = {'j1': 0.0, 'j2': 0.0}
+        pb = {'j1': cand_j1, 'j2': 0.02}
+        pusher._use_native = True
+        d_lin_cpp = pusher.min_linear_segment_distance(pa, pb, check_axis_corners=True, threshold_m=0.020)
+        lb_prof_cpp, ms_prof_cpp = pusher._min_profile_distance_certified_pair(
+            pa, {'j1': 0.3, 'j2': 0.0}, pb, vlims, threshold_m=0.020, jerk_smoothing_s=0.05,
+        )
+        lb_env_cpp = guard._verify_rt_envelope_certified(
+            0.12, pa, {'j1': 0.2, 'j2': 0.0}, {'j1': min(0.0, cand_j1), 'j2': 0.0},
+            {'j1': max(0.0, cand_j1), 'j2': 0.02}, pa, pb, vlims, 0.020, True,
+            view=pusher._full_view, required_rt_joints=frozenset({'j1'}),
+            target_order={'j1': -1 if cand_j1 < 0 else 1, 'j2': 1}, jerk_smoothing_s=0.05,
+        )
+
+        pusher._use_native = False
+        d_lin_py = pusher.min_linear_segment_distance(pa, pb, check_axis_corners=True, threshold_m=0.020)
+        lb_prof_py, ms_prof_py = pusher._min_profile_distance_certified_pair(
+            pa, {'j1': 0.3, 'j2': 0.0}, pb, vlims, threshold_m=0.020, jerk_smoothing_s=0.05,
+        )
+        lb_env_py = guard._verify_rt_envelope_certified(
+            0.12, pa, {'j1': 0.2, 'j2': 0.0}, {'j1': min(0.0, cand_j1), 'j2': 0.0},
+            {'j1': max(0.0, cand_j1), 'j2': 0.02}, pa, pb, vlims, 0.020, True,
+            view=pusher._full_view, required_rt_joints=frozenset({'j1'}),
+            target_order={'j1': -1 if cand_j1 < 0 else 1, 'j2': 1}, jerk_smoothing_s=0.05,
+        )
+        pusher._use_native = True
+
+        assert (d_lin_cpp >= 0.020) == (d_lin_py >= 0.020)
+        assert d_lin_cpp == pytest.approx(d_lin_py, abs=1e-5)
+        assert (lb_prof_cpp >= 0.020) == (lb_prof_py >= 0.020)
+        assert lb_prof_cpp == pytest.approx(lb_prof_py, abs=1e-5)
+        assert ms_prof_cpp == pytest.approx(ms_prof_py, abs=1e-5)
+        assert (lb_env_cpp >= 0.020) == (lb_env_py >= 0.020)
+        assert lb_env_cpp == pytest.approx(lb_env_py, abs=1e-5)
+
+
+def test_codex_review_soundness_and_defensive_regressions(tmp_path: Path):
+    """Regression suite locking every P0/P1/P2 counterexample from strict C++/safety review."""
+    from builtin_interfaces.msg import Time
+    from sensor_msgs.msg import JointState
+
+    urdf = tmp_path / 'two_sphere_codex.urdf'
+    urdf.write_text(TWO_SPHERE_URDF, encoding='utf-8')
+    pusher = SelfCollisionPusher(urdf, urdf)
+    assert pusher.native_accelerated
+    guard = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020)
+
+    # 1) P0: Overspeed |v0| > vmax must fail closed (-inf) in both C++ & Python (original & shifted cases).
+    for start_j1, tgt_j1 in ((0.02, -0.021), (0.08, 0.039)):
+        for use_native in (True, False):
+            pusher._use_native = use_native
+            lb_os, _ = pusher._min_profile_distance_certified_pair(
+                {'j1': start_j1, 'j2': 0.0},
+                {'j1': -0.09, 'j2': 0.0},
+                {'j1': tgt_j1, 'j2': 0.0},
+                {'j1': 0.05, 'j2': 0.05},
+                threshold_m=0.020,
+                jerk_smoothing_s=0.05,
+            )
+            assert math.isinf(lb_os) and lb_os < 0.0, (
+                f'use_native={use_native} start={start_j1} failed to reject overspeed: lb={lb_os}'
+            )
+            guard.reset()
+            with pytest.raises(ValueError, match='自碰撞'):
+                guard.guard(
+                    {'j1': tgt_j1, 'j2': 0.0},
+                    ['j1'],
+                    {'j1': (-0.5, 0.5), 'j2': (-0.5, 0.5)},
+                    measured_pose={'j1': start_j1, 'j2': 0.0},
+                    measured_vel={'j1': -0.09, 'j2': 0.0},
+                    velocity_limits={'j1': 0.05, 'j2': 0.05},
+                    now_s=1.0,
+                )
+    pusher._use_native = True
+
+    # 2) P0: Measured pose/velocity drift must NOT be bypassed when RT command_state is stationary.
+    limits = {'j1': (-0.5, 0.5), 'j2': (-0.5, 0.5)}
+    vlims = {'j1': 0.5, 'j2': 0.5}
+    cs = {
+        'position': {'j1': -0.01, 'j2': 0.0},
+        'velocity': {'j1': 0.0, 'j2': 0.0},
+        'stamp_s': 10.0,
+        'target_stamp_ns': 1,
+        'synced': True,
+        'applied_target': {'j1': -0.01, 'j2': 0.0},
+        'unconfirmed_targets': [],
+        'jerk_smoothing_s': 0.05,
+    }
+    guard.reset()
+    with pytest.raises(ValueError, match='自碰撞'):
+        guard.guard(
+            {'j1': 0.0, 'j2': 0.0},
+            ['j1'],
+            limits,
+            measured_pose={'j1': -0.023, 'j2': 0.0},
+            measured_vel={'j1': -0.14, 'j2': 0.0},
+            velocity_limits=vlims,
+            now_s=10.005,
+            controller_state=cs,
+        )
+
+    # 3) P1: Passing only start_vel_hi (without start_pose_hi) must enable 2-corner envelope in C++.
+    pusher._use_native = True
+    lb_vhi_cpp, _ = pusher._min_profile_distance_certified_pair(
+        {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0},
+        {'j1': 1.0, 'j2': 1.0}, threshold_m=0.020,
+        start_vel_hi={'j1': -0.7, 'j2': 0.0},
+    )
+    pusher._use_native = False
+    lb_vhi_py, _ = pusher._min_profile_distance_certified_pair(
+        {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0}, {'j1': 0.0, 'j2': 0.0},
+        {'j1': 1.0, 'j2': 1.0}, threshold_m=0.020,
+        start_vel_hi={'j1': -0.7, 'j2': 0.0},
+    )
+    pusher._use_native = True
+    assert lb_vhi_cpp < 0.0 and lb_vhi_py < 0.0
+    assert lb_vhi_cpp == pytest.approx(lb_vhi_py, abs=1e-5)
+
+    # 4) P1: Short, negative, or NaN extra_margin_pairs must raise ValueError (never OOB or +inf).
+    for bad_margin in (np.array([], dtype=np.float64), np.array([math.nan]), np.array([-0.01])):
+        for use_native in (True, False):
+            pusher._use_native = use_native
+            with pytest.raises(ValueError, match='余量'):
+                pusher._min_profile_distance_certified_pair(
+                    {'j1': -0.06, 'j2': 0.0}, None, {'j1': -0.06, 'j2': 0.0},
+                    {'j1': 1.0, 'j2': 1.0}, threshold_m=0.020,
+                    extra_margin_pairs=bad_margin,
+                )
+    pusher._use_native = True
+
+    # 5) P2: Zero-duration smoothing remainder on statically pruned subset matches Python exactly.
+    pusher_sub = SelfCollisionPusher(urdf, urdf, active_joints=['j1'])
+    if pusher_sub.active_pair_count > 0:
+        p_zero = {'j1': 0.0, 'j2': 0.0}
+        pusher_sub._use_native = True
+        lb_z_cpp, ms_z_cpp = pusher_sub._min_profile_distance_certified_pair(
+            p_zero, None, p_zero, {'j1': 2.0, 'j2': 2.0}, threshold_m=0.020, jerk_smoothing_s=0.05,
+        )
+        pusher_sub._use_native = False
+        lb_z_py, ms_z_py = pusher_sub._min_profile_distance_certified_pair(
+            p_zero, None, p_zero, {'j1': 2.0, 'j2': 2.0}, threshold_m=0.020, jerk_smoothing_s=0.05,
+        )
+        pusher_sub._use_native = True
+        assert lb_z_cpp == pytest.approx(lb_z_py, abs=1e-9)
+        assert ms_z_cpp == pytest.approx(ms_z_py, abs=1e-9)
+
+    # 6) P0: WorkbenchModel.joint_target binds RT max_age_ns into output.header.frame_id.
+    drv = tmp_path / 'two_sphere_codex_drv.yaml'
+    drv.write_text(
+        'motor_hardware:\n'
+        '  motors:\n'
+        '    m1: {id: 1, joint: j1, command: {kp: 20, kd: 1}}\n'
+        '    m2: {id: 2, joint: j2, command: {kp: 20, kd: 1}}\n',
+        encoding='utf-8',
+    )
+    wm = WorkbenchModel(str(drv), str(urdf))
+    wm.collision_pusher = pusher
+    wm.follow_collision_guard = FollowCollisionGuard(pusher)
+    now_ns = 10_000_000_000
+    fb = JointState(name=['j1', 'j2'], position=[0.05, 0.0], velocity=[0.0, 0.0], effort=[0.0, 0.0])
+    fb.header.stamp = Time(sec=10, nanosec=0)
+    meas = wm.feedback(fb, now_ns)
+    tgt_msg = JointState(name=['j1'], position=[0.06])
+    tgt_msg.header.stamp = Time(sec=10, nanosec=0)
+    out = wm.joint_target(
+        tgt_msg, meas, now_ns, commanded={'j1'}, reset_guard=False, dry_run=False,
+        controller_state={
+            'position': {'j1': 0.05, 'j2': 0.0},
+            'velocity': {'j1': 0.0, 'j2': 0.0},
+            'stamp_s': 9.995,
+            'target_stamp_ns': 0,
+            'synced': False,
+            'applied_target': {'j1': 0.05, 'j2': 0.0},
+            'unconfirmed_targets': [{'j1': 0.05, 'j2': 0.0}],
+            'jerk_smoothing_s': 0.05,
+        },
+    )
+    assert out.header.frame_id == 'max_age_ns:80000000'
+
+    # 7) P0 (re-review): Dropped 80ms RT target B + stale feedback (>150ms) must NOT erase executing target A.
+    for use_native in (True, False):
+        pusher._use_native = use_native
+        g_drop = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+        lim_d = {'j1': (-0.2, 0.2), 'j2': (-0.2, 0.2)}
+        vlim_d = {'j1': 0.5, 'j2': 0.5}
+        p_init = {'j1': 0.0, 'j2': 0.14}
+        t_a = {'j1': -0.12, 'j2': 0.14}
+        t_b = {'j1': 0.0, 'j2': 0.14}
+        t_c = {'j1': -0.02, 'j2': 0.0}
+        out_a, mod_a, held_a = g_drop.guard(
+            t_a, ['j1', 'j2'], lim_d, measured_pose=p_init, velocity_limits=vlim_d, now_s=1.000,
+        )
+        assert not mod_a and not held_a and out_a['j1'] == pytest.approx(-0.12)
+        cs_a_fresh = {
+            'position': dict(p_init),
+            'velocity': {'j1': 0.0, 'j2': 0.0},
+            'stamp_s': 1.000,
+            'target_stamp_ns': 1_000_000_000,
+            'synced': True,
+            'applied_target': dict(t_a),
+            'unconfirmed_targets': [],
+            'jerk_smoothing_s': 0.05,
+        }
+        out_b, mod_b, held_b = g_drop.guard(
+            t_b, ['j1', 'j2'], lim_d, measured_pose=p_init, velocity_limits=vlim_d,
+            now_s=1.005, controller_state=cs_a_fresh,
+        )
+        assert not mod_b and not held_b and g_drop.last_rt_max_age_ns == 80_000_000
+        # Suppose B expired (>80ms) and was dropped by RT while feedback went stale (>150ms):
+        # At t=1.160s without fresh anchor, C=(-0.02, 0.0) MUST NOT pass unmodified!
+        try:
+            out_c, mod_c, held_c = g_drop.guard(
+                t_c, ['j1', 'j2'], lim_d, measured_pose=p_init, velocity_limits=vlim_d,
+                now_s=1.160, controller_state=cs_a_fresh,
+            )
+            assert mod_c or held_c or out_c['j2'] > 0.05, (
+                f'use_native={use_native} passed unsafe C after dropped B: out_c={out_c}'
+            )
+        except ValueError:
+            pass
+    pusher._use_native = True
+
+    # 8) P1 (re-review): Foreign empty view, tampered full_pair_ids, short active_joint_mask, NaN velocity, ABI check.
+    import pinocchio as pin
+    from motor_hardware_interface.self_collision_pusher import _CollisionView, _NATIVE_ABI_VERSION
+    pusher2 = SelfCollisionPusher(urdf, urdf)
+    empty_gm = pin.GeometryModel()
+    empty_gd = pin.GeometryData(empty_gm)
+    foreign_empty = _CollisionView(
+        empty_gm, empty_gd, set(), {},
+        full_pair_ids=np.empty(0, dtype=np.int32),
+        active_joint_mask=np.zeros(pusher2.model.nq, dtype=np.uint8),
+        owner=pusher2,
+    )
+    with pytest.raises(ValueError, match='归属'):
+        pusher._min_profile_distance_certified_pair(
+            {'j1': 0.0, 'j2': 0.0}, None, {'j1': 0.0, 'j2': 0.0}, view=foreign_empty,
+        )
+    with pytest.raises(ValueError, match='归属'):
+        pusher.min_distance({'j1': 0.0, 'j2': 0.0}, view=foreign_empty)
+
+    short_mask_view = _CollisionView(
+        pusher._full_view.geom_model, pusher._full_view.geom_data,
+        pusher._full_view.active_pair_joints, pusher._full_view.joint_lever_radius,
+        full_pair_ids=pusher._full_view.full_pair_ids.copy(),
+        active_joint_mask=np.ones(1, dtype=np.uint8),  # shorter than nq=2
+        owner=pusher,
+    )
+    with pytest.raises(ValueError, match='掩码'):
+        pusher._min_profile_distance_certified_pair(
+            {'j1': 0.0, 'j2': 0.0}, None, {'j1': 0.0, 'j2': 0.0}, view=short_mask_view,
+        )
+
+    # Explicit NaN velocity must raise ValueError in both C++ and Python (never treated as 0.0).
+    for use_native in (True, False):
+        pusher._use_native = use_native
+        with pytest.raises(ValueError, match='非有限'):
+            pusher._min_profile_distance_certified_pair(
+                {'j1': -0.023, 'j2': 0.0}, {'j1': float('nan'), 'j2': 0.0},
+                {'j1': 0.0, 'j2': 0.0}, {'j1': 0.5, 'j2': 0.5},
+            )
+        guard.reset()
+        with pytest.raises(ValueError, match='非有限'):
+            guard.guard(
+                {'j1': 0.0, 'j2': 0.0}, ['j1'], limits,
+                measured_pose={'j1': -0.023, 'j2': 0.0},
+                measured_vel={'j1': float('nan'), 'j2': 0.0},
+                velocity_limits=vlims, now_s=10.005, controller_state=cs,
+            )
+    pusher._use_native = True
+
+    # Native ABI version symbol must match Python expectation.
+    assert pusher._native_lib is not None
+    assert int(pusher._native_lib.fc_abi_version()) == _NATIVE_ABI_VERSION
+
+    # Tampered full_pair_ids mapping on multi-pair robot2 must raise ValueError.
+    _, r2_urdf, r2_srdf = _robot2_paths()
+    if r2_urdf.is_file() and r2_srdf.is_file():
+        r2_col, r2_srdf_res = resolve_collision_assets(r2_urdf)
+        r2_pusher = SelfCollisionPusher(r2_urdf, r2_col, r2_srdf_res, neutral_assert_margin_m=0.0)
+        bad_pids_view = _CollisionView(
+            r2_pusher._full_view.geom_model, r2_pusher._full_view.geom_data,
+            r2_pusher._full_view.active_pair_joints, r2_pusher._full_view.joint_lever_radius,
+            full_pair_ids=np.full(len(r2_pusher._full_view.geom_model.collisionPairs), 0, dtype=np.int32),
+            active_joint_mask=r2_pusher._full_view.active_joint_mask.copy(),
+            owner=r2_pusher,
+        )
+        with pytest.raises(ValueError, match='映射'):
+            r2_pusher._min_profile_distance_certified_pair({}, None, {}, view=bad_pids_view)
+
+    # 9) P0 (round-2 re-review): Low-vmax overspeed axis (|v| <= 0.05 but |v| > vmax) must NOT be
+    #    filtered out by _view_and_moving when another axis moves.
+    for use_native in (True, False):
+        pusher._use_native = use_native
+        g_low = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020)
+        cs_low = {
+            'position': {'j1': -0.023, 'j2': 0.0},
+            'velocity': {'j1': 0.0, 'j2': 0.0},
+            'stamp_s': 10.0,
+            'target_stamp_ns': 1,
+            'synced': True,
+            'applied_target': {'j1': -0.023, 'j2': 0.0},
+            'unconfirmed_targets': [],
+            'jerk_smoothing_s': 0.05,
+        }
+        with pytest.raises(ValueError, match='自碰撞'):
+            g_low.guard(
+                {'j1': -0.023, 'j2': 0.001},
+                ['j1', 'j2'],
+                {'j1': (-0.5, 0.5), 'j2': (-0.5, 0.5)},
+                measured_pose={'j1': -0.023, 'j2': 0.0},
+                measured_vel={'j1': -0.049, 'j2': 0.0},
+                velocity_limits={'j1': 0.01, 'j2': 0.5},
+                now_s=10.005,
+                controller_state=cs_low,
+            )
+    pusher._use_native = True
+
+    # 10) P0 (round-2 re-review): Stale controller_state (synced=True, age > 150ms) in Case B must NOT
+    #     overwrite the existing reachable box from A=(-.12, .14) when committing B=(0, .145).
+    for use_native in (True, False):
+        pusher._use_native = use_native
+        g_stale = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+        lim_s = {'j1': (-0.2, 0.2), 'j2': (-0.2, 0.2)}
+        vlim_s = {'j1': 0.5, 'j2': 0.5}
+        p_init = {'j1': 0.0, 'j2': 0.14}
+        t_a = {'j1': -0.12, 'j2': 0.14}
+        t_b = {'j1': 0.0, 'j2': 0.145}
+        t_c = {'j1': -0.02, 'j2': 0.0}
+        out_a, mod_a, held_a = g_stale.guard(
+            t_a, ['j1', 'j2'], lim_s, measured_pose=p_init, velocity_limits=vlim_s, now_s=1.000,
+        )
+        assert not mod_a and not held_a
+        stale_cs = {
+            'position': dict(p_init),
+            'velocity': {'j1': 0.0, 'j2': 0.0},
+            'stamp_s': 1.000,
+            'target_stamp_ns': 1_000_000_000,
+            'synced': True,
+            'applied_target': dict(t_a),
+            'unconfirmed_targets': [],
+            'jerk_smoothing_s': 0.05,
+        }
+        g_stale.guard(
+            t_b, ['j1', 'j2'], lim_s, measured_pose=p_init, velocity_limits=vlim_s,
+            now_s=1.160, controller_state=stale_cs,
+        )
+        try:
+            out_c, mod_c, held_c = g_stale.guard(
+                t_c, ['j1', 'j2'], lim_s, measured_pose=p_init, velocity_limits=vlim_s,
+                now_s=1.185, controller_state=None,
+            )
+            assert mod_c or held_c or out_c['j2'] > 0.05, (
+                f'use_native={use_native} passed unsafe C after stale synced snapshot: out_c={out_c}'
+            )
+        except ValueError:
+            pass
+    pusher._use_native = True
+
+    # 11) P1 (round-3 re-review): Missing or NaN stamp_s in controller_state must NOT be trusted to
+    #     prune in-flight joints or bypass reachable-box protection.
+    for bad_stamp_mode in ('missing', 'nan'):
+        for use_native in (True, False):
+            pusher._use_native = use_native
+            g_nostamp = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+            lim_ns = {'j1': (-0.2, 0.2), 'j2': (-0.2, 0.2)}
+            vlim_ns = {'j1': 0.5, 'j2': 0.5}
+            p_init = {'j1': 0.0, 'j2': 0.14}
+            t_a = {'j1': -0.12, 'j2': 0.14}
+            t_b = {'j1': 0.0, 'j2': 0.145}
+            t_c = {'j1': -0.02, 'j2': 0.0}
+            out_a, mod_a, held_a = g_nostamp.guard(
+                t_a, ['j1', 'j2'], lim_ns, measured_pose=p_init, velocity_limits=vlim_ns, now_s=0.975,
+            )
+            assert not mod_a and not held_a
+            bad_cs = {
+                'position': dict(p_init),
+                'velocity': {'j1': 0.0, 'j2': 0.0},
+                'target_stamp_ns': 1,
+                'synced': True,
+                'applied_target': dict(p_init),
+                'unconfirmed_targets': [],
+                'jerk_smoothing_s': 0.05,
+            }
+            if bad_stamp_mode == 'nan':
+                bad_cs['stamp_s'] = float('nan')
+            g_nostamp.guard(
+                t_b, ['j1', 'j2'], lim_ns, measured_pose=p_init, velocity_limits=vlim_ns,
+                now_s=1.160, controller_state=bad_cs,
+            )
+            assert 'j1' in g_nostamp._reachable_box, f'{bad_stamp_mode}/{use_native} wrongly pruned j1'
+            try:
+                out_c, mod_c, held_c = g_nostamp.guard(
+                    t_c, ['j1', 'j2'], lim_ns, measured_pose=p_init, velocity_limits=vlim_ns,
+                    now_s=1.185, controller_state=None,
+                )
+                assert mod_c or held_c or out_c['j2'] > 0.05, (
+                    f'{bad_stamp_mode}/{use_native} passed unsafe C after unstamped snapshot: {out_c}'
+                )
+            except ValueError:
+                pass
+    pusher._use_native = True
+
+    # 12) P1 (round-4 re-review): Non-finite, bool, or non-numeric now_s must be rejected at guard()
+    #     entry before any state mutation / pruning (never prune reachable_box with now_s=inf).
+    for bad_now in (float('inf'), float('-inf'), float('nan'), True, 'bad'):
+        for use_native in (True, False):
+            pusher._use_native = use_native
+            g_bn = FollowCollisionGuard(pusher, l2_margin_m=0.025, l1_margin_m=0.020, max_call_delta_rad=1.0)
+            lim_bn = {'j1': (-0.2, 0.2), 'j2': (-0.2, 0.2)}
+            vlim_bn = {'j1': 0.5, 'j2': 0.5}
+            p_init = {'j1': 0.0, 'j2': 0.14}
+            g_bn.guard({'j1': -0.12, 'j2': 0.14}, ['j1', 'j2'], lim_bn, measured_pose=p_init, velocity_limits=vlim_bn, now_s=0.975)
+            assert 'j1' in g_bn._reachable_box
+            with pytest.raises(ValueError, match='now_s'):
+                g_bn.guard(
+                    {'j1': -0.02, 'j2': 0.0}, ['j1', 'j2'], lim_bn,
+                    measured_pose=p_init, velocity_limits=vlim_bn, now_s=bad_now, controller_state=None,  # type: ignore[arg-type]
+                )
+            assert 'j1' in g_bn._reachable_box, 'invalid now_s mutated reachable_box before raising'
+    pusher._use_native = True
+
+
+
+
+
+
+
+
+
+

@@ -1,4 +1,5 @@
 """低频工作台客户端；运动周期、插值和重力均由 ros2_control 拥有。"""
+from collections import deque
 from dataclasses import dataclass, field
 import json
 import math
@@ -116,7 +117,12 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._follow_targets = {}
         self._follow_commanded = set()
         self._follow_stamp = 0
+        self._pending_follow_targets = None
+        self._pending_follow_commanded = None
+        self._pending_follow_stamp = 0
         self._last_published_follow_ns = 0
+        self._follow_target_history: deque[tuple[int, dict[str, float]]] = deque(maxlen=16)
+        self._follow_history_evicted_max_ns = 0
         self._follow_cmd_state_sample = None
         self._follow_cmd_state_received = 0.0
         self._return_hot_seq = 0
@@ -403,17 +409,27 @@ class WorkbenchControl(_ControlModeMixin, Node):
         with self._feedback_lock:
             sample = getattr(self, '_follow_cmd_state_sample', None)
             received = getattr(self, '_follow_cmd_state_received', 0.0)
-        if sample is None or (time.monotonic() - received) > 0.25:
+        if sample is None or (time.monotonic() - received) > 0.15:
             return None
         st_ns = stamp_ns(sample.header.stamp)
         if st_ns <= 0 or st_ns < self._input_floor_ns:
             return None
-        if abs(now_ns - st_ns) > FRESH_NS:
+        # Reject future stamps (>20ms) and stale stamps (>150ms) so the RT rollout window stays bounded.
+        if st_ns > now_ns + 20_000_000 or (now_ns - st_ns) > 150_000_000:
             return None
-        try:
-            applied_target_ns = int(sample.header.frame_id) if sample.header.frame_id else 0
-        except ValueError:
+        raw_fid = (sample.header.frame_id or '').strip()
+        if raw_fid:
+            try:
+                applied_target_ns = int(raw_fid)
+            except ValueError:
+                return None
+            if applied_target_ns < 0:
+                return None
+        else:
             applied_target_ns = 0
+        evicted_max_ns = int(getattr(self, '_follow_history_evicted_max_ns', 0) or 0)
+        if evicted_max_ns > 0 and applied_target_ns <= evicted_max_ns:
+            return None
         pos = {}
         vel = {}
         for name, p, v in zip(sample.name, sample.position, sample.velocity):
@@ -422,16 +438,32 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 vel[name] = float(v)
         if not pos:
             return None
+        jerk_smoothing_s = 0.05
+        eff = getattr(sample, 'effort', None)
+        if eff and math.isfinite(eff[0]) and 0.0 <= float(eff[0]) <= 0.5:
+            jerk_smoothing_s = float(eff[0])
         synced = (
             self._last_published_follow_ns > 0
             and applied_target_ns == self._last_published_follow_ns
         )
+        history = getattr(self, '_follow_target_history', None)
+        applied_target = None
+        unconfirmed_targets = []
+        if history:
+            for hist_ns, hist_pose in history:
+                if hist_ns == applied_target_ns:
+                    applied_target = hist_pose
+                elif hist_ns > applied_target_ns:
+                    unconfirmed_targets.append(hist_pose)
         return {
             'position': pos,
             'velocity': vel,
             'stamp_s': st_ns * 1e-9,
             'target_stamp_ns': applied_target_ns,
             'synced': synced,
+            'applied_target': applied_target,
+            'unconfirmed_targets': unconfirmed_targets,
+            'jerk_smoothing_s': jerk_smoothing_s,
         }
 
     def _on_external_joint_states(self, message):
@@ -513,11 +545,17 @@ class WorkbenchControl(_ControlModeMixin, Node):
 
     def _clear_follow(self, *, reset_guard=True):
         self._pending_follow = None
+        self._pending_follow_targets = None
+        self._pending_follow_commanded = None
+        self._pending_follow_stamp = 0
         self._follow_targets = {}
         self._follow_commanded = set()
         self._follow_stamp = 0
         if reset_guard:
             self._last_published_follow_ns = 0
+            if hasattr(self, '_follow_target_history'):
+                self._follow_target_history.clear()
+            self._follow_history_evicted_max_ns = 0
             with self._feedback_lock:
                 self._follow_cmd_state_sample = None
                 self._follow_cmd_state_received = 0.0
@@ -535,8 +573,10 @@ class WorkbenchControl(_ControlModeMixin, Node):
             or 'follow_controller' in getattr(self, '_active', ())
         )
         ctrl_state = self._follow_controller_state(now) if follow_active else None
+        pending_cmd = getattr(self, '_pending_follow_commanded', None)
+        cmd_set = pending_cmd if pending_cmd is not None else self._follow_commanded
         return self.mapping.joint_target(
-            self._pending_follow, measured, now, commanded=self._follow_commanded,
+            self._pending_follow, measured, now, commanded=cmd_set,
             reset_guard=not follow_active, dry_run=dry_run,
             controller_state=ctrl_state)
 
@@ -549,12 +589,24 @@ class WorkbenchControl(_ControlModeMixin, Node):
             raise ValueError('连续跟随目标缺少认证时间戳')
         if pub_now_ns < cert_ns - 50_000_000 or pub_now_ns - cert_ns > FRESH_NS:
             raise ValueError('连续跟随认证已超出有效时间窗，已拒绝发布')
+        guard = getattr(self.mapping, 'follow_collision_guard', None)
+        rt_slack_ns = int(getattr(guard, 'last_rt_publish_slack_ns', 0) or 0)
+        if rt_slack_ns > 0 and (pub_now_ns - cert_ns) > rt_slack_ns:
+            raise ValueError('连续跟随认证已超出实时推演时间窗，已拒绝发布')
         if cert_ns <= self._last_published_follow_ns:
             raise ValueError('连续跟随认证时间戳未严格递增，已拒绝发布')
         # Preserve output.header.stamp bound to this message's own certification timestamp cert_ns
         # (never borrow a shared field or re-stamp forward to pub_now_ns).
         self._follow_pub.publish(output)
         self._last_published_follow_ns = cert_ns
+        history = getattr(self, '_follow_target_history', None)
+        if history is not None:
+            if history.maxlen is not None and len(history) >= history.maxlen:
+                evicted_ns = history[0][0]
+                prev_evicted = int(getattr(self, '_follow_history_evicted_max_ns', 0) or 0)
+                if evicted_ns > prev_evicted:
+                    self._follow_history_evicted_max_ns = evicted_ns
+            history.append((cert_ns, {n: float(v) for n, v in zip(output.name, output.position)}))
         self._pending_follow = None
 
     def _on_joint_target(self, message):
@@ -563,9 +615,20 @@ class WorkbenchControl(_ControlModeMixin, Node):
                     self._busy and self._pending_follow is None):
                 raise ValueError('客户端归零或其他控制切换尚未完成')
             stamp = stamp_ns(message.header.stamp)
-            if stamp < self._input_floor_ns or stamp <= self._follow_stamp:
+            last_stamp = max(self._follow_stamp, int(getattr(self, '_pending_follow_stamp', 0) or 0))
+            if stamp < self._input_floor_ns or stamp <= last_stamp:
                 raise ValueError('连续目标早于停止或已接收目标')
-            next_commanded = self._follow_commanded | set(message.name)
+            base_commanded = (
+                self._pending_follow_commanded
+                if (self._busy and getattr(self, '_pending_follow_commanded', None) is not None)
+                else self._follow_commanded
+            )
+            base_targets = (
+                self._pending_follow_targets
+                if (self._busy and getattr(self, '_pending_follow_targets', None) is not None)
+                else self._follow_targets
+            )
+            next_commanded = base_commanded | set(message.name)
             direct_publish = (self._mode == 'follow' and not self._busy)
             follow_active = (
                 self._mode in ('follow', 'return')
@@ -573,19 +636,49 @@ class WorkbenchControl(_ControlModeMixin, Node):
             )
             now_ns = self.get_clock().now().nanoseconds
             ctrl_state = self._follow_controller_state(now_ns) if follow_active else None
+            guard = getattr(self.mapping, 'follow_collision_guard', None)
+            guard_snap = (
+                guard.snapshot()
+                if direct_publish and guard is not None and hasattr(guard, 'snapshot')
+                else None
+            )
             output = self.mapping.joint_target(
                 message, self._measured(),
                 now_ns,
-                self._follow_targets, commanded=next_commanded,
+                base_targets, commanded=next_commanded,
                 reset_guard=not follow_active, dry_run=not direct_publish,
                 controller_state=ctrl_state)
         except ValueError as error:
             self._reject_input(error)
             return
+        if self._mode == 'follow' and not self._busy:
+            try:
+                self._publish_follow(output)
+                self._pending_follow = None
+                self._follow_targets = {name: Axis(value) for name, value in zip(output.name, output.position)}
+                self._follow_commanded = next_commanded
+                self._follow_stamp = stamp
+                self._clamp_notice = getattr(self.mapping, 'last_clamp_notice', '')
+                if self._clamp_notice:
+                    self.get_logger().info(f'关节目标已钳位: {self._clamp_notice}')
+                self._enable_hold = False
+                self._pending_enable_hold = False
+                self._reject = ''
+                self._reason = '连续目标跟随中'
+                self._publish_status(only_if_changed=True)
+            except ValueError as error:
+                if guard is not None and guard_snap is not None and hasattr(guard, 'restore'):
+                    guard.restore(guard_snap)
+                err_text = str(error)
+                if '超出有效时间窗' in err_text or '超出实时推演时间窗' in err_text or '未严格递增' in err_text:
+                    self._reject_input(error)
+                else:
+                    self._fail(err_text)
+            return
         self._pending_follow = output
-        self._follow_targets = {name: Axis(value) for name, value in zip(output.name, output.position)}
-        self._follow_commanded = next_commanded
-        self._follow_stamp = stamp
+        self._pending_follow_targets = {name: Axis(value) for name, value in zip(output.name, output.position)}
+        self._pending_follow_commanded = set(next_commanded)
+        self._pending_follow_stamp = stamp
         self._clamp_notice = getattr(self.mapping, 'last_clamp_notice', '')
         if self._clamp_notice:
             self.get_logger().info(f'关节目标已钳位: {self._clamp_notice}')
@@ -595,18 +688,7 @@ class WorkbenchControl(_ControlModeMixin, Node):
             return  # The in-flight switch will publish only this latest admitted target.
         if self._mode == 'return':
             self._clear_return_mode_state()
-        if self._mode == 'follow':
-            try:
-                self._publish_follow(output)
-                self._reject = ''
-                self._publish_status(only_if_changed=True)
-            except ValueError as error:
-                err_text = str(error)
-                if '超出有效时间窗' in err_text or '未严格递增' in err_text:
-                    self._reject_input(error)
-                else:
-                    self._fail(err_text)
-        elif not self._submit('follow', self._build_follow):
+        if not self._submit('follow', self._build_follow):
             self._clear_follow()
 
     def _on_joint_trajectory(self, message):
@@ -855,6 +937,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
                     raise ValueError('STRICT 控制器切换失败')
                 if 'follow_controller' in activate or 'follow_controller' in deactivate:
                     self._last_published_follow_ns = 0
+                    if hasattr(self, '_follow_target_history'):
+                        self._follow_target_history.clear()
                     if getattr(self.mapping, 'follow_collision_guard', None) is not None:
                         self.mapping.follow_collision_guard.reset()
                 confirm()
@@ -880,6 +964,8 @@ class WorkbenchControl(_ControlModeMixin, Node):
                 if not result.ok:
                     raise ValueError('STRICT 重置跟随控制器失败')
                 self._last_published_follow_ns = 0
+                if hasattr(self, '_follow_target_history'):
+                    self._follow_target_history.clear()
                 if getattr(self.mapping, 'follow_collision_guard', None) is not None:
                     self.mapping.follow_collision_guard.reset()
                 switch_gains()
@@ -900,12 +986,42 @@ class WorkbenchControl(_ControlModeMixin, Node):
         self._active = [name for name in self.motion_names if controllers[name].state == 'active']
         if set(self._active) != set(desired):
             raise ValueError('实际 active 控制器不符合互斥控制模式')
+        guard = getattr(self.mapping, 'follow_collision_guard', None)
+        guard_snap = (
+            guard.snapshot()
+            if mode in ('follow', 'return') and guard is not None and hasattr(guard, 'snapshot')
+            else None
+        )
         output = build(self._measured(), self.get_clock().now().nanoseconds, dry_run=False)
         notice = getattr(self.mapping, 'last_clamp_notice', '')
         if notice or mode != 'follow':
             self._clamp_notice = notice
         if mode in ('follow', 'return'):
-            self._publish_follow(output)
+            try:
+                self._publish_follow(output)
+            except ValueError as error:
+                if guard is not None and guard_snap is not None and hasattr(guard, 'restore'):
+                    guard.restore(guard_snap)
+                err_text = str(error)
+                if '超出有效时间窗' in err_text or '超出实时推演时间窗' in err_text or '未严格递增' in err_text:
+                    self._pending_follow = None
+                    self._pending_follow_targets = None
+                    self._pending_follow_commanded = None
+                    self._pending_follow_stamp = 0
+                    self._busy, self._mode = False, mode
+                    self._reject_input(error)
+                    return
+                raise
+            if mode == 'follow' and getattr(self, '_pending_follow_targets', None) is not None:
+                self._follow_targets = {name: Axis(value) for name, value in zip(output.name, output.position)}
+                if getattr(self, '_pending_follow_commanded', None) is not None:
+                    self._follow_commanded = set(self._pending_follow_commanded)
+                pending_st = int(getattr(self, '_pending_follow_stamp', 0) or 0)
+                if pending_st > self._follow_stamp:
+                    self._follow_stamp = pending_st
+            self._pending_follow_targets = None
+            self._pending_follow_commanded = None
+            self._pending_follow_stamp = 0
             self._busy, self._mode = False, mode
             self._reason = ('标准姿态回正中' if mode == 'return'
                             else getattr(self, '_enable_hold_reason', '整机使能位置保持中')

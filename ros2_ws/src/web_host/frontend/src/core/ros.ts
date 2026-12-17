@@ -145,8 +145,7 @@ export function pub(key: string, message: Record<string, any>): boolean {
   }
   if (controlMode === 'readonly') return false;
   if (key === 'neckStop') {
-    void bffClient.publishNeckStop().catch(() => {});
-    return true;
+    return bffClient.sendNeckStop();
   }
   if (key === 'jointTarget' || key === 'simJointTarget' || key === 'neckJointTarget') {
     const stampNs = headerStampNs(message);

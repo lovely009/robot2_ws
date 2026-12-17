@@ -1,4 +1,4 @@
-# 可配置整机辅件与末端载荷清单（默认 0 kg 占位，保持当前 28.67 kg CAD 结构基准）。
+# 可配置整机辅件与末端载荷清单（默认 0 kg 占位，保持当前 29.70 kg 含手脚 CAD 结构基准）。
 # 实机称重后填入 mass_kg、com_m（相对 parent_link 局部坐标系）与 inertia_kg_m2（关于载荷质心：ixx iyy izz ixy ixz iyz），
 # 运行 tools/sync_robot2_assets.py 即可自动合成到全部 URDF 与 MJCF 资产中（mass_kg <= 0 时不添加额外连杆）。
 schema_version: 1

@@ -127,6 +127,52 @@ TEST(JointFollowController, ContinuousRetargetDelayedFeedbackAndStopBarrier) {
   target(.2);
   ASSERT_EQ(tick(), Return::OK);
   EXPECT_EQ(diagnostics.size(), count);
+
+  // Bounded certification window via header.frame_id = "max_age_ns:<N>":
+  // a sample delayed 200ms past its 80ms budget must be rejected even though < 500ms default.
+  ASSERT_EQ(controller.on_deactivate(rclcpp_lifecycle::State()), Callback::SUCCESS);
+  measured = .1;
+  ASSERT_EQ(controller.on_activate(rclcpp_lifecycle::State()), Callback::SUCCESS);
+  {
+    sensor_msgs::msg::JointState late_msg;
+    const auto now_t = node->now();
+    late_msg.header.stamp = now_t;
+    late_msg.header.frame_id = "max_age_ns:80000000";
+    late_msg.name = {"joint"};
+    late_msg.position = {.8};
+    send(late_msg);
+    // Simulate 200ms DDS delivery delay at RT update time -> must ignore late_msg.
+    ASSERT_EQ(
+      controller.update(now_t + rclcpp::Duration::from_seconds(.20), rclcpp::Duration::from_seconds(.02)),
+      Return::OK);
+    EXPECT_DOUBLE_EQ(p, .1);
+    EXPECT_DOUBLE_EQ(v, 0.0);
+
+    // Invalid frame_id format must also be ignored fail-closed.
+    sensor_msgs::msg::JointState bad_fid;
+    bad_fid.header.stamp = now_t + rclcpp::Duration::from_seconds(.21);
+    bad_fid.header.frame_id = "max_age_ns:999999999";
+    bad_fid.name = {"joint"};
+    bad_fid.position = {.9};
+    send(bad_fid);
+    ASSERT_EQ(
+      controller.update(now_t + rclcpp::Duration::from_seconds(.22), rclcpp::Duration::from_seconds(.02)),
+      Return::OK);
+    EXPECT_DOUBLE_EQ(p, .1);
+
+    // Within 80ms budget (20ms age) -> must be accepted and start moving toward 0.6.
+    sensor_msgs::msg::JointState fresh_msg;
+    const auto t_ok = now_t + rclcpp::Duration::from_seconds(.25);
+    fresh_msg.header.stamp = t_ok;
+    fresh_msg.header.frame_id = "max_age_ns:80000000";
+    fresh_msg.name = {"joint"};
+    fresh_msg.position = {.6};
+    send(fresh_msg);
+    ASSERT_EQ(
+      controller.update(t_ok + rclcpp::Duration::from_seconds(.02), rclcpp::Duration::from_seconds(.02)),
+      Return::OK);
+    EXPECT_GT(p, .1);
+  }
 }
 
 int main(int argc, char **argv) {

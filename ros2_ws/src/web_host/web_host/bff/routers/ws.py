@@ -43,6 +43,8 @@ async def ws_endpoint(
         'client_id': cid,
         'control_mode': ctx.control_mode,
         'lease': state.model_dump(),
+        'neck_stop_epoch': getattr(ctx.gateway, 'neck_stop_epoch', 0),
+        'neck_boot_id': getattr(ctx.gateway, 'neck_boot_id', ''),
     }))
     hb_task: asyncio.Task[None] | None = None
 
@@ -129,6 +131,22 @@ async def ws_endpoint(
                     'client_ts_ms': msg.get('client_ts_ms'),
                     'server_ts_ms': int(time.time() * 1000),
                 }))
+            elif op == 'neck:stop':
+                if ctx.control_mode != 'bench' or not ctx.lease.is_owner(cid, msg.get('token')):
+                    await ws.send_text(json.dumps({
+                        'op': 'error',
+                        'code': 'lease_required',
+                        'detail': '未持有控制权或页面只读',
+                    }))
+                    continue
+                ctx.gateway.publish_neck_stop()
+                epoch_payload = json.dumps({
+                    'op': 'neck:stop_epoch',
+                    'neck_stop_epoch': getattr(ctx.gateway, 'neck_stop_epoch', 0),
+                    'neck_boot_id': getattr(ctx.gateway, 'neck_boot_id', ''),
+                })
+                await ws.send_text(epoch_payload)
+                ctx.hub.schedule_broadcast('lease:state', epoch_payload)
             elif op in ('control:joint_target', 'neck:joint_target', 'sim:joint_target'):
                 if ctx.control_mode != 'bench' or not ctx.lease.is_owner(cid, msg.get('token')):
                     await ws.send_text(json.dumps({
@@ -153,6 +171,21 @@ async def ws_endpoint(
                     names, positions, velocities, efforts, stamp_ns, frame_id = (
                         parse_ws_joint_target(msg)
                     )
+                    raw_epoch = msg.get('neck_epoch')
+                    raw_boot = msg.get('neck_boot_id')
+                    neck_epoch: int | None = None
+                    neck_boot_id: str | None = None
+                    if op == 'neck:joint_target':
+                        if (
+                            raw_epoch is None
+                            or isinstance(raw_epoch, bool)
+                            or not isinstance(raw_epoch, int)
+                            or raw_epoch < 0
+                        ):
+                            raise ValueError('缺少有效的颈部停止代次 neck_epoch')
+                        neck_epoch = int(raw_epoch)
+                        if isinstance(raw_boot, str) and raw_boot:
+                            neck_boot_id = raw_boot
                     ctx.gateway.publish_joint_target(
                         topic,
                         names,
@@ -161,6 +194,8 @@ async def ws_endpoint(
                         efforts,
                         stamp_ns,
                         frame_id,
+                        neck_epoch=neck_epoch,
+                        neck_boot_id=neck_boot_id,
                     )
                 except (TypeError, ValueError) as exc:
                     await ws.send_text(json.dumps({

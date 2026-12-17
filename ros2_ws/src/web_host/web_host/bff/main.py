@@ -62,6 +62,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--pin', default=None)
     parser.add_argument('--lease-ttl', type=float, default=10.0)
     parser.add_argument('--broadcast-hz', type=float, default=30.0)
+    parser.add_argument('--vdmocap-sdk-dir', default=os.environ.get('VDMOCAP_SDK_DIR', ''))
+    parser.add_argument('--vdmocap-ip', default=os.environ.get('VDMOCAP_IP', '192.168.1.9'))
+    parser.add_argument(
+        '--vdmocap-port',
+        type=int,
+        default=int(os.environ.get('VDMOCAP_PORT', '7000')),
+    )
     args, _unknown = parser.parse_known_args(argv)
 
     app = create_app(
@@ -73,6 +80,9 @@ def main(argv: list[str] | None = None) -> int:
         lease_ttl_s=args.lease_ttl,
         pin=args.pin,
         broadcast_hz=args.broadcast_hz,
+        vdmocap_sdk_dir=args.vdmocap_sdk_dir or None,
+        vdmocap_ip=args.vdmocap_ip,
+        vdmocap_port=args.vdmocap_port,
     )
     config = uvicorn.Config(
         app,

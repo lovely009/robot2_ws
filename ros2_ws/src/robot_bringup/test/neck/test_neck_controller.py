@@ -533,3 +533,204 @@ def test_coupled_boundary_braking_targets_and_trajectories():
     st_out = core_out.status_dict(900.0)
     assert st_out['pose_fresh'] is True
     assert st_out['pose_in_workspace'] is False
+
+    # 4) From an out-of-workspace boundary pose, commanding a valid in-workspace target must
+    # smoothly recover back into the coupled CAD workspace without aborting.
+    ok, err = core_out.set_joint_target(
+        {'neck_yaw': 0.2, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        900.01,
+        input_stamp_ns=base_ns + 10_000_000,
+    )
+    assert ok, err
+    t = 900.01
+    seq = 2
+    for _ in range(150):
+        t += 0.01
+        seq += 1
+        _feed_state(
+            core_out, seq=seq, now_mono=t, now_ns=int(base_ns + (t - 900.0) * 1e9),
+            session_id=73, position_raw=raw_out,
+        )
+        core_out.step(t)
+        st = core_out.status_dict(t)
+        assert st['reject'] == '', st['reject']
+        if st['mode'] == 'idle':
+            break
+    assert core_out.status_dict(t)['mode'] == 'idle'
+    assert abs(core_out._cmd_pos['neck_yaw'] - 0.2) < 1e-3
+    assert abs(core_out._cmd_pos['neck_pitch']) < 1e-3
+    assert abs(core_out._cmd_pos['neck_roll']) < 1e-3
+    core_out.config.coupled_limits.validate(core_out._cmd_pos)
+
+    # 5) P1-1 regression: coupled boundary pose where _group_bounds returns degenerate point
+    # (pitch=25deg, roll=17deg -> out of workspace) must NOT stall; must monotonically recover to (0.2, 0, 0).
+    core_deg = _load_core()
+    raw_deg = list(core_deg.config.model.joint_positions_to_raw({
+        'neck_yaw': 0.0,
+        'neck_pitch': math.radians(25.0),
+        'neck_roll': math.radians(17.0),
+    }))
+    _feed_state(core_deg, seq=1, now_mono=950.0, now_ns=base_ns, session_id=74, position_raw=raw_deg)
+    assert core_deg.status_dict(950.0)['pose_in_workspace'] is False
+    ok_d, err_d = core_deg.set_joint_target(
+        {'neck_yaw': 0.2, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        950.01,
+        input_stamp_ns=base_ns + 10_000_000,
+    )
+    assert ok_d, err_d
+    t = 950.01
+    seq = 2
+    for _ in range(250):
+        t += 0.01
+        seq += 1
+        _feed_state(
+            core_deg, seq=seq, now_mono=t, now_ns=int(base_ns + (t - 950.0) * 1e9),
+            session_id=74, position_raw=raw_deg,
+        )
+        core_deg.step(t)
+        st = core_deg.status_dict(t)
+        assert st['reject'] == '', st['reject']
+        if st['mode'] == 'idle':
+            break
+    assert core_deg.status_dict(t)['mode'] == 'idle'
+    assert abs(core_deg._cmd_pos['neck_yaw'] - 0.2) < 1e-3
+    assert abs(core_deg._cmd_pos['neck_pitch']) < 1e-3
+    assert abs(core_deg._cmd_pos['neck_roll']) < 1e-3
+    core_deg.config.coupled_limits.validate(core_deg._cmd_pos)
+
+
+def test_stop_during_out_of_workspace_recovery_holds_measured_raw_without_snap():
+    """P0 regression: stopping mid-recovery from out-of-workspace pose must hold measured raw, not snap to CAD boundary."""
+    core = _load_core()
+    base_ns = 40_000_000_000
+    raw_out = list(core.config.model.joint_positions_to_raw({
+        'neck_yaw': 0.0,
+        'neck_pitch': 0.52,
+        'neck_roll': 0.40,
+    }))
+    _feed_state(core, seq=1, now_mono=1000.0, now_ns=base_ns, session_id=80, position_raw=raw_out)
+    assert core.status_dict(1000.0)['pose_in_workspace'] is False
+    ok, err = core.set_joint_target(
+        {'neck_yaw': 0.0, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.01,
+        input_stamp_ns=base_ns + 10_000_000,
+    )
+    assert ok, err
+    _feed_state(core, seq=2, now_mono=1000.02, now_ns=base_ns + 20_000_000, session_id=80, position_raw=raw_out)
+    core.step(1000.02)
+
+    stop_cmd = core.stop_motion(is_estop=False, now_mono=1000.02, stop_stamp_ns=base_ns + 20_000_000)
+    assert stop_cmd is not None
+    # Emitted raw hold must match measured raw_out (no sudden projection jump to pitch=0.19 rad!)
+    assert list(stop_cmd.position_raw) == raw_out
+    assert core.status_dict(1000.02)['stop_epoch'] == 1
+
+    # Direct ROS stop incremented stop_epoch to 1 -> queued target carrying old epoch 0 (or missing boot_id) is rejected!
+    raw_zero = list(core.config.model.joint_positions_to_raw({'neck_yaw': 0.0, 'neck_pitch': 0.0, 'neck_roll': 0.0}))
+    _feed_state(core, seq=3, now_mono=1000.05, now_ns=base_ns + 50_000_000, session_id=80, position_raw=raw_zero)
+    bid = core.status_dict(1000.05)['boot_id']
+    ok_old_ep, err_old_ep = core.set_joint_target(
+        {'neck_yaw': 0.1, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.05,
+        input_stamp_ns=base_ns + 60_000_000,
+        expected_stop_epoch=0,
+        expected_boot_id=bid,
+    )
+    assert not ok_old_ep and '代次' in err_old_ep
+    ok_no_boot, _ = core.set_joint_target(
+        {'neck_yaw': 0.1, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.05,
+        input_stamp_ns=base_ns + 60_000_000,
+        expected_stop_epoch=1,
+        expected_boot_id=None,
+    )
+    assert not ok_no_boot
+    ok_new_ep, err_new_ep = core.set_joint_target(
+        {'neck_yaw': 0.1, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.05,
+        input_stamp_ns=base_ns + 60_000_000,
+        expected_stop_epoch=1,
+        expected_boot_id=bid,
+    )
+    assert ok_new_ep, err_new_ep
+
+    # Cross-restart boot_id mismatch (even when stop_epoch numerically matches 1 == 1) MUST be rejected!
+    ok_bad_boot, _ = core.set_joint_target(
+        {'neck_yaw': 0.15, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.06,
+        input_stamp_ns=base_ns + 70_000_000,
+        expected_stop_epoch=1,
+        expected_boot_id='deadbeef0000',
+    )
+    assert not ok_bad_boot
+
+    # Fault abort while active advances stop_epoch to 2; recovering rejects epoch=1.
+    _feed_state(
+        core, seq=4, now_mono=1000.07, now_ns=base_ns + 80_000_000,
+        session_id=80, position_raw=raw_zero, fault_latched=True,
+    )
+    assert core.status_dict(1000.07)['stop_epoch'] == 2
+    _feed_state(
+        core, seq=5, now_mono=1000.09, now_ns=base_ns + 100_000_000,
+        session_id=80, position_raw=raw_zero, fault_latched=False,
+    )
+    ok_post_fault, _ = core.set_joint_target(
+        {'neck_yaw': 0.2, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.09,
+        input_stamp_ns=base_ns + 110_000_000,
+        expected_stop_epoch=1,
+        expected_boot_id=bid,
+    )
+    assert not ok_post_fault
+
+    # Idle-state fault (enabled_mask stays 0xFF!) MUST ALSO advance stop_epoch (2 -> 3) so queued epoch=2 is rejected!
+    assert core.status_dict(1000.09)['mode'] == 'idle'
+    _feed_state(
+        core, seq=6, now_mono=1000.11, now_ns=base_ns + 120_000_000,
+        session_id=80, position_raw=raw_zero, fault_latched=True, enabled_mask=0xFF,
+    )
+    assert core.status_dict(1000.11)['stop_epoch'] == 3
+    _feed_state(
+        core, seq=7, now_mono=1000.13, now_ns=base_ns + 140_000_000,
+        session_id=80, position_raw=raw_zero, fault_latched=False, enabled_mask=0xFF,
+    )
+    ok_idle_fault, _ = core.set_joint_target(
+        {'neck_yaw': 0.2, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.13,
+        input_stamp_ns=base_ns + 150_000_000,
+        expected_stop_epoch=2,
+        expected_boot_id=bid,
+    )
+    assert not ok_idle_fault
+
+    # Idle-state MCU session change (80 -> 81) MUST ALSO advance stop_epoch (3 -> 4)!
+    _feed_state(
+        core, seq=1, now_mono=1000.15, now_ns=base_ns + 160_000_000,
+        session_id=81, position_raw=raw_zero, fault_latched=False, enabled_mask=0xFF,
+    )
+    assert core.status_dict(1000.15)['stop_epoch'] == 4
+    ok_post_sess, _ = core.set_joint_target(
+        {'neck_yaw': 0.2, 'neck_pitch': 0.0, 'neck_roll': 0.0},
+        1000.15,
+        input_stamp_ns=base_ns + 170_000_000,
+        expected_stop_epoch=3,
+        expected_boot_id=bid,
+    )
+    assert not ok_post_sess
+
+    # Unicode superscript digit in frame_id ('neck_epoch:²') must be rejected cleanly without raising ValueError!
+    from types import SimpleNamespace
+    from neck_controller.node import NeckControllerNode
+    node_stub = NeckControllerNode.__new__(NeckControllerNode)
+    node_stub._lock = __import__('threading').Lock()
+    node_stub._core = core
+    warnings = []
+    node_stub.get_logger = lambda: SimpleNamespace(warning=lambda msg: warnings.append(msg))
+    node_stub._publish_status = lambda **kw: None
+    bad_msg = SimpleNamespace(
+        header=SimpleNamespace(frame_id='neck_epoch:²', stamp=SimpleNamespace(sec=40, nanosec=120_000_000)),
+        name=['neck_yaw'],
+        position=[0.1],
+    )
+    node_stub._on_joint_target(bad_msg)
+    assert warnings and 'neck_epoch:²' in warnings[0]

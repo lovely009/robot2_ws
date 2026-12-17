@@ -43,6 +43,9 @@ setup(
     name=package_name,
     version='0.1.0',
     packages=find_packages(exclude=['test']),
+    package_data={
+        'web_host.vdmocap_sdk': ['libs/*/*'],
+    },
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
@@ -52,7 +55,7 @@ setup(
         *_action_library_files(),
     ],
     install_requires=['setuptools', 'fastapi', 'uvicorn', 'pydantic'],
-    zip_safe=True,
+    zip_safe=False,
     maintainer='ly',
     maintainer_email='ly@todo.todo',
     description='Humanoid robot web station: FastAPI BFF + Vue workbench.',

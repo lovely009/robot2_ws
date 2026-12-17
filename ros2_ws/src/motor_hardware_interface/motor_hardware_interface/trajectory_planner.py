@@ -689,9 +689,13 @@ class WorkbenchModel:
         self.last_clamp_notice = self._format_clamp_notice(events)
         output = JointState(name=self.joint_names, position=[values[n].position for n in self.joint_names])
         # Stamp output directly with the exact certification timestamp now_ns (never via a mutable shared field)
-        # so every certified target carries its own immutable RT acceptance window.
+        # and bind RT reception max_age_ns into header.frame_id when certified against a bounded RT anchor window.
         cert_ns = int(now_ns)
         output.header.stamp = Time(sec=cert_ns // 10**9, nanosec=cert_ns % 10**9)
+        if self.follow_collision_guard is not None and not dry_run:
+            rt_max_age_ns = int(getattr(self.follow_collision_guard, 'last_rt_max_age_ns', 0) or 0)
+            if rt_max_age_ns > 0:
+                output.header.frame_id = f'max_age_ns:{rt_max_age_ns}'
         return output
 
     def joint_trajectory(
